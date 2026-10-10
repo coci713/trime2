@@ -132,6 +132,21 @@ public class LuaBitmapDrawable extends Drawable implements Runnable, LuaGcable, 
             return;
         }
 
+        // ★★ 2026-10-09 本地定制（性能）★★
+        // GifDecoder extends Thread：原来下面 `new GifDecoder(...).start()` 意味着
+        //   **每构造一个 LuaBitmapDrawable 就起一个线程**，而且要把整个文件读进来
+        //   按 GIF 结构逐块解析，解析失败后才回调 init2() 去按静态图 / 九宫格处理。
+        // 键盘主题里的背景几乎全是 .png / .9.png，走这条路纯属浪费：
+        //   · 一个 KeyView 要建 2 个背景（normal + pressed）⇒ 2 个线程 + 2 次整文件解析；
+        //   · 符号面板一屏几十个键 ⇒ 上百个线程 ⇒ 用户反馈的
+        //     「打开符号键盘很慢，而且有几率卡死」。
+        // 现在只有真的是 .gif 才走 GifDecoder，其余直接进 init2()（静态图 / 九宫格）。
+        // 行为等价：原先非 GIF 文件也是 GifDecoder 解析失败后落到 init2()。
+        if (!path.toLowerCase().endsWith(".gif")) {
+            init2(path);
+            return;
+        }
+
         try {
             if (mLuaContext != null)
                 mBitmapDrawable = new BitmapDrawable(LuaBitmap.getLocalBitmap(mLuaContext, path));

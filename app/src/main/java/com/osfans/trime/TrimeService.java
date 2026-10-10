@@ -155,6 +155,17 @@ public class TrimeService extends InputMethodService {
         mRime.startup();
         Rime.registerRimeMessageHandler(mMessageHandler);
         registerClipEvents();
+        // ★★ 2026-10-10 本地定制：IME 启动后提前预建符号面板，塞进 InputView.mSymbolsViewCache，
+        //   让首次用户打开「更多/☻」时直接 cache-hit，避免 Lua 解析 + TabLayout 构建 + 99 表情键
+        //   RecyclerView 首屏测量的冷启动卡顿（同文用 ResidentWindow 隐式做到，中文2 靠显式预建）。
+        //   必须 post 到主线程：SymbolsKeyboardView 构造会读 ThemeManager + 访问 View 树。
+        mHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                try { mRootInputView.getInputView().prewarmSymbolsView(); }
+                catch (Exception e) { android.util.Log.w(TAG, "prewarmSymbolsView: " + e); }
+            }
+        });
         //String id = Function.getPref(this).getString("select_schema_id", "");
         //if(!TextUtils.isEmpty(id))
         //    mRootInputView.setSchema(id);
@@ -615,6 +626,15 @@ public class TrimeService extends InputMethodService {
 
     public void onKey(int keyCode, int mask) {
         if (BuildConfig.DEBUG) android.util.Log.w(TAG, "onKey: " + keyCode);
+        // ★★ 2026-10-10 本地定制：空格左右滑 = 移动文本光标。
+        //   "Left"/"Right" → KEYCODE_DPAD_LEFT/RIGHT；原本会先被 onRimeKey 送进 RIME 引擎，
+        //   若引擎把它消费掉就到不了编辑器光标（这正是「滑了光标不动」的根因）。
+        //   这里让方向键直接转发给编辑器，RIME 不再拦截（原 DPAD 候选导航代码已注释，无副作用）。
+        if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            if (BuildConfig.DEBUG) android.util.Log.w(TAG, "onKey DPAD->editor cursor: " + keyCode);
+            sendDownUpKeyEvents(keyCode, mask);
+            return;
+        }
         if (handleKey(keyCode, mask)) return;
         if (keyCode >= Key.getSymbolStart()) {
             keyUpNeeded = false;

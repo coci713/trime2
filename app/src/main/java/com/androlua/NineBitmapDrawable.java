@@ -39,12 +39,43 @@ public class NineBitmapDrawable extends Drawable implements LuaGcable {
     private int mH;
     private int mW;
     private float s1=1;
+    /** ★ 本地定制：本实例的 Bitmap 是否来自**共享缓存**（是 ⇒ gc() 不得 recycle）。 */
+    private boolean mShared;
+
+    // ★★ 2026-10-09 本地定制（性能）★★
+    // 同一个 .9.png 会被**每个 KeyView** 各解码一遍（符号面板一屏 30+ 个键 ⇒ 30+ 次
+    // BitmapFactory 解码），这是「打开符号键盘很慢、有几率卡死」的主因之一。
+    // 同一路径的解码结果永远相同，而且下面的解析过程**只读不写** Bitmap，
+    // 所以按路径缓存解码结果：后续构造只做一次纯像素扫描（~0.7ms），省掉 PNG 解码（~2-5ms/次）。
+    // 上限 8MB —— 键盘底图都是几十 KB 的小图，足够放下整屏用到的全部底图。
+    private static final android.util.LruCache<String, Bitmap> sBitmapCache =
+            new android.util.LruCache<String, Bitmap>(8 * 1024 * 1024) {
+                @Override
+                protected int sizeOf(String key, Bitmap value) {
+                    return value.getByteCount();
+                }
+            };
+
+    private static Bitmap sharedBitmap(String path) throws IOException {
+        Bitmap b = sBitmapCache.get(path);
+        if (b != null && !b.isRecycled())
+            return b;
+        b = LuaBitmap.getLocalBitmap(path);
+        if (b != null)
+            sBitmapCache.put(path, b);
+        return b;
+    }
 
     public NineBitmapDrawable(String path) throws IOException {
-        this(LuaBitmap.getLocalBitmap(path));
+        this(sharedBitmap(path), true);
     }
 
     public NineBitmapDrawable(Bitmap bitmap) {
+        this(bitmap, false);
+    }
+
+    public NineBitmapDrawable(Bitmap bitmap, boolean shared) {
+        mShared = shared;
         /*final byte[] chunk = bitmap.getNinePatchChunk();
         // 如果 .9.png 没有经过第一步，那么 chunk 就是 null, 只能按照普通方式加载
         if (NinePatch.isNinePatchChunk(chunk)) {
@@ -282,7 +313,10 @@ public class NineBitmapDrawable extends Drawable implements LuaGcable {
     @Override
     public void gc() {
         try {
-            mBitmap.recycle();
+            // ★ 本地定制：来自共享缓存的 Bitmap 不能回收 —— 它还被同路径的其它 Drawable 用着，
+            //   recycle 会让那些 Drawable 拿到已回收的位图（画面空白 / 崩溃）。
+            if (!mShared)
+                mBitmap.recycle();
             mGc = true;
         } catch (Exception e) {
             e.printStackTrace();

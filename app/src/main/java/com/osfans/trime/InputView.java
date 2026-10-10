@@ -183,6 +183,27 @@ public class InputView extends FrameLayout implements ResourceFinder {
         setKeyboardView(targetView);
     }
 
+    // ★★ 2026-10-10 本地定制：参考同文 LiquidWindow（ResidentWindow，IME 启动期就建好）。
+    //   中文2 没有 ResidentWindow 机制，但可以在 IME 启动后的空闲线程把符号面板提前塞进
+    //   mSymbolsViewCache，让第一次用户点击「更多/☻」时走 cache-hit 路径，跳过 Lua 解析 +
+    //   TabLayout/ViewPager2 构建 + 首屏 99 表情键的 RecyclerView 测量这三轮耗时。
+    //   调用方：TrimeService.onCreate() 在 Rime.startup() 后 post 到主线程执行。
+    public void prewarmSymbolsView() {
+        try {
+            String id = "symbols";
+            if (mSymbolsViewCache.containsKey(id)) return;
+            Globals globals = JsePlatform.standardGlobals();
+            globals.finder = this;
+            globals.loadfile("symbols.lua").call();
+            if (!globals.get("key_maps").istable()) return;
+            SymbolsKeyboardView sv = new SymbolsKeyboardView(getContext(), globals);
+            mSymbolsViewCache.put(id, sv);
+            android.util.Log.w("TAG", "prewarmSymbolsView: cached symbols (init=" + sv + ")");
+        } catch (Exception e) {
+            android.util.Log.w("TAG", "prewarmSymbolsView failed: " + e);
+        }
+    }
+
     private String getKeyboardId(String id) {
         if (id.isEmpty()) {
             String k = Config.getKeyboard(".default");

@@ -67,9 +67,12 @@ public class ListPagerAdapter extends RecyclerView.Adapter<ListPagerAdapter.List
     @Override
     public void onBindViewHolder(@NonNull ListViewHolder holder, int position) {
         // 获取当前页面的数据
-        LuaValue pageData = mDataMap.get(position+1).get("keys");
+        LuaValue pageObj = mDataMap.get(position+1);
+        LuaValue pageData = pageObj.get("keys");
+        // ★★ 2026-10-10 本地定制：把页名传给条目适配器，颜文字页据此改用 4 列布局
+        String pageName = pageObj.get("name").optjstring("");
         // 这里需要你写一个普通的 RecyclerView 适配器来展示具体行数据
-        LuaValueListAdapter itemAdapter = new LuaValueListAdapter(pageData);
+        LuaValueListAdapter itemAdapter = new LuaValueListAdapter(pageData, pageName);
         holder.recyclerView.setAdapter(itemAdapter);
         mListView=holder.recyclerView;
     }

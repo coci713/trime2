@@ -104,7 +104,11 @@ public class RootInputView extends FrameLayout {
         mExpandedCandidateView = null;
         mClipboardKeyboardView = null;
         mCustomView = null;
-        mSymbolsKeyboardView = null;
+        // ★★ 2026-10-10 本地定制：保留符号面板缓存，不被主题切换清掉。
+        //   同文用 ResidentWindow 实现这个效果；中文2 用"常驻视图"模拟——
+        //   首次构建后一直留在 mCenterLayout 里，主题切换只重建 InputView 部分，
+        //   符号面板复用已有的实例，不再重复 build。
+        // if (mSymbolsKeyboardView == null) { /* 保留已有实例 */ } else { mSymbolsKeyboardView = null; }
         TrimeService trime = TrimeService.getInstance();
 
         mRoot = new LinearLayout(context);
@@ -243,8 +247,23 @@ public class RootInputView extends FrameLayout {
         mCenterLayout.addView(mInputViewRoot, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         mCandidateView = new CandidateView(context);
         mInputView = new InputView(context);
+        // ★★ 2026-10-10 本地定制：每次主题切换重建 InputView 后，自动预建符号面板，
+        //   保证首次打开「更多/☻」时直接走 cache-hit，不闪卡顿。
+        try { mInputView.prewarmSymbolsView(); } catch (Exception ignore) { /* 忽略预建失败 */ }
         mInputViewRoot.addView(mCandidateView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getCandidateHeight()));
         mInputViewRoot.addView(mInputView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getKeyboardHeight()));
+        if (mSymbolsKeyboardView != null) {
+            // ★★ 2026-10-10 本地定制：符号面板是常驻视图，主题切换后需重新加入 mCenterLayout。
+            //   removeAllViews() 会把它从 hierarchy 移除，但 Java 引用还在；这里把它加回去。
+            //   注意：只能加一次，否则会出现重复视图。
+            if (mSymbolsKeyboardView.getParent() == null) {
+                mCenterLayout.addView(mSymbolsKeyboardView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+            // 保持当前可见性状态：如果之前符号面板是可见的，继续隐藏主键盘区
+            if (mSymbolsKeyboardView.getVisibility() == View.VISIBLE) {
+                mInputViewRoot.setVisibility(View.GONE);
+            }
+        }
         Style color = ThemeManager.getStyle();
         mRoot.setBackground(color.getBackground(0xffdddddd));
 

@@ -32,6 +32,8 @@ import com.osfans.trime.theme.KeyStyle;
 import com.osfans.trime.theme.ThemeManager;
 import com.osfans.trime.util.Function;
 
+import org.luaj.LuaValue;
+
 import java.util.ArrayList;
 
 public class CandidateAdapter extends RecyclerView.Adapter<CandidateAdapter.CandidateViewHolder> {
@@ -46,6 +48,8 @@ public class CandidateAdapter extends RecyclerView.Adapter<CandidateAdapter.Cand
     private int oldIdx;
     private final Drawable mCandidatePressedBackground;
     private final Handler mHandler = new Handler();
+    /** ★ 本地定制：提示码（comment）是否放在候选字【上方】。false ⇒ 放在候选字【右侧】。 */
+    private final boolean mCommentOnTop;
 
     public CandidateAdapter(ArrayList<CandidateItem> data) {
         this.mData = data;
@@ -54,6 +58,17 @@ public class CandidateAdapter extends RecyclerView.Adapter<CandidateAdapter.Cand
         mCommentStyle = mCandidateStyle.getKeyStyle("comment", mCandidateStyle);
         mCommentPressedStyle = mCommentStyle.getKeyStyle("pressed", mCommentStyle);
         mCandidatePressedBackground = mCandidatePressedStyle.getBackground();
+        // ★★ 2026-10-09 本地定制 ★★
+        // 沿用上游同文的同名开关 `comment_on_top`（原版 yaml 注释：
+        //   「状态栏提示在上方 true 或右侧 false」）：
+        //   true（默认）= 提示码在候选字【上方】= 中文2 原行为（竖向布局）
+        //   false       = 提示码在候选字【右侧】（= 用户对比图里 `不排除~b` 的样子）
+        // 主题没配 ⇒ 默认 true，其他主题行为不变。
+        // ⚠️ 坑：Lua 里写 `comment_on_top = false` 得到的是 **boolean**，而 Style.getFloat()
+        //    内部走 optdouble()，对 boolean 会**原样返回默认值**（= 1.0）⇒ 开关永远失效。
+        //    所以这里先按 boolean 取，取不到再按数字取（`0` / `0.0` 都认）。
+        LuaValue cv = mCandidateStyle.get("comment_on_top");
+        mCommentOnTop = cv.isboolean() ? cv.toboolean() : (cv.optdouble(1.0) != 0.0);
     }
 
     @NonNull
@@ -73,7 +88,8 @@ public class CandidateAdapter extends RecyclerView.Adapter<CandidateAdapter.Cand
         //context.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, outValue, true);
         //layout.setBackgroundResource(outValue.resourceId);
         layout.setClickable(true);
-        layout.setOrientation(LinearLayout.VERTICAL);
+        // ★ 本地定制：comment_on_top = false 时改成横排（正文在左、提示码在右）
+        layout.setOrientation(mCommentOnTop ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         // 内边距：左右 8dp, 上下 2dp
         int px8 = ThemeManager.dp2px(12);
         int px1 = ThemeManager.dp2px(1);
@@ -106,19 +122,35 @@ public class CandidateAdapter extends RecyclerView.Adapter<CandidateAdapter.Cand
         tvText.setMaxLines(1); // 防止意外换行导致宽度测量错误
         tvText.setIncludeFontPadding(true); // 去除由于字体规范导致的额外内边距
         tvText.setTypeface(mCandidateStyle.getFont());
-        // 1. 先加注释（上方）
-        LinearLayout.LayoutParams commentLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                0, tvComment.getTextSize());
-        commentLp.gravity = Gravity.CENTER;
-// 2. 后加正文（下方）
-        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                0, tvText.getTextSize());
-        textLp.gravity = Gravity.CENTER;
-
-        layout.addView(tvComment, commentLp);
-        layout.addView(tvText, textLp);
+        if (mCommentOnTop) {
+            // 原行为：竖排 —— 提示码在上、正文在下，用字号当权重分配竖向空间
+            LinearLayout.LayoutParams commentLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    0, tvComment.getTextSize());
+            commentLp.gravity = Gravity.CENTER;
+            LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    0, tvText.getTextSize());
+            textLp.gravity = Gravity.CENTER;
+            layout.addView(tvComment, commentLp);
+            layout.addView(tvText, textLp);
+        } else {
+            // ★★ 2026-10-09 本地定制 ★★
+            // 横排 —— 正文在左、提示码紧贴其右，两者都垂直居中（用户对比图里 `不排除~b` 的样子）。
+            // ⚠️ 横排时 LayoutParams 的 weight 是**水平方向**的，不能再用字号当权重，
+            //    否则候选词的宽度会按字号比例被切开；这里改用 WRAP_CONTENT + MATCH_PARENT 高。
+            LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT);
+            textLp.gravity = Gravity.CENTER_VERTICAL;
+            LinearLayout.LayoutParams commentLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT);
+            commentLp.gravity = Gravity.CENTER_VERTICAL;
+            commentLp.leftMargin = ThemeManager.dp2px(1);
+            layout.addView(tvText, textLp);
+            layout.addView(tvComment, commentLp);
+        }
 
         CandidateViewHolder holder = new CandidateViewHolder(layout, tvComment, tvText);
         holder.itemView.setOnTouchListener(new View.OnTouchListener() {

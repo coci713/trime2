@@ -238,6 +238,7 @@ public class ThemeManager {
     public static int getKeyboardHeight() {
         return (int) (getStyle().getStyle("keyboard").getSize("height", mKeyboardHeight) * Config.getKeyboardHeightScale());
     }
+
     public static InlineModeType getInlinePreedit() {
         if(mInlineModeType!=null)
             return mInlineModeType;

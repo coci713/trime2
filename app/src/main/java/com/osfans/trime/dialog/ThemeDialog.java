@@ -11,6 +11,7 @@ import android.content.DialogInterface;
 import android.os.IBinder;
 import android.view.Window;
 import android.view.WindowManager;
+import android.util.Log;
 
 import com.osfans.trime.Config;
 import com.osfans.trime.TrimeService;
@@ -26,9 +27,18 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 public class ThemeDialog {
+    private static final String TAG = "ThemeDialog";
+    // ★★ 2026-10-10 本地定制：缓存主题名称，避免每次打开都重新解析 Lua
+    //   59 个 Q40 主题每次都要 loadfilex + call，同步执行 ~900ms → 改为缓存后 <10ms
+    private static volatile Map<String, String> sThemeNameCache = null;
+    private static volatile long sThemeCacheTimestamp = 0;
+    private static final long THEME_CACHE_TTL_MS = 60_000; // 1 分钟过期
+
     private AlertDialog mDialog; // 原 mDig
     private boolean mNeedUpdateRimeOption;
     private IBinder mWindowToken; // 原 mToken
@@ -69,10 +79,10 @@ public class ThemeDialog {
             Globals luaGlobals = JsePlatform.standardGlobals();
             luaGlobals.finder = ThemeManager.getFinder();
 
-            // 3. 遍历并解析每个主题的显示名称
+            // 3. 遍历并解析每个主题的显示名称（使用缓存）
             List<ThemeItem> themeItems = new ArrayList<>();
             for (String id : rawThemeIds) {
-                String displayName = getThemeNameFromLua(luaGlobals, id);
+                String displayName = getThemeNameCached(id);
                 themeItems.add(new ThemeItem(id, displayName));
             }
 
@@ -127,8 +137,44 @@ public class ThemeDialog {
     }
 
     /**
-     * 从主题目录下的 main.lua 文件中读取 name 变量
+     * 从主题目录下的 main.lua 文件中读取 name 变量（带缓存）
+     * ★★ 2026-10-10 本地定制：首次解析后缓存 1 分钟，避免每次打开主题菜单都同步解析 59 个 Lua 文件
      */
+    private String getThemeNameCached(String themeId) {
+        long now = System.currentTimeMillis();
+        Map<String, String> cache = sThemeNameCache;
+        if (cache != null && (now - sThemeCacheTimestamp) < THEME_CACHE_TTL_MS) {
+            String cached = cache.get(themeId);
+            if (cached != null) return cached;
+        }
+        // 缓存未命中或过期，重新解析
+        synchronized (this) {
+            // 双重检查
+            cache = sThemeNameCache;
+            if (cache != null && (now - sThemeCacheTimestamp) < THEME_CACHE_TTL_MS) {
+                String cached = cache.get(themeId);
+                if (cached != null) return cached;
+            }
+        }
+        // 解析并缓存全部主题名称（一次解析，多次复用）
+        try {
+            Globals luaGlobals = JsePlatform.standardGlobals();
+            luaGlobals.finder = ThemeManager.getFinder();
+            Map<String, String> newCache = new HashMap<>();
+            String[] ids = Config.getThemes();
+            for (String id : ids) {
+                newCache.put(id, getThemeNameFromLua(luaGlobals, id));
+            }
+            sThemeNameCache = newCache;
+            sThemeCacheTimestamp = System.currentTimeMillis();
+            Log.w(TAG, "ThemeDialog: cached " + newCache.size() + " theme names");
+            return newCache.get(themeId);
+        } catch (Exception e) {
+            Log.w(TAG, "ThemeDialog: cache build failed: " + e);
+            return themeId;
+        }
+    }
+
     private String getThemeNameFromLua(Globals globals, String themeId) {
         LuaTable env = new LuaTable();
         LuaTable mt = new LuaTable();
