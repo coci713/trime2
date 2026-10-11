@@ -74,6 +74,10 @@ public class InputView extends FrameLayout implements ResourceFinder {
         if (parent != null && parent instanceof ViewGroup) {
             ((ViewGroup) parent).removeView(keyboardView);
         }
+        // ★ 2026-10-11 本地定制：重置运行时 ascii 状态，让 isAsciiMode() 只反映键盘自己声明的 ascii_mode。
+        //   否则 rime 的 OptionMessage 回调（TrimeService:884）会把 mAsciiMode 污染到其它键盘 View 上
+        //   （View 被缓存复用后尤其明显）⇒ 切回主键盘时会带着上一个键盘的英文状态。
+        keyboardView.setAsciiMode(false);
         Rime.setRimeOption("ascii_mode", keyboardView.isAsciiMode());
         setShifted(false);
         ModifierState.setShifted(false);
@@ -143,7 +147,22 @@ public class InputView extends FrameLayout implements ResourceFinder {
                 if (func.isfunction()) {
                     LuaValue ret = func.call();
                     if (ret.isuserdata(View.class)) {
-                        setKeyboardView(ret.touserdata(View.class));
+                        // ★ 2026-10-11 本地定制：lua 顶层 return View 的键盘（如 default.lua 结尾那段
+                        //   「空格滑光标」注入）以前直接调 setKeyboardView(View) 重载 —— 该重载**不会**
+                        //   同步 ascii_mode，于是从数字键盘（number.lua 声明 ascii_mode = true）返回主键盘后，
+                        //   rime 仍停在英文，必须长按空格才回中文（用户 2026-10-11 报的 bug）。
+                        //   这里改走 KeyboardView 重载（会同步 ascii_mode），并补写 mViewCache ——
+                        //   原分支提前 return，".default" 一直缺失 ⇒ 每次切回都要重新解析 lua。
+                        View v = ret.touserdata(View.class);
+                        if (v instanceof KeyboardView) {
+                            KeyboardView kv = (KeyboardView) v;
+                            mViewCache.put(id, kv);
+                            if (kv.isLock())
+                                mViewCache.put(".default", kv);
+                            setKeyboardView(kv);
+                        } else {
+                            setKeyboardView(v);
+                        }
                         return;
                     }
                 } else {
