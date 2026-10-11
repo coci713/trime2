@@ -6,6 +6,20 @@
 package com.osfans.trime.candidate;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffColorFilter;
+import android.graphics.drawable.BitmapDrawable;
+import android.text.Spannable;
+import android.text.SpannableString;
+import android.text.TextUtils;
+import android.text.style.AbsoluteSizeSpan;
+import android.text.style.DynamicDrawableSpan;
+import android.text.style.ImageSpan;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
@@ -17,11 +31,13 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.LinearSmoothScroller;
 import androidx.recyclerview.widget.RecyclerView;
 
+import com.androlua.LuaBitmap;
 import com.google.android.flexbox.AlignItems;
 import com.google.android.flexbox.FlexDirection;
 import com.google.android.flexbox.FlexWrap;
 import com.google.android.flexbox.FlexboxLayoutManager;
 import com.google.android.flexbox.JustifyContent;
+import com.osfans.trime.Config;
 import com.osfans.trime.Event;
 import com.osfans.trime.Key;
 import com.osfans.trime.TrimeService;
@@ -165,7 +181,18 @@ public class ExpandedCandidateView extends LinearLayout {
         mListView.setAdapter(mAdapter = new FlexboxCandidateAdapter(new ArrayList<>()));
 
         KeyView mHide = new KeyView(getContext(), mKeyStyle);
-        mHide.setText("△");
+        // ★ 2026-10-11 本地定制：原为空心三角 "△"。用户要求换成**跟候选栏那个下拉尖角
+        //   （candidate.key.text，通常 = "mdi_chevron_down"）相反方向**的图标。
+        //   实现：直接把主题自己那张下拉尖角图旋转 180° 当作收起图标
+        //   （尖角左右对称 ⇒ 旋转 180° 与垂直翻转等价，笔画粗细完全一致）。
+        //   好处：不要求每个主题额外提供 mdi_chevron_up.png，任何主题都能显示。
+        CharSequence collapseIcon = buildCollapseIcon();
+        if (collapseIcon != null) {
+            mHide.setTextSpan(collapseIcon);
+        } else {
+            // 兜底：主题没配下拉图（例如纯文本箭头）时，仍按图片名找一次
+            mHide.setText("mdi_chevron_up");
+        }
         mHide.setContentDescription("收起候选面板");
         mHide.setOnClickListener(new OnClickListener() {
             @Override
@@ -174,7 +201,11 @@ public class ExpandedCandidateView extends LinearLayout {
             }
         });
         KeyView mPrev = new KeyView(getContext(), mKeyStyle);
-        mPrev.setText("⇑");
+        // ★ 2026-10-11 本地定制：翻页键 = MDI menu-up（实心扁三角）。
+        //   原先是 Unicode "▲"，它是**字形**：墨迹只有约 0.6em，大小还被
+        //   candidate.key.text_size 的字体度量间接决定（之前只好乘 1.35 硬补偿）。
+        //   改成按 MDI 路径直接画三角 ⇒ 尺寸由代码明确给出，跟字体度量解耦。
+        mPrev.setTextSpan(buildTriangleIcon(true));
         mPrev.setContentDescription("上一页");
         mPrev.setOnClickListener(new OnClickListener() {
             @Override
@@ -183,7 +214,8 @@ public class ExpandedCandidateView extends LinearLayout {
             }
         });
         KeyView mNext = new KeyView(getContext(), mKeyStyle);
-        mNext.setText("⇓");
+        // ★ 2026-10-11 本地定制：翻页键 = MDI menu-down（实心扁三角）。同上。
+        mNext.setTextSpan(buildTriangleIcon(false));
         mNext.setContentDescription("下一页");
         mNext.setOnClickListener(new OnClickListener() {
             @Override
@@ -192,11 +224,14 @@ public class ExpandedCandidateView extends LinearLayout {
             }
         });
         mChar = new KeyView(getContext(), mKeyStyle);
-        mChar.setText("全/单");
+        // ★ 2026-10-11 本地定制：原为纯文本 "全/单"（两字同大、折成两行）。
+        //   用户要求仿工具栏「中/En」：**当前项字大、非当前项字小**。
+        updateCharFilterText();
         mChar.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
-                mChar.setText(CandidatesManager.toggleFilterChar() ? "单/全" : "全/单");
+                CandidatesManager.toggleFilterChar();
+                updateCharFilterText();
                 update();
             }
         });
@@ -254,6 +289,121 @@ public class ExpandedCandidateView extends LinearLayout {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, 1));
     }
 
+    /**
+     * ★ 2026-10-11 本地定制：翻页键的实心三角，直接按 MDI 的 menu-up / menu-down 几何形状画出来。
+     *
+     * MDI 官方定义（viewBox 24×24）：
+     * <pre>
+     *   menu-up   = M7,15 L12,10 L17,15 Z   → 底边 y=15，顶点 y=10   （宽 10 × 高 5，2:1 扁三角）
+     *   menu-down = M7,10 L12,15 L17,10 Z   → 顶边 y=10，顶点 y=15
+     * </pre>
+     *
+     * 为什么不再用文字 "▲/▼"：那是**字形**，墨迹高度只有约 0.6em，而且实际大小由
+     * candidate.key.text_size 的字体度量间接决定（所以之前不得不乘 1.35 去硬补偿）。
+     * 改成自己画图后，尺寸由下面这个 0.72 系数明确给出，跟字体度量彻底解耦。
+     *
+     * 尺寸：高 = candidate.key.text_size × 0.72，宽 = 2 × 高（保持 MDI 的 2:1）。
+     *
+     * @param up true = menu-up（上一页），false = menu-down（下一页）
+     */
+    private CharSequence buildTriangleIcon(boolean up) {
+        float base = mKeyStyle.getTextSize();
+        int h = Math.max(1, ThemeManager.dp2px(base * 0.72f));
+        int w = h * 2;
+        // 多留 1px，避免顶点/底边正好压在位图边界上被抗锯齿裁掉
+        Bitmap bmp = Bitmap.createBitmap(w + 1, h + 1, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bmp);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        int color = mKeyStyle.getTextColor();
+        paint.setColor(color != 0 ? color : 0xFF000000);
+        Path path = new Path();
+        if (up) {
+            path.moveTo(0, h);
+            path.lineTo(w, h);
+            path.lineTo(w / 2f, 0);
+        } else {
+            path.moveTo(0, 0);
+            path.lineTo(w, 0);
+            path.lineTo(w / 2f, h);
+        }
+        path.close();
+        canvas.drawPath(path, paint);
+
+        BitmapDrawable drawable = new BitmapDrawable(getResources(), bmp);
+        drawable.setBounds(0, 0, w + 1, h + 1);
+        SpannableString span = new SpannableString(up ? "mdi_menu_up" : "mdi_menu_down");
+        span.setSpan(new ImageSpan(drawable, DynamicDrawableSpan.ALIGN_CENTER),
+                0, span.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return span;
+    }
+
+    /**
+     * ★ 2026-10-11 本地定制：「收起候选面板」按钮的图标。
+     *
+     * 拿主题自己给候选栏用的那张下拉尖角图（candidate.key.text，通常 = "mdi_chevron_down"），
+     * 原地旋转 180° 得到朝上的箭头。尖角左右对称 ⇒ 旋转 180° 与垂直翻转完全等价，
+     * 笔画粗细、圆角都和下拉那只一模一样，视觉上就是「同一个箭头的反面」。
+     *
+     * 为什么不用固定图片名（mdi_chevron_up）：那要求**每个主题**的 images/ 里都放一张新图，
+     * 漏一个主题就退化成把文件名当文字渲染（真机已验证：Q40 主题下显示成 "mdi_ch evro"）。
+     * 改成从主题已有资源推导后，只要主题配了下拉尖角，收起按钮就一定有图标。
+     *
+     * @return 可直接交给 KeyView.setTextSpan() 的 CharSequence；失败返回 null，由调用方兜底。
+     */
+    private CharSequence buildCollapseIcon() {
+        try {
+            String name = mKeyStyle.get("text").optjstring("mdi_chevron_down");
+            if (TextUtils.isEmpty(name)) return null;
+            String path = Config.findImagePath(name.endsWith(".png") ? name : name + ".png");
+            if (TextUtils.isEmpty(path)) return null;
+
+            Bitmap src = LuaBitmap.getLocalBitmap(path);
+            if (src == null) return null;
+
+            Matrix matrix = new Matrix();
+            matrix.postRotate(180f);
+            Bitmap flipped = Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), matrix, true);
+
+            BitmapDrawable drawable = new BitmapDrawable(getResources(), flipped);
+            int color = mKeyStyle.getTextColor();
+            if (color != 0)
+                drawable.setColorFilter(new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN));
+
+            int size = ThemeManager.dp2px(mKeyStyle.getTextSize());
+            drawable.setBounds(0, 0, size, size);
+
+            SpannableString span = new SpannableString(name);
+            span.setSpan(new ImageSpan(drawable, DynamicDrawableSpan.ALIGN_CENTER),
+                    0, name.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            return span;
+        } catch (Exception e) {
+            Log.w("ExpandedCandidate", "buildCollapseIcon failed", e);
+            return null;
+        }
+    }
+
+    /**
+     * ★ 2026-10-11 本地定制：「全/单」按钮的文案与字号。
+     * 仿工具栏「中/En」的观感 —— 当前生效的那一项字大，另一项字小，中间用 "/" 分隔。
+     * 语义：CandidatesManager.isFilterChar() == true 表示「只留单字」，
+     * 此时按钮显示「单/全」（单 = 当前状态，所以放大）。
+     */
+    private void updateCharFilterText() {
+        boolean single = CandidatesManager.isFilterChar();
+        String active = single ? "单" : "全";
+        String idle = single ? "全" : "单";
+        SpannableString ss = new SpannableString(active + "/" + idle);
+        float base = mKeyStyle.getTextSize();   // 主题 candidate.key.text_size（单位 dp）
+        int big = Math.round(base * 1.05f);
+        int small = Math.round(base * 0.55f);
+        // ⚠️ 三个字符必须**逐个**给字号。漏掉哪个，哪个就退回 TextView 默认字号（= base 19dp），
+        //    整串被顶宽到 ~40.5dp > 按钮可用宽度 ~38dp ⇒ 折成两行。
+        ss.setSpan(new AbsoluteSizeSpan(big, true), 0, 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        ss.setSpan(new AbsoluteSizeSpan(small, true), 1, 2, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        ss.setSpan(new AbsoluteSizeSpan(small, true), 2, 3, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        mChar.setTextSpan(ss);
+    }
+
     public void update() {
         if (mListView.isComputingLayout()) {
             // 如果正在布局，延迟一帧更新，防止冲突
@@ -277,7 +427,7 @@ public class ExpandedCandidateView extends LinearLayout {
         CandidatesManager.resetFilter();
         mAdapter.setData(CandidatesManager.next(40));
         mListView.scrollToPosition(0);
-        mChar.setText(CandidatesManager.isFilterChar() ? "单/全" : "全/单");
+        updateCharFilterText();
         //mListView.invalidateItemDecorations();
         if (mAdapter.getItemCount() == 0) {
             mTrime.showExtractedCandidatesView(false);

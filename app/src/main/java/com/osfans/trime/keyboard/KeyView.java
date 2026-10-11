@@ -573,6 +573,21 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         setContentDescription(text);
     }
 
+    /**
+     * ★ 2026-10-11 本地定制：直接传入 CharSequence（可携带 Span）。
+     * 用途：候选面板右侧的「全/单」按钮要仿工具栏「中/En」的观感 —— 当前项字大、非当前项字小，
+     * 一个 TextView 里出现两种字号只能靠 SpannableString；而 setText(String) 会走
+     * KeyStyle.getSpan() 把 Span 丢掉，所以另开一个入口。
+     */
+    public void setTextSpan(CharSequence text) {
+        setVisibility(text != null ? VISIBLE : INVISIBLE);
+        mClick.setText(text);
+        mClick.setSingleLine(false);
+        mClick.setMaxLines(4);
+        mClick.setEllipsize(TextUtils.TruncateAt.END);
+        setContentDescription(text == null ? "" : text.toString());
+    }
+
     public void setLabel(String text) {
         if (TextUtils.isEmpty(text)) return;
         setVisibility(VISIBLE);
