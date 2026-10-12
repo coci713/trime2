@@ -57,6 +57,7 @@ import com.osfans.trime.dialog.KeyboardDialog;
 import com.osfans.trime.dialog.OptionsDialog;
 import com.osfans.trime.dialog.SchemaGroupDialog;
 import com.osfans.trime.dialog.StyleDialog;
+import com.osfans.trime.dialog.SwitchDialog;
 import com.osfans.trime.dialog.ThemeDialog;
 import com.osfans.trime.enums.InlineModeType;
 import com.osfans.trime.enums.WindowsPositionType;
@@ -604,7 +605,9 @@ public class TrimeService extends InputMethodService {
                     showColorDialog();
                     break;
                 case KeyEvent.KEYCODE_MENU:
-                    new OptionsDialog(this).show(getToken());
+                    // ★★ 2026-10-12 本地定制：Windows 键（TB_menu）改为打开「方案开关」面板
+                    //   （简繁 / 释义 / 注音 等 OpenCC 开关），原「选择方案」列表移到该面板的按钮里。
+                    new SwitchDialog(this).show(getToken());
                     break;
                 default:
                     onKey(event.getCode(), event.getMask());
