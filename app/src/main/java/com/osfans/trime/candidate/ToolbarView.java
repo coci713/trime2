@@ -6,6 +6,8 @@
 package com.osfans.trime.candidate;
 
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.PorterDuff;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
@@ -52,13 +54,19 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
     private int mVoiceBusyColor = 0xfffb8c00;
 
     // ══════════════════════════════════════════════════════════════════════════
-    // ★★ 2026-10-12 本地定制：剪贴板建议条（对齐同文 ClipboardSuggestionUi 的交互）
-    //   同文的行为：复制之后工具栏**整条换成**「[图标] 内容 [✕]」，
-    //   点一下就上屏；做别的动作 / 超时 / 点 ✕ ⇒ 恢复成正常按钮。
-    //   中文2 原来只能「点粘贴键 → 弹出剪贴板面板 → 再点条目」，两步。
-    //   实现：ToolbarView 里再挂一层 mClipBar（与 mRoot 同尺寸），二者互斥显示。
+    // ★★ 2026-10-12 本地定制：剪贴板建议条（对齐同文 ClipboardSuggestionUi / AlwaysUi）
+    //   同文 AlwaysUi 是 ConstraintLayout：**左端 primaryButton(⊞) 与右端收起键盘键常驻**，
+    //   只有中间那块 ViewAnimator 在「按钮组 / 剪贴板建议 / 行内建议」之间切换
+    //   （见 AlwaysUi.kt：leftMostButton=startOfParent、rightMostButton=endOfParent、
+    //     animator 约束在 after(leftMostButton) + before(rightMostButton)）。
+    //   ⇒ 复制之后 ⊞ 和 ⌄ 都还在，只是中间换成「[图标] 内容 [✕]」，点一下即粘贴。
+    //   中文2 原来只能「点粘贴键 → 弹剪贴板面板 → 再点条目」，两步。
+    //   实现：把 mKeys[0] 提到最左常驻；mClipBar 插在「中间键组」与 mHide 之间；
+    //        显示时 mListView(GONE) ↔ mClipBar(VISIBLE) 互换，mRoot/mHide 不动。
     // ══════════════════════════════════════════════════════════════════════════
     private LinearLayout mRoot;
+    /** 中间那块「键组」（可滚动）—— 显示剪贴板建议时整块让位给 mClipBar。 */
+    private HorizontalScrollView mListView;
     private LinearLayout mClipBar;
     private TextView mClipText;
     /** 完整内容（显示时截断到 42 字，粘贴时上屏完整内容）。 */
@@ -110,9 +118,8 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         lp.setMargins(0, 0, 0, elevation);
         mRoot = root;
         addView(root, lp);
-        buildClipBar(elevation);
 
-        HorizontalScrollView mListView = new HorizontalScrollView(getContext());
+        mListView = new HorizontalScrollView(getContext());
         mListView.setHorizontalScrollBarEnabled(false); // 禁止水平滚动条
         mListView.setVerticalScrollBarEnabled(false);
         LinearLayout itemsLayout = new LinearLayout(getContext());
@@ -234,15 +241,37 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                 }
             }
         }
+        // 剪贴板建议条先插到「中间键组」与「收起键盘键」之间（= 同文 animator 的位置）：
+        //   此时 mRoot = [mListView, mHide]，插 index 1 ⇒ [mListView, mClipBar, mHide]
+        buildClipBar(height);
+        // ★ 2026-10-12：再把第一个键（Q40 是 ⊞ / Windows 键）提到最左常驻 —— 与同文
+        //   AlwaysUi 的 leftMostButton 等价；这样显示剪贴板建议时它不会被一起换掉。
+        //   插 index 0 ⇒ [⊞, mListView, mClipBar, mHide]
+        hoistFirstKey(height);
         // ★ 2026-10-12：重建（setSchema 会走这里）后把剪贴板建议条的状态补回去
         applyClipState();
+    }
+
+    /**
+     * ★ 2026-10-12：把工具栏的第一个键从「中间键组」里提出来，固定在最左端。
+     * <p>
+     * 目的与同文 {@code AlwaysUi} 的 {@code leftMostButton} 一致：显示剪贴板建议条时
+     * 只让中间那块让位，最左（⊞/Windows）与最右（收起键盘）两个键**保持可见可点**。
+     */
+    private void hoistFirstKey(int height) {
+        if (mKeys.isEmpty()) return;
+        KeyView first = mKeys.get(0);
+        ViewGroup parent = (ViewGroup) first.getParent();
+        if (parent == null) return;
+        parent.removeView(first);
+        mRoot.addView(first, 0, new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, height));
     }
 
     // ══════════════════════════════════════════════════════════════════════════
     // ★★ 2026-10-12 本地定制：剪贴板建议条
     // ══════════════════════════════════════════════════════════════════════════
 
-    private void buildClipBar(int elevation) {
+    private void buildClipBar(int height) {
         Context ctx = getContext();
         mClipBar = new LinearLayout(ctx) {
             @Override
@@ -252,18 +281,9 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         };
         mClipBar.setOrientation(HORIZONTAL);
         mClipBar.setGravity(Gravity.CENTER);
-        mClipBar.setBackground(mToolbarStyle.getBackground(0xffdddddd));
-        mClipBar.setElevation(elevation);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            int dShadowColor = mToolbarStyle.getColor("shadow_color", 0);
-            if (dShadowColor != 0) {
-                mClipBar.setOutlineAmbientShadowColor(dShadowColor);
-                mClipBar.setOutlineSpotShadowColor(dShadowColor);
-            }
-        }
-        LayoutParams lp = new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        lp.setMargins(0, 0, 0, elevation);
-        mClipBar.setLayoutParams(lp);
+        // ★ 透明：它现在**内嵌**在工具栏里（同文 suggestionView 也是透明的，底下的
+        //   toolbar 背景直接透出来），不再是自己盖一层带阴影的整行条。
+        mClipBar.setBackground(null);
         mClipBar.setPadding(ThemeManager.dp2px(8), 0, ThemeManager.dp2px(8), 0);
         mClipBar.setClickable(true);
         // 点整条 = 直接粘贴（同文 clipboardUi.suggestionView.setOnClickListener）
@@ -296,8 +316,11 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         }
         pill.setClickable(true);
         pill.setOnClickListener(pasteClick);
+        // ★ 2026-10-12：pill 用 MATCH_PARENT 铺满「中间条带」，文字用 weight=1 吃掉剩余宽度。
+        //   之前用 WRAP_CONTENT 时，文字被 ellipsize 撑到接近条带宽度 ⇒ pill 反而把**右侧的
+        //   关闭按钮顶出边界被裁掉**（真机实测圆圈右边被切平）。铺满 + 文字让位，就永远不会裁。
         mClipBar.addView(pill, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // ① 图标：复用主题工具栏那个剪贴板 PNG（原图是纯白，需按主题文字色染色）
         //   ⚠️ Config.getImagePath(s) 是**拼原样文件名**的（不再补 .png）⇒ 必须写全 "xxx.png"，
@@ -334,22 +357,21 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         mClipText = new TextView(ctx);
         mClipText.setSingleLine(true);
         mClipText.setEllipsize(TextUtils.TruncateAt.END);
-        mClipText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+        // ★ 2026-10-12：字号从 14dp 降到 12dp（用户要求「再小一号」），
+        //   这样 pill 更矮更轻，右侧 ✕ 也更容易塞进中间条带。
+        mClipText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12);
         mClipText.setTextColor(fg);
-        mClipText.setMaxWidth(ThemeManager.dp2px(220));
         mClipText.setOnClickListener(pasteClick);
+        // weight=1 ⇒ 文字只占「图标与关闭按钮之间」的剩余宽度，永远够放、永远不挤掉关闭按钮
         pill.addView(mClipText, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        // ③ 关闭（✕）：只收起建议条，不粘贴。
-        //    ⚠️ 左边留 16dp 空白，跟可粘贴的内容区拉开 ⇒ 想粘贴的人不会误点到 ✕
-        //    （用户反馈过「点一下就没了、也没粘贴」，多半是蹭到了这个 ✕）。
-        TextView dismiss = new TextView(ctx);
-        dismiss.setText("✕");
-        dismiss.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
-        dismiss.setTextColor(fg);
-        dismiss.setGravity(Gravity.CENTER);
-        dismiss.setPadding(ThemeManager.dp2px(16), ThemeManager.dp2px(6), ThemeManager.dp2px(4), ThemeManager.dp2px(6));
+        // ③ 关闭：**代码绘制的「圆圈 + 叉」**（用户要求），只收起建议条、不粘贴。
+        //    ⚠️ 为什么不用文字 "✕"：真机上 U+2715 在系统字体里量出来只有 ~1dp 宽，
+        //       相当于没显示（2026-10-12 实测，pill 右端一片空白）。画出来最稳，
+        //       而且跟本主题其它「代码绘制图标」的做法一致，不依赖任何字体。
+        //    ⚠️ 左边留 12dp，跟可粘贴的内容区拉开 ⇒ 想粘贴的人不会误点到关闭。
+        View dismiss = new CloseIconView(ctx, fg, ThemeManager.dp2px(1.4f));
         dismiss.setContentDescription("关闭剪贴板建议");
         dismiss.setOnClickListener(new OnClickListener() {
             @Override
@@ -357,14 +379,22 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                 dismissClipboardSuggestion();
             }
         });
-        pill.addView(dismiss, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(
+                ThemeManager.dp2px(18), ThemeManager.dp2px(18));
+        closeLp.leftMargin = ThemeManager.dp2px(12);
+        closeLp.gravity = Gravity.CENTER_VERTICAL;
+        pill.addView(dismiss, closeLp);
 
-        addView(mClipBar);
+        // 插到 mListView 之后、mHide 之前（index 1）⇒ 位置与同文的 animator 一致：
+        // 左端 ⊞ 常驻、右端 ⌄ 常驻，只有中间这一块在「键组 / 剪贴板建议」之间互换。
+        mRoot.addView(mClipBar, 1,
+                new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height, 1));
     }
 
     /**
-     * ★ 2026-10-12：把复制到的内容显示到工具栏上（工具栏整条换成「[图标] 内容 [✕]」）。
+     * ★ 2026-10-12：把复制到的内容显示到工具栏上。
+     * 中间那块键组换成「[图标] 内容 [✕]」，**最左 ⊞ 与最右收起键盘键保持不动**
+     * （同文 AlwaysUi：只有 animator 那块在切换）。
      * 由 TrimeService 的剪贴板监听调用；任何按键 / 点 ✕ / 20 秒超时都会收起。
      */
     public void showClipboardSuggestion(CharSequence text) {
@@ -409,13 +439,15 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
     }
 
     private void applyClipState() {
-        if (mRoot == null || mClipBar == null) return;
+        if (mClipBar == null || mListView == null) return;
         // setSchema() 会 removeAllViews() + initView() 重建，mClipText 是新的空 TextView
         // ⇒ 建议条还在显示时把内容补回去，否则会变成「有图标有 ✕、中间空白」。
         if (mClipShowing && mClipText != null && mClipContent != null) {
             mClipText.setText(clipPreview(mClipContent));
         }
-        mRoot.setVisibility(mClipShowing ? GONE : VISIBLE);
+        // ★ 只换中间那一块：最左（⊞/Windows）与最右（收起键盘）两个键常驻
+        //   —— 与同文 AlwaysUi 完全一致。
+        mListView.setVisibility(mClipShowing ? GONE : VISIBLE);
         mClipBar.setVisibility(mClipShowing ? VISIBLE : GONE);
     }
 
@@ -441,6 +473,8 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
 
     @Override
     public void onClick(View v) {
+        // 收起键盘（mHide）时顺手把建议条状态清掉，免得下次弹出还是旧内容
+        dismissClipboardSuggestion();
         mTrime.requestHideSelf(0);
     }
 
@@ -482,5 +516,40 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
 
     public KeyView getHide() {
         return mHide;
+    }
+
+    /**
+     * ★ 2026-10-12：剪贴板建议条右侧的「关闭」图标 —— **代码绘制的圆圈 + 叉**。
+     * <p>
+     * 不用文字 "✕" 的原因：真机上 U+2715 被系统字体量成 ~1dp 宽，等于没显示
+     * （pill 右端只剩一片空白）。画出来不依赖字体，任何主题 / ROM 都能画出来。
+     */
+    private static class CloseIconView extends View {
+        private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final float mStroke;
+
+        CloseIconView(Context context, int color, float stroke) {
+            super(context);
+            mStroke = stroke;
+            mPaint.setColor(color);
+            mPaint.setStyle(Paint.Style.STROKE);
+            mPaint.setStrokeWidth(stroke);
+            mPaint.setStrokeCap(Paint.Cap.ROUND);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float cx = w / 2f;
+            float cy = h / 2f;
+            float r = Math.min(w, h) / 2f - mStroke;
+            if (r <= 0) return;
+            canvas.drawCircle(cx, cy, r, mPaint);
+            float k = r * 0.46f;
+            canvas.drawLine(cx - k, cy - k, cx + k, cy + k, mPaint);
+            canvas.drawLine(cx + k, cy - k, cx - k, cy + k, mPaint);
+        }
     }
 }
