@@ -271,6 +271,44 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
     // ★★ 2026-10-12 本地定制：剪贴板建议条
     // ══════════════════════════════════════════════════════════════════════════
 
+    /**
+     * ★ 2026-10-13：支持「最大宽度」的 LinearLayout。
+     * 原生 View / LinearLayout 都没有 setMaxWidth（只有 TextView 有），而剪贴板药丸需要
+     * 「WRAP_CONTENT 随文字收缩 + 一个硬上限防溢出」，所以补一个。
+     * onMeasure 里把宽度 spec 夹到 mMaxWidth（AT_MOST），超出就截断；其余交给父类正常测量。
+     */
+    private static class MaxWidthLinearLayout extends LinearLayout {
+        private int mMaxWidth = Integer.MAX_VALUE;
+
+        public MaxWidthLinearLayout(Context context) {
+            super(context);
+        }
+
+        public void setMaxWidth(int w) {
+            if (w != mMaxWidth) {
+                mMaxWidth = w;
+                requestLayout();
+            }
+        }
+
+        public int getMaxWidth() {
+            return mMaxWidth;
+        }
+
+        @Override
+        protected void onMeasure(int widthSpec, int heightSpec) {
+            int mode = MeasureSpec.getMode(widthSpec);
+            int size = MeasureSpec.getSize(widthSpec);
+            if ((mode == MeasureSpec.AT_MOST || mode == MeasureSpec.EXACTLY) && size > mMaxWidth) {
+                widthSpec = MeasureSpec.makeMeasureSpec(mMaxWidth, MeasureSpec.AT_MOST);
+            }
+            super.onMeasure(widthSpec, heightSpec);
+            if (getMeasuredWidth() > mMaxWidth) {
+                setMeasuredDimension(mMaxWidth, getMeasuredHeight());
+            }
+        }
+    }
+
     private void buildClipBar(int height) {
         Context ctx = getContext();
         mClipBar = new LinearLayout(ctx) {
@@ -300,7 +338,9 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
 
         // 药丸容器：跟同文一样把「图标 + 内容 + ✕」装进一个圆角浅色块里，
         // 一眼能看出这是「可点的东西」。颜色是 10% 灰（0x1A808080）⇒ 浅色/深色主题都成立。
-        LinearLayout pill = new LinearLayout(ctx);
+        // ★ 2026-10-13：用自定义的 MaxWidthLinearLayout（View/LinearLayout 没有 setMaxWidth，
+        //   只有 TextView 有，这里补一个），让药丸既能 WRAP_CONTENT 随文字收缩、又有硬上限防溢出。
+        MaxWidthLinearLayout pill = new MaxWidthLinearLayout(ctx);
         pill.setOrientation(HORIZONTAL);
         pill.setGravity(Gravity.CENTER);
         pill.setPadding(ThemeManager.dp2px(10), ThemeManager.dp2px(4),
@@ -316,11 +356,38 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         }
         pill.setClickable(true);
         pill.setOnClickListener(pasteClick);
-        // ★ 2026-10-12：pill 用 MATCH_PARENT 铺满「中间条带」，文字用 weight=1 吃掉剩余宽度。
-        //   之前用 WRAP_CONTENT 时，文字被 ellipsize 撑到接近条带宽度 ⇒ pill 反而把**右侧的
-        //   关闭按钮顶出边界被裁掉**（真机实测圆圈右边被切平）。铺满 + 文字让位，就永远不会裁。
+        // ★ 2026-10-13：pill 改回 **WRAP_CONTENT**（随文字长短收缩/伸展），不再铺满整条带。
+        //   用户要求「长短随文字变化，超长就忽略一部分」。
+        //   ⚠️ 必须给 pill 一个 maxWidth（见下方 layout 监听 + 默认值），否则超长文字会把右侧
+        //      关闭圆圈顶出边界被裁掉（2026-10-12 真机实测过的老问题）。
+        //   做法：pill 是 WRAP_CONTENT + 上限 = 中间条带可用宽；文字是 WRAP_CONTENT + ellipsize，
+        //        短文字 → pill 紧贴内容（小药丸居中线）；长文字 → pill 顶到上限、文字 ellipsize 截断。
+        int pillMaxDefault = computeClipPillMaxWidth(ctx);
+        // ★ 文字自身的硬上限 = pill 上限 − 图标(18+右距8) − 圆圈(18+左距12) − pill 左右内距(10+2) − 余量。
+        //   给 mClipText 单独 setMaxWidth（TextView 原生，必定截省略号），
+        //   比只靠 pill 上限更稳 ⇒ 文字再长也顶不掉左侧图标 / 右侧圆圈✕。
+        int textMaxDefault = Math.max(pillMaxDefault - ThemeManager.dp2px(72), ThemeManager.dp2px(60));
+        pill.setMaxWidth(pillMaxDefault);
         mClipBar.addView(pill, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // ★ 中间条带真正量出来后，用实际宽度精修 pill 上限（更稳，适配各种屏宽 / 固定键宽）。
+        mClipBar.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int l, int t, int r, int b,
+                                       int ol, int ot, int or, int ob) {
+                int avail = mClipBar.getWidth() - mClipBar.getPaddingLeft() - mClipBar.getPaddingRight();
+                if (avail > 0) {
+                    int maxPill = avail - ThemeManager.dp2px(12);
+                    int maxText = Math.max(maxPill - ThemeManager.dp2px(72), ThemeManager.dp2px(60));
+                    if (maxPill > 0 && pill.getMaxWidth() != maxPill) {
+                        pill.setMaxWidth(maxPill);
+                    }
+                    if (mClipText != null && mClipText.getMaxWidth() != maxText) {
+                        mClipText.setMaxWidth(maxText);
+                    }
+                }
+            }
+        });
 
         // ① 图标：复用主题工具栏那个剪贴板 PNG（原图是纯白，需按主题文字色染色）
         //   ⚠️ Config.getImagePath(s) 是**拼原样文件名**的（不再补 .png）⇒ 必须写全 "xxx.png"，
@@ -362,9 +429,12 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         mClipText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12);
         mClipText.setTextColor(fg);
         mClipText.setOnClickListener(pasteClick);
-        // weight=1 ⇒ 文字只占「图标与关闭按钮之间」的剩余宽度，永远够放、永远不挤掉关闭按钮
+        mClipText.setMaxWidth(textMaxDefault);   // ★ 文字硬上限：长文字在此 ellipsize，绝不顶掉图标 / 圆圈
+        // ★ 2026-10-13：文字用 WRAP_CONTENT（不再 weight=1）+ 自身 setMaxWidth（上方已设 textMaxDefault）。
+        //   短文字药丸紧贴、随文字变长；长文字 → 文字自身在 textMax 处 ellipsize 截断，
+        //   pill 宽度 = 图标 + min(文字, textMax) + 圆圈，恒 < 中间条带 ⇒ 左右图标 / 圆圈✕ 永远完整可见。
         pill.addView(mClipText, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // ③ 关闭：**代码绘制的「圆圈 + 叉」**（用户要求），只收起建议条、不粘贴。
         //    ⚠️ 为什么不用文字 "✕"：真机上 U+2715 在系统字体里量出来只有 ~1dp 宽，
@@ -436,6 +506,28 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         String s = full.replace('\n', ' ').replace('\r', ' ').trim();
         if (s.length() > CLIP_PREVIEW_LEN) s = s.substring(0, CLIP_PREVIEW_LEN);
         return s;
+    }
+
+    /**
+     * ★ 2026-10-13：pill 的默认最大宽度（dp）。
+     * 中间条带可用宽 = 屏宽 − 左固定键(⊞) − 右固定键(⌄) − 条带左右 padding(8×2) − 余量(12)。
+     * 两个固定键宽都等于 toolbar.key.min_width（小鹤 / Q40 现均为 40dp）。
+     * 这只是构建期兜底值；真正显示时由 addOnLayoutChangeListener 用实测条带宽度精修。
+     */
+    private static int computeClipPillMaxWidth(Context ctx) {
+        int screenDp = 360;
+        try {
+            android.util.DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+            if (dm.widthPixels > 0 && dm.density > 0) {
+                screenDp = (int) (dm.widthPixels / dm.density);
+            }
+        } catch (Exception ignored) {
+        }
+        int fixedKeys = 40 + 40;                 // ⊞ + ⌄，= toolbar.key.min_width × 2
+        int barPadding = 8 + 8;                  // mClipBar.setPadding(8,0,8,0)
+        int slack = 12;                          // 与固定键之间留点缝（比单靠文字上限再多一层保险）
+        int maxDp = screenDp - fixedKeys - barPadding - slack;
+        return ThemeManager.dp2px(Math.max(maxDp, 120));
     }
 
     private void applyClipState() {
