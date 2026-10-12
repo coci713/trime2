@@ -76,11 +76,12 @@ android {
 
     buildTypes {
         release {
-            // ★ 本地临时改动（2026-10-10）：本机 JVM 跑 R8 会崩（hs_err EXCEPTION_ACCESS_VIOLATION，
-            //   构建停在 :app:minifyReleaseWithR8、daemon 消失），故临时关掉混淆/资源压缩，
-            //   仅用于产出「非调试」包。上游默认 true，勿提交。
-            isMinifyEnabled = false
-            isShrinkResources = false
+            // ★ 2026-10-12：用户要求瘦身。实测官方 release 10.01MB vs 本地关 R8 后 14.79MB，
+            //   差距 88% 来自 dex（官方 4.33MB 单 dex / 本地 15.16MB 双 dex），故改回上游默认。
+            //   历史坑：2026-10-10 本机 JVM 跑 R8 崩过（hs_err EXCEPTION_ACCESS_VIOLATION、
+            //   停在 :app:minifyReleaseWithR8、daemon 消失）→ 若再崩，先删 hs_err_pid*.log 重跑。
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
