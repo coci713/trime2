@@ -43,6 +43,8 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
     private CandidateAdapter mAdapter;
     private ToolbarView mToolbarView;
     private LinearLayout root;
+    /** ★ 2026-10-12：工具栏尚未创建时先暂存的剪贴板建议内容。 */
+    private CharSequence mPendingClipSuggestion;
 
     public CandidateView(@NonNull Context context) {
         super(context);
@@ -205,9 +207,34 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
         if (mToolbarView == null) {
             mToolbarView = new ToolbarView(getContext());
             addView(mToolbarView, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            // ★ 2026-10-12：工具栏是懒创建的；剪贴板建议可能先到（键盘还没弹过）⇒ 补显示
+            if (mPendingClipSuggestion != null) {
+                mToolbarView.showClipboardSuggestion(mPendingClipSuggestion);
+                mPendingClipSuggestion = null;
+            }
         }
         mToolbarView.setVisibility(b ? View.VISIBLE : View.GONE);
         root.setVisibility(!b ? View.VISIBLE : View.GONE);
+    }
+
+    /**
+     * ★★ 2026-10-12 本地定制：复制到剪贴板后，把内容显示到工具栏上（同文 ClipboardSuggestionUi 的行为）。
+     * 工具栏还没建好就先存着，等 {@link #showToolbarView(boolean)} 建好再补上。
+     */
+    public void showClipboardSuggestion(CharSequence text) {
+        if (mToolbarView == null) {
+            mPendingClipSuggestion = text;
+            return;
+        }
+        mToolbarView.showClipboardSuggestion(text);
+    }
+
+    /** ★ 2026-10-12：收起工具栏上的剪贴板建议条。 */
+    public void dismissClipboardSuggestion() {
+        mPendingClipSuggestion = null;
+        if (mToolbarView != null) {
+            mToolbarView.dismissClipboardSuggestion();
+        }
     }
 
     public void invalidateAllKeys() {

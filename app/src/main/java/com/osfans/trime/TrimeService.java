@@ -495,6 +495,9 @@ public class TrimeService extends InputMethodService {
 
     // 5. 事件处理逻辑 (Event & Key Handling)
     public void onEvent(Event event) {
+        // ★★ 2026-10-12 本地定制：按了任意键（含工具栏按钮）⇒ 收起工具栏上的剪贴板建议条，
+        //   恢复正常按钮（用户要求：「如果我做了其它的点击动作比如按了按钮，内容消失」）。
+        dismissClipboardSuggestion();
         if (BuildConfig.DEBUG) android.util.Log.w(TAG, "onEvent: " + event);
         if (BuildConfig.DEBUG) android.util.Log.w(TAG, "onEvent:1 " + event.getCode());
         if (BuildConfig.DEBUG) android.util.Log.w(TAG, "onEvent:2 " + event.getMask());
@@ -628,6 +631,8 @@ public class TrimeService extends InputMethodService {
     }
 
     public void onKey(int keyCode, int mask) {
+        // ★ 2026-10-12：物理/硬件按键同样收起剪贴板建议条
+        dismissClipboardSuggestion();
         if (BuildConfig.DEBUG) android.util.Log.w(TAG, "onKey: " + keyCode);
         // ★★ 2026-10-10 本地定制：空格左右滑 = 移动文本光标。
         //   "Left"/"Right" → KEYCODE_DPAD_LEFT/RIGHT；原本会先被 onRimeKey 送进 RIME 引擎，
@@ -1603,6 +1608,10 @@ public class TrimeService extends InputMethodService {
                                 String text = addedText.toString();
                                 addClipboard(text);
                                 lastProcessTime = currentTime;
+                                // ★★ 2026-10-12 本地定制：复制之后把内容显示到工具栏上
+                                //   （同文 ClipboardSuggestionUi 的做法）⇒ 点一下就能粘贴，
+                                //   不必再「点粘贴键 → 打开剪贴板面板 → 点条目」两步走。
+                                showClipboardSuggestion(text);
                             }
                         }
                     }
@@ -1673,6 +1682,28 @@ public class TrimeService extends InputMethodService {
 
     public void showClipboardView(boolean b) {
         mRootInputView.showClipboardView(b);
+    }
+
+    /**
+     * ★★ 2026-10-12 本地定制：把剪贴板内容显示到工具栏上（同文 ClipboardSuggestionUi 的行为）。
+     * 由 {@link #registerClipEvents()} 的剪贴板监听调用。
+     */
+    public void showClipboardSuggestion(CharSequence text) {
+        if (mRootInputView == null) return;
+        final CharSequence t = text;
+        // 剪贴板回调可能来自非 UI 线程 ⇒ 统一切回主线程
+        mRootInputView.post(new Runnable() {
+            @Override
+            public void run() {
+                if (mRootInputView != null) mRootInputView.showClipboardSuggestion(t);
+            }
+        });
+    }
+
+    /** ★ 2026-10-12：收起工具栏上的剪贴板建议条（任何按键都会调它）。 */
+    public void dismissClipboardSuggestion() {
+        if (mRootInputView == null) return;
+        mRootInputView.dismissClipboardSuggestion();
     }
 
     private void showToolbarView(boolean b) {

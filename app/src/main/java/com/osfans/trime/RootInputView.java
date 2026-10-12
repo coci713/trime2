@@ -871,6 +871,20 @@ public class RootInputView extends FrameLayout {
         }
     }
 
+    /** ★ 2026-10-12：复制到剪贴板后，把内容显示到工具栏上（同文行为）。 */
+    public void showClipboardSuggestion(CharSequence text) {
+        if (mCandidateView != null) {
+            mCandidateView.showClipboardSuggestion(text);
+        }
+    }
+
+    /** ★ 2026-10-12：收起工具栏上的剪贴板建议条。 */
+    public void dismissClipboardSuggestion() {
+        if (mCandidateView != null) {
+            mCandidateView.dismissClipboardSuggestion();
+        }
+    }
+
     public void setAsciiMode(boolean asciiMode) {
         mInputView.setAsciiMode(asciiMode);
     }
