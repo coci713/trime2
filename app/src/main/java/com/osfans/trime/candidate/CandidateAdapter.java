@@ -17,6 +17,7 @@ import android.view.MotionEvent;
 import android.view.SubMenu;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.TextView;
@@ -48,7 +49,13 @@ public class CandidateAdapter extends RecyclerView.Adapter<CandidateAdapter.Cand
     private int oldIdx;
     private final Drawable mCandidatePressedBackground;
     private final Handler mHandler = new Handler();
-    /** ★ 本地定制：提示码（comment）是否放在候选字【上方】。false ⇒ 放在候选字【右侧】。 */
+    /**
+     * ★ 本地定制：提示码（comment）是否放在候选字【上方】。
+     * <ul>
+     *   <li>{@code true}（默认）= 提示码贴顶、候选字绝对居中（FrameLayout 叠放，两者互不挤占）</li>
+     *   <li>{@code false}       = 提示码在候选字【右侧】（横排）</li>
+     * </ul>
+     */
     private final boolean mCommentOnTop;
 
     public CandidateAdapter(ArrayList<CandidateItem> data) {
@@ -75,22 +82,40 @@ public class CandidateAdapter extends RecyclerView.Adapter<CandidateAdapter.Cand
     @Override
     public CandidateAdapter.CandidateViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
         Context context = parent.getContext();
-        // 1. 创建容器（相当于 XML 里的 LinearLayout）
-        LinearLayout layout = new LinearLayout(context) {
-            @Override
-            public CharSequence getAccessibilityClassName() {
-                return "com.nirenr.trime.candidate.CandidateItem";
-            }
-        };
-        layout.setGravity(Gravity.CENTER);
+        // 1. 创建容器
+        //    ★★ 2026-10-12 本地定制 ★★
+        //    comment_on_top = true 时**不再**用「竖向 LinearLayout + 按字号分权重」那套：
+        //      旧写法 comment 拿 commentTextSize、text 拿 textTextSize 去分竖向空间，
+        //      12 : 21 ⇒ 候选字只占下面 64%，中心被推到 68% 处（用户：「会把字挤到下面」），
+        //      candidate.height 只有 46dp 时正文还会被裁底。
+        //      现在改成 FrameLayout **叠放**：候选字 Gravity.CENTER（绝对居中），
+        //      提示码 Gravity.TOP|CENTER_HORIZONTAL（贴顶，尽量往上放），两者互不挤占。
+        //    comment_on_top = false 仍是横排（正文在左、提示码在右）。
+        ViewGroup layout;
+        if (mCommentOnTop) {
+            layout = new FrameLayout(context) {
+                @Override
+                public CharSequence getAccessibilityClassName() {
+                    return "com.nirenr.trime.candidate.CandidateItem";
+                }
+            };
+        } else {
+            LinearLayout linear = new LinearLayout(context) {
+                @Override
+                public CharSequence getAccessibilityClassName() {
+                    return "com.nirenr.trime.candidate.CandidateItem";
+                }
+            };
+            linear.setOrientation(LinearLayout.HORIZONTAL);
+            linear.setGravity(Gravity.CENTER);
+            layout = linear;
+        }
         // 在 onCreateViewHolder 里的 layout 设置之后添加
         //TypedValue outValue = new TypedValue();
         //context.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, outValue, true);
         //layout.setBackgroundResource(outValue.resourceId);
         layout.setClickable(true);
-        // ★ 本地定制：comment_on_top = false 时改成横排（正文在左、提示码在右）
-        layout.setOrientation(mCommentOnTop ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
-        // 内边距：左右 8dp, 上下 2dp
+        // 内边距：左右 12dp, 上下 1dp
         int px8 = ThemeManager.dp2px(12);
         int px1 = ThemeManager.dp2px(1);
         layout.setPadding(px8, px1, px8, px1);
@@ -108,7 +133,11 @@ public class CandidateAdapter extends RecyclerView.Adapter<CandidateAdapter.Cand
         tvComment.setGravity(Gravity.CENTER);
         tvComment.setTextColor(mCommentStyle.getTextColor(0xff444444));
         tvComment.setTextSize(TypedValue.COMPLEX_UNIT_DIP, mCommentStyle.getTextSize(12));
-        tvComment.setIncludeFontPadding(true);
+        // ★★ 2026-10-12 本地定制：提示码关掉 includeFontPadding。
+        //   includeFontPadding=true 时 TextView 高 ≈ 1.33×字号，多出来的上下留白会把
+        //   提示码整体**往下压** ⇒ 叠放（comment_on_top=true）时正好压到候选字头顶上。
+        //   关掉后 TextView 高 ≈ 字体 ascent+descent，提示码能真正贴到候选栏最上沿。
+        tvComment.setIncludeFontPadding(false);
         tvComment.setTypeface(mCommentStyle.getFont());
 
         TextView tvText = new TextView(context);
@@ -123,15 +152,16 @@ public class CandidateAdapter extends RecyclerView.Adapter<CandidateAdapter.Cand
         tvText.setIncludeFontPadding(true); // 去除由于字体规范导致的额外内边距
         tvText.setTypeface(mCandidateStyle.getFont());
         if (mCommentOnTop) {
-            // 原行为：竖排 —— 提示码在上、正文在下，用字号当权重分配竖向空间
-            LinearLayout.LayoutParams commentLp = new LinearLayout.LayoutParams(
+            // ★★ 2026-10-12：叠放布局 —— 候选字绝对居中，提示码贴顶居中。
+            //   两者不再互相挤占竖向空间（旧版按字号权重切，正文被压到下半区）。
+            FrameLayout.LayoutParams commentLp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                    0, tvComment.getTextSize());
-            commentLp.gravity = Gravity.CENTER;
-            LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                    0, tvText.getTextSize());
-            textLp.gravity = Gravity.CENTER;
+                    Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+            FrameLayout.LayoutParams textLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER);
             layout.addView(tvComment, commentLp);
             layout.addView(tvText, textLp);
         } else {
