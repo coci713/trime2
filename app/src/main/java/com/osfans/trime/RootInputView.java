@@ -864,6 +864,13 @@ public class RootInputView extends FrameLayout {
         mCandidateView.showToolbarView(b);
     }
 
+    /** ★ 2026-10-12：语音输入状态转发给候选栏/工具栏（语音键变色） */
+    public void setVoiceState(int state) {
+        if (mCandidateView != null) {
+            mCandidateView.setVoiceState(state);
+        }
+    }
+
     public void setAsciiMode(boolean asciiMode) {
         mInputView.setAsciiMode(asciiMode);
     }

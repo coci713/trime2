@@ -1676,6 +1676,18 @@ public class TrimeService extends InputMethodService {
         mRootInputView.showToolbarView(b);
     }
 
+    // ★ 2026-10-12：语音输入状态常量（主题工具栏的语音键用它变色，让用户看到输入状态）
+    public static final int VOICE_IDLE = 0;      // 空闲
+    public static final int VOICE_LISTENING = 1; // 正在听（录音中）
+    public static final int VOICE_BUSY = 2;      // 说完了，正在识别
+
+    /** ★ 2026-10-12：把语音状态转发给输入视图（语音键变色） */
+    public void setVoiceState(int state) {
+        if (mRootInputView != null) {
+            mRootInputView.setVoiceState(state);
+        }
+    }
+
     public void restart() {
         mRime.restart();
     }

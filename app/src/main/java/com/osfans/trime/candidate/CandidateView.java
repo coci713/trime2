@@ -216,6 +216,13 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
         }
     }
 
+    /** ★ 2026-10-12：语音输入状态转发给工具栏（语音键变色） */
+    public void setVoiceState(int state) {
+        if (mToolbarView != null) {
+            mToolbarView.setVoiceState(state);
+        }
+    }
+
     public void setSchema(String id) {
         mToolbarView.setSchema(id);
     }

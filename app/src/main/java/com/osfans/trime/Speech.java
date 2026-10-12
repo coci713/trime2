@@ -193,7 +193,7 @@ class Speech implements RecognitionListener, RecognizerListener {
     private void startListening() {
         if (vSpeech != null) {
             vSpeech.startInputting();
-            state = STATE_START;
+            setState(STATE_START);
         } else if (speech != null) {
             recognizerIntent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             recognizerIntent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
@@ -202,15 +202,16 @@ class Speech implements RecognitionListener, RecognizerListener {
             //recognizerIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             //recognizerIntent.putExtra(RecognizerIntent.EXTRA_PROMPT, "開始語音");
             speech.startListening(recognizerIntent);
-            state = STATE_START;
+            setState(STATE_START);
         }
 
     }
 
     public void cancel() {
         playSound(mSoundCancel);
-        state = STATE_CANCEL;
+        setState(STATE_CANCEL);
         vibrate();
+        showPartial("");
         if (vSpeech != null)
             vSpeech.cancel();
         if (speech != null)
@@ -241,7 +242,7 @@ class Speech implements RecognitionListener, RecognizerListener {
 
     @Override
     public void onBeginningOfSpeech() {
-        state = STATE_BEGIN;
+        setState(STATE_BEGIN);
         Log.i(TAG, "onBeginningOfSpeech");
     }
 
@@ -252,7 +253,7 @@ class Speech implements RecognitionListener, RecognizerListener {
 
     @Override
     public void onEndOfSpeech() {
-        state = STATE_END;
+        setState(STATE_END);
         Log.i(TAG, "onEndOfSpeech");
         playSound(mSoundEnd);
         //alert("正在识别...");
@@ -260,7 +261,8 @@ class Speech implements RecognitionListener, RecognizerListener {
 
     @Override
     public void onError(int errorCode) {
-        state = STATE_ERROR;
+        setState(STATE_ERROR);
+        showPartial("");
         //speech.stopListening();
         //speech.destroy();
         String errorMessage = getErrorText(errorCode);
@@ -280,7 +282,7 @@ class Speech implements RecognitionListener, RecognizerListener {
 
     @Override
     public void onReadyForSpeech(Bundle arg0) {
-        state = STATE_READY;
+        setState(STATE_READY);
         Log.i(TAG, "onReadyForSpeech");
         //alert("开始说话：");
         playSound(mSoundStart);
@@ -293,7 +295,8 @@ class Speech implements RecognitionListener, RecognizerListener {
             return;
         //stop();
         playSound(mSoundSuccess);
-        state = STATE_DONE;
+        setState(STATE_DONE);
+        showPartial("");
         //Log.i(TAG, "onResults"+results);
         TrimeService trime = TrimeService.getInstance();
         if (trime == null) return;
@@ -367,10 +370,59 @@ class Speech implements RecognitionListener, RecognizerListener {
         return state;
     }
 
+    // ★★ 2026-10-12：语音输入状态可视化
+    //   原来点完语音键，除了提示音之外屏幕上没有任何变化，用户不知道到底在不在录。
+    //   现在：① 状态变化 ⇒ 通知界面给工具栏的语音键变色（正在听=红 / 正在识别=橙）
+    //        ② 中间识别结果 ⇒ 用 setComposingText 实时显示在预编辑条上
+    private void setState(int s) {
+        state = s;
+        notifyVoiceState();
+    }
+
+    private void notifyVoiceState() {
+        final TrimeService trime = TrimeService.getInstance();
+        if (trime == null || trime.getHandler() == null)
+            return;
+        final int s = state;
+        trime.getHandler().post(new Runnable() {
+            @Override
+            public void run() {
+                int v;
+                switch (s) {
+                    case STATE_READY:
+                    case STATE_START:
+                    case STATE_BEGIN:
+                        v = TrimeService.VOICE_LISTENING;
+                        break;
+                    case STATE_END:
+                        v = TrimeService.VOICE_BUSY;
+                        break;
+                    default:
+                        v = TrimeService.VOICE_IDLE;
+                        break;
+                }
+                trime.setVoiceState(v);
+            }
+        });
+    }
+
+    private void showPartial(String text) {
+        TrimeService trime = TrimeService.getInstance();
+        if (trime != null)
+            trime.setComposingText(text == null ? "" : text);
+    }
+
+    @Override
+    public void onPartial(String text) {
+        if (TextUtils.isEmpty(text))
+            return;
+        showPartial(text);
+    }
+
 
     @Override
     public void onReady() {
-        state = STATE_READY;
+        setState(STATE_READY);
         Log.i(TAG, "onReadyForSpeech");
         //alert("开始说话：");
         playSound(mSoundStart);
@@ -393,7 +445,8 @@ class Speech implements RecognitionListener, RecognizerListener {
             return;
         //stop();
         playSound(mSoundSuccess);
-        state = STATE_DONE;
+        setState(STATE_DONE);
+        showPartial("");
         TrimeService trime = TrimeService.getInstance();
         if (trime == null) return;
         boolean s2t2 = Function.getPref(context).getBoolean("voice_input_s2t", false);
@@ -418,7 +471,8 @@ class Speech implements RecognitionListener, RecognizerListener {
 
     @Override
     public void onError(String msg) {
-        state = STATE_ERROR;
+        setState(STATE_ERROR);
+        showPartial("");
         alert(msg);
         playSound(mSoundError);
     }
