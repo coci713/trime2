@@ -83,6 +83,9 @@ public class InputView extends FrameLayout implements ResourceFinder {
         ModifierState.setShifted(false);
         ModifierState.setShiftLock(false);
         addView(keyboardView, 0, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // ★★ 单手模式：新构造 / 缓存复用的键盘都按服务里的当前状态重排一次
+        TrimeService svc = TrimeService.getInstance();
+        if (svc != null) setOneHand(svc.getOneHand());
         if (oldView != null) {
             // 旧键盘淡出
             oldView.animate()
@@ -105,6 +108,9 @@ public class InputView extends FrameLayout implements ResourceFinder {
             ((ViewGroup) parent).removeView(keyboardView);
         }
         addView(keyboardView, 0, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // ★★ 单手模式：同上（Lua 注入的 View 也会走到这里）
+        TrimeService svc = TrimeService.getInstance();
+        if (svc != null) setOneHand(svc.getOneHand());
         if (oldView != null) {
             // 旧键盘淡出
             oldView.animate()
@@ -345,5 +351,19 @@ public class InputView extends FrameLayout implements ResourceFinder {
 
     public View getKeyboardView() {
         return mKeyboardView;
+    }
+
+    /**
+     * ★★ 单手模式（程序侧特性，主题无关）：把当前键盘重排到屏幕一侧。
+     *
+     * <p>由 {@link TrimeService#setOneHand} 在切换时调用；每次装键盘
+     * （{@link #setKeyboardView}）后也会按服务里的当前状态补一次，
+     * 保证缓存复用 / 新构造的视图状态一致。只有 RowKeyboardView 支持
+     * （Q40 / 小鹤的主键盘都是它），其它类型（符号面板等）忽略。
+     */
+    public void setOneHand(String mode) {
+        if (mKeyboardView instanceof RowKeyboardView) {
+            ((RowKeyboardView) mKeyboardView).setOneHand(mode);
+        }
     }
 }

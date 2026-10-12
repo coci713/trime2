@@ -27,6 +27,7 @@ import com.osfans.trime.core.RimeConfig;
 import com.osfans.trime.core.RimeSchema;
 import com.osfans.trime.theme.ThemeManager;
 import com.osfans.trime.util.Function;
+import com.osfans.trime.TrimeService;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -38,15 +39,18 @@ import java.util.List;
  * 直接弹出「选择方案」列表。用户要求这里换成**当前方案的开关**
  * （wubi092.schema.yaml 里由 OpenCC 实现的 简体/繁体、字典/释义、注/音 等）。
  *
- * <p>现在的行为：Windows 键 ⇒ 本面板。每个开关一行，行内把该开关的**所有状态**并排画出来，
- * 当前生效的那个高亮；点某一项直接切到该项，点行的空白处循环切换。
- * 底部「选择方案」按钮仍然可以打开原来的方案列表（功能没丢）。
+ * <p>现在的行为：Windows 键 ⇒ 本面板。每个开关是一个**循环按钮**（按钮上显示当前状态，
+ * 点一下切到下一个状态），一行放 {@link #PER_ROW} 个；单手键盘开关也并在这一列表里
+ * （跟着「UTF-8」那一行走）。底部「选择方案」按钮仍然可以打开原来的方案列表。
  *
  * <p>开关清单来自 libRime 解析的 schema 配置（{@link RimeSchema#getSwitches()}），
  * 切换统一走 {@link Rime#setRimeOption}，与 rime 引擎原生行为一致，改完下一次输入即生效。
  */
 public class SwitchDialog {
     private static final String TAG = "SwitchDialog";
+
+    /** 开关面板每行放几个。2026-10-13 起每个开关只剩一个循环按钮，一行放 3 个，行数更少。 */
+    private static final int PER_ROW = 3;
 
     private AlertDialog mDialog;
     private IBinder mWindowToken;
@@ -81,13 +85,7 @@ public class SwitchDialog {
         loadSwitches(schemaId);
         Log.w(TAG, "schema=" + schemaId + " switches=" + mSwitches.size());
 
-        if (mSwitches.isEmpty()) {
-            builder.setMessage("当前方案没有可切换的开关");
-            mDialog = builder.create();
-            return;
-        }
-
-        // 2. 自定义列表视图
+        // 2. 自定义列表视图（单手开关 + 本方案的开关，一行两个）
         mList = new LinearLayout(context);
         mList.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(6);
@@ -107,78 +105,182 @@ public class SwitchDialog {
         mList.removeAllViews();
 
         final boolean night = isNight();
-        final int activeBg = night ? 0xFF3B6EA5 : 0xFF2F6FD0;
         final int idleColor = night ? 0xFF9AA0A6 : 0xFF7A8085;
+        final int activeBg = night ? 0xFF3B6EA5 : 0xFF2F6FD0;
 
+        // ★★ 2026-10-13 用户要求：单手开关只做一个，并到「UTF-8」那一行，
+        //   不再顶部单独占一行、也不放「左手/右手」—— 换手点键盘空侧的箭头图标即可。
+        final List<LinearLayout> cells = new ArrayList<>();
+        final int ohAt = oneHandInsertIndex();
         for (int i = 0; i < mSwitches.size(); i++) {
-            final RimeSchema.Switch sw = mSwitches.get(i);
-            final List<String> states = sw.getStates();
-            final int active = activeIndex(sw);
+            if (i == ohAt) cells.add(buildOneHandCell(activeBg, idleColor));
+            cells.add(buildSwitchCell(mSwitches.get(i), activeBg, idleColor));
+        }
+        if (ohAt >= mSwitches.size()) cells.add(buildOneHandCell(activeBg, idleColor));
 
+        // ★ 2026-10-13 用户要求：每个开关只剩一个「显示当前状态」的按钮（点一下切下一个
+        //   状态，循环），不再并排显示全部状态 ⇒ 一行可以放 PER_ROW 个，行数更少。
+        for (int i = 0; i < cells.size(); i += PER_ROW) {
             LinearLayout row = new LinearLayout(mContext);
             row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            int vp = dp(8);
-            row.setPadding(vp, vp, vp, vp);
-            row.setClickable(true);
-            // 点行的空白处 = 循环到下一个状态
-            row.setOnClickListener(v -> {
-                if (states.size() < 2) return;
-                select(sw, (activeIndex(sw) + 1) % states.size());
-                fillRows();
-            });
+            row.setPadding(0, dp(4), 0, dp(4));
 
-            for (int s = 0; s < states.size(); s++) {
-                final int idx = s;
-                TextView tv = new TextView(mContext);
-                tv.setText(states.get(s));
-                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-                tv.setGravity(Gravity.CENTER);
-                int hp = dp(15), vpad = dp(7);
-                tv.setPadding(hp, vpad, hp, vpad);
-                tv.setSingleLine(true);
-                tv.setClickable(true);
-                tv.setOnClickListener(v -> {
-                    select(sw, idx);
-                    fillRows();
-                });
-
-                GradientDrawable bg = new GradientDrawable();
-                bg.setCornerRadius(dp(16));
-                if (s == active) {
-                    bg.setColor(activeBg);
-                    tv.setTextColor(Color.WHITE);
-                    tv.setTypeface(null, Typeface.BOLD);
-                } else {
-                    bg.setColor(Color.TRANSPARENT);
-                    tv.setTextColor(idleColor);
-                    tv.setTypeface(null, Typeface.NORMAL);
-                }
-                tv.setBackground(bg);
-
-                LinearLayout.LayoutParams lp =
-                        new LinearLayout.LayoutParams(
-                                LinearLayout.LayoutParams.WRAP_CONTENT,
-                                LinearLayout.LayoutParams.WRAP_CONTENT);
-                if (s > 0) lp.leftMargin = dp(8);
-                row.addView(tv, lp);
+            for (int j = 0; j < PER_ROW && i + j < cells.size(); j++) {
+                row.addView(cells.get(i + j), new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             }
 
-            mList.addView(
-                    row,
-                    new LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT));
+            mList.addView(row, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT));
 
-            if (i < mSwitches.size() - 1) {
+            // 每行之间加分隔线
+            if (i + PER_ROW < cells.size()) {
                 View div = new View(mContext);
                 div.setBackgroundColor(night ? 0x22FFFFFF : 0x14000000);
-                mList.addView(
-                        div,
-                        new LinearLayout.LayoutParams(
-                                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
+                mList.addView(div, new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
             }
         }
+
+        if (mSwitches.isEmpty()) {
+            TextView note = new TextView(mContext);
+            note.setText("（当前方案没有可切换的开关）");
+            note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            note.setTextColor(idleColor);
+            int np = dp(10);
+            note.setPadding(np, np, np, np);
+            mList.addView(note,
+                    new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT));
+        }
+    }
+
+    /** 单手开关插到哪个开关的位置（用户要求：放到「UTF-8」那一行）。找不到 UTF-8 就排最后。 */
+    private int oneHandInsertIndex() {
+        for (int i = 0; i < mSwitches.size(); i++) {
+            List<String> st = mSwitches.get(i).getStates();
+            if (st == null) continue;
+            for (String s : st) {
+                if (s != null && s.equalsIgnoreCase("UTF-8")) {
+                    // 若它后面在本行还有空位就插它后面（正好同一行）；已在行末就排最后
+                    return (i % PER_ROW != PER_ROW - 1) ? i + 1 : mSwitches.size();
+                }
+            }
+        }
+        return mSwitches.size();
+    }
+
+    /** 状态 chip 选中回调（点 chip 或点单元格空白处）。 */
+    private interface OnStatePick {
+        void pick(int idx);
+    }
+
+    /** 单个开关格：小号开关名 + 一个显示「当前状态」的按钮，点一下切到下一个状态（循环）。 */
+    private LinearLayout buildSwitchCell(RimeSchema.Switch sw, int activeBg, int idleColor) {
+        final List<String> states = sw.getStates();
+        return buildCell(niceSwitchName(sw), states, activeIndex(sw), activeBg, idleColor,
+                idx -> select(sw, idx));
+    }
+
+    /** 单手键盘开关格（视觉与其它开关完全一致）：两态「关 / 单手」。 */
+    private LinearLayout buildOneHandCell(int activeBg, int idleColor) {
+        final boolean on = !"off".equals(currentOneHandState());
+        return buildCell("单手键盘", java.util.Arrays.asList("关", "单手"), on ? 1 : 0,
+                activeBg, idleColor,
+                idx -> {
+                    TrimeService svc = TrimeService.getInstance();
+                    // 开启时沿用上次的手向（默认左手）；换手点键盘空侧的箭头图标
+                    svc.setOneHand(idx == 1 ? svc.getOneHandLastHand() : "");
+                });
+    }
+
+    /**
+     * 开关格通用骨架：小号开关名 + 一个圆角按钮，按钮上显示**当前状态**的文字。
+     *
+     * <p>点按钮（或单元格空白）= 切到下一个状态，到头循环。第 0 态（关/默认）用描边空心
+     * 样式，其余态用实底高亮 ⇒ 一眼能看出当前是开还是关。
+     */
+    private LinearLayout buildCell(String name, List<String> states, int active,
+            int activeBg, int idleColor, OnStatePick pick) {
+        final int cur = Math.min(Math.max(active, 0), Math.max(0, states.size() - 1));
+        final int next = (cur + 1) % states.size();
+
+        LinearLayout cell = new LinearLayout(mContext);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(6);
+        cell.setPadding(pad, pad, pad, pad);
+        // 点单元格空白处 = 同样切到下一个状态
+        cell.setOnClickListener(v -> {
+            pick.pick(next);
+            fillRows();
+        });
+
+        TextView nameTv = new TextView(mContext);
+        nameTv.setText(name);
+        nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        nameTv.setTextColor(idleColor);
+        nameTv.setSingleLine(true);
+        nameTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        nameTv.setPadding(0, 0, 0, dp(3));
+        cell.addView(nameTv, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView btn = new TextView(mContext);
+        btn.setText(states.get(cur));
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        btn.setGravity(Gravity.CENTER);
+        int hp = dp(10), vpad = dp(7);
+        btn.setPadding(hp, vpad, hp, vpad);
+        btn.setSingleLine(true);
+        btn.setClickable(true);
+        btn.setOnClickListener(v -> {
+            pick.pick(next);
+            fillRows();
+        });
+
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(16));
+        if (cur == 0) {
+            // 第 0 态（关 / 默认）：空心描边
+            bg.setColor(Color.TRANSPARENT);
+            bg.setStroke(Math.max(1, dp(1)), idleColor);
+            btn.setTextColor(idleColor);
+            btn.setTypeface(null, Typeface.NORMAL);
+        } else {
+            bg.setColor(activeBg);
+            btn.setTextColor(Color.WHITE);
+            btn.setTypeface(null, Typeface.BOLD);
+        }
+        btn.setBackground(bg);
+        cell.addView(btn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        return cell;
+    }
+
+    /** 开关名用 name；为空时退到 options 里的第一个 option 名。 */
+    private String niceSwitchName(RimeSchema.Switch sw) {
+        String n = sw.getName();
+        if (n == null || n.isEmpty()) {
+            List<String> opts = sw.getOptions();
+            n = !opts.isEmpty() ? opts.get(0) : "";
+        }
+        return n;
+    }
+
+    // ------------------------------------------------------------------ 单手键盘开关
+
+    /** 当前单手状态："left" / "right" / "off"（读 TrimeService 的程序侧状态）。 */
+    private String currentOneHandState() {
+        try {
+            String m = TrimeService.getInstance().getOneHand();
+            if ("left".equals(m) || "right".equals(m)) return m;
+        } catch (Exception ignored) {
+        }
+        return "off";
     }
 
     // ------------------------------------------------------------------ 开关清单加载

@@ -1132,6 +1132,40 @@ public class TrimeService extends InputMethodService {
         mRootInputView.setKeyboard(id);
     }
 
+    // ═══════════════════════════════════════════════════════════════
+    // ★★ 单手模式（2026-10-13 起为**程序侧**实现，与主题完全无关）
+    //
+    //   状态："" = 普通 / "left" / "right"。
+    //   切换入口：① ⊞ 菜单（SwitchDialog 顶部三态 chip）；
+    //             ② 键盘空侧竖条上的浮动把手（RowKeyboardView.OneHandHandle）。
+    //   RowKeyboardView 构造时读这里，之后 setOneHand() 即时重排当前键盘
+    //   （不重建、不切 id、不走 mViewCache ⇒ 不存在 lock 顶替 ".default" 的坑）。
+    // ═══════════════════════════════════════════════════════════════
+    private String mOneHandMode = "";
+
+    /** 上次使用的手向（再次从菜单开启单手时沿用，免得每次都要重新点箭头换手）。 */
+    private String mOneHandLast = "left";
+
+    public String getOneHand() {
+        return mOneHandMode;
+    }
+
+    public String getOneHandLastHand() {
+        return mOneHandLast;
+    }
+
+    public void setOneHand(String mode) {
+        String m = ("left".equals(mode) || "right".equals(mode)) ? mode : "";
+        if (m.equals(mOneHandMode)) return;
+        mOneHandMode = m;
+        if (!m.isEmpty()) mOneHandLast = m;
+        Log.w("TrimeService", "setOneHand: " + m);
+        if (mRootInputView != null) {
+            InputView iv = mRootInputView.getInputView();
+            if (iv != null) iv.setOneHand(m);
+        }
+    }
+
     public void setKeyboard(View id) {
         mRootInputView.showCustomView(id);
     }
