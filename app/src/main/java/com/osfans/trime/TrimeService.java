@@ -34,6 +34,8 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.CursorAnchorInfo;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.ExtractedText;
+import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
@@ -57,7 +59,7 @@ import com.osfans.trime.dialog.KeyboardDialog;
 import com.osfans.trime.dialog.OptionsDialog;
 import com.osfans.trime.dialog.SchemaGroupDialog;
 import com.osfans.trime.dialog.StyleDialog;
-import com.osfans.trime.dialog.SwitchDialog;
+import com.osfans.trime.dialog.SwitchBoard;
 import com.osfans.trime.dialog.ThemeDialog;
 import com.osfans.trime.enums.InlineModeType;
 import com.osfans.trime.enums.WindowsPositionType;
@@ -112,6 +114,8 @@ public class TrimeService extends InputMethodService {
     private int mClipboardSize = 300;
     private ArrayList<String> mPhrase;
     private RootInputView mRootInputView;
+    /** ★ 2026-10-12：⊞「方案开关板」单例（挂在键盘区域原地展开，非对话框）。 */
+    private SwitchBoard mSwitchBoard;
     private int orientation;
     private int uiMode;
     private String mLastInputClass;
@@ -270,6 +274,21 @@ public class TrimeService extends InputMethodService {
         return mRootInputView;
     }
 
+    /**
+     * ★ 2026-10-12 本地定制：供「方案开关板」{@code SwitchBoard} 把面板挂到键盘区域用。
+     */
+    public RootInputView getRootInputView() {
+        return mRootInputView;
+    }
+
+    /**
+     * ★ 2026-10-12 本地定制：把 IME 窗口 token 暴露给包外的对话框
+     * （{@code ThemeDialog} / {@code OptionsDialog} 需要它才能正确挂到输入法窗口上）。
+     */
+    public IBinder getImeToken() {
+        return getToken();
+    }
+
     @Override
     public void onConfigureWindow(Window win, boolean isFullscreen, boolean isCandidatesOnly) {
         super.onConfigureWindow(win, isFullscreen, isCandidatesOnly);
@@ -373,6 +392,8 @@ public class TrimeService extends InputMethodService {
     @Override
     public void onFinishInputView(boolean finishingInput) {
         super.onFinishInputView(finishingInput);
+        // ★ 2026-10-12：键盘收起时一并收掉「方案开关板」，避免残留浮层。
+        if (mSwitchBoard != null) mSwitchBoard.dismiss();
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) {
             // 退出时显式关闭监听，防止内存泄漏或状态错乱
@@ -386,6 +407,8 @@ public class TrimeService extends InputMethodService {
         //if (BuildConfig.DEBUG)
             android.util.Log.w(TAG, "onStartInput: " + attribute + ":" + restarting);
         super.onStartInput(attribute, restarting);
+        // ★ 2026-10-12：切换输入框时收掉「方案开关板」（面板是键盘区域的浮层）。
+        if (mSwitchBoard != null) mSwitchBoard.dismiss();
         mShowComposingText = ThemeManager.getStyle().getStyle("composition", ThemeManager.getStyle().getStyle("preedit")).getBoolean("show", true);
         inlinePreedit = ThemeManager.getInlinePreedit();
         // 获取 imeOptions 整数值
@@ -608,9 +631,11 @@ public class TrimeService extends InputMethodService {
                     showColorDialog();
                     break;
                 case KeyEvent.KEYCODE_MENU:
-                    // ★★ 2026-10-12 本地定制：Windows 键（TB_menu）改为打开「方案开关」面板
-                    //   （简繁 / 释义 / 注音 等 OpenCC 开关），原「选择方案」列表移到该面板的按钮里。
-                    new SwitchDialog(this).show(getToken());
+                    // ★★ 2026-10-12 本地定制：Windows 键（TB_menu）改为打开「方案开关」板
+                    //   （简繁 / 释义 / 注音 等 OpenCC 开关），照同文做法**在键盘位置原地展开**
+                    //   （挂在 RootInputView 的键盘区域容器上），再按一次即关闭。
+                    if (mSwitchBoard == null) mSwitchBoard = new SwitchBoard(this);
+                    mSwitchBoard.toggle();
                     break;
                 default:
                     onKey(event.getCode(), event.getMask());
@@ -640,6 +665,15 @@ public class TrimeService extends InputMethodService {
         //   这里让方向键直接转发给编辑器，RIME 不再拦截（原 DPAD 候选导航代码已注释，无副作用）。
         if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
             if (BuildConfig.DEBUG) android.util.Log.w(TAG, "onKey DPAD->editor cursor: " + keyCode);
+            // ★★ 2026-10-13 本地定制：光标左右移改用 InputConnection.setSelection()，
+            //   不再把 DPAD 键事件丢给编辑器。原因：DPAD 走到文本首/尾时，EditText 的
+            //   onKeyDown 返回 false，事件继续冒泡到 ViewRootImpl 做焦点查找（focusSearch）
+            //   ⇒ 焦点跳到相邻控件，表现为「空格滑到尽头，光标跑出输入框」（用户报的问题）。
+            //   setSelection 由编辑器自己 clamp 在文本范围内，绝不会越界。
+            //   带 Shift/Ctrl 修饰（选字等）时仍走原生键事件，保留原语义。
+            boolean shifted = mRootInputView != null && mRootInputView.isShifted();
+            if (mask == 0 && !shifted
+                    && moveCursorBy(keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1)) return;
             sendDownUpKeyEvents(keyCode, mask);
             return;
         }
@@ -1136,7 +1170,7 @@ public class TrimeService extends InputMethodService {
     // ★★ 单手模式（2026-10-13 起为**程序侧**实现，与主题完全无关）
     //
     //   状态："" = 普通 / "left" / "right"。
-    //   切换入口：① ⊞ 菜单（SwitchDialog 顶部三态 chip）；
+    //   切换入口：① ⊞ 菜单（SwitchBoard 里的「单手键盘」大方格，与 UTF-8 同排）；
     //             ② 键盘空侧竖条上的浮动把手（RowKeyboardView.OneHandHandle）。
     //   RowKeyboardView 构造时读这里，之后 setOneHand() 即时重排当前键盘
     //   （不重建、不切 id、不走 mViewCache ⇒ 不存在 lock 顶替 ".default" 的坑）。
@@ -1225,30 +1259,35 @@ public class TrimeService extends InputMethodService {
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return false;
         if (Event.hasModifier(mask, KeyEvent.META_CTRL_ON)) {
+            // ★ 2026-10-15：同文 hook_ctrl_a / hook_ctrl_cv / hook_ctrl_zy 开关。
+            //   中文2 原本无条件全拦，为不破坏既有习惯，三个默认 true；关掉该开关则放行给 App 自己处理。
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 if (code == KeyEvent.KEYCODE_V && Event.hasModifier(mask, KeyEvent.META_ALT_ON) && Event.hasModifier(mask, KeyEvent.META_SHIFT_ON))
                     return ic.performContextMenuAction(android.R.id.pasteAsPlainText);
                 if (code == KeyEvent.KEYCODE_S && Event.hasModifier(mask, KeyEvent.META_ALT_ON)) {
-                    if (ic.getSelectedText(0) == null)
+                    if (KeyboardPrefs.hookCtrlA() && ic.getSelectedText(0) == null)
                         ic.performContextMenuAction(android.R.id.selectAll);
                     return ic.performContextMenuAction(android.R.id.shareText);
                 }
-                if (code == KeyEvent.KEYCODE_Z) {
-                    if (Event.hasModifier(mask, KeyEvent.META_SHIFT_ON))
-                        return ic.performContextMenuAction(android.R.id.redo);
-
-                    return ic.performContextMenuAction(android.R.id.undo);
+                if (KeyboardPrefs.hookCtrlZY()) {
+                    if (code == KeyEvent.KEYCODE_Z) {
+                        if (Event.hasModifier(mask, KeyEvent.META_SHIFT_ON))
+                            return ic.performContextMenuAction(android.R.id.redo);
+                        return ic.performContextMenuAction(android.R.id.undo);
+                    }
                 }
             }
             if (code == KeyEvent.KEYCODE_DEL && Event.hasModifier(mask, KeyEvent.META_SHIFT_ON)) {
                 backToSentence();
                 return true;
             }
-            if (code == KeyEvent.KEYCODE_A)
+            if (KeyboardPrefs.hookCtrlA() && code == KeyEvent.KEYCODE_A)
                 return ic.performContextMenuAction(android.R.id.selectAll);
-            if (code == KeyEvent.KEYCODE_X) return ic.performContextMenuAction(android.R.id.cut);
-            if (code == KeyEvent.KEYCODE_C) return ic.performContextMenuAction(android.R.id.copy);
-            if (code == KeyEvent.KEYCODE_V) return ic.performContextMenuAction(android.R.id.paste);
+            if (KeyboardPrefs.hookCtrlCV()) {
+                if (code == KeyEvent.KEYCODE_X) return ic.performContextMenuAction(android.R.id.cut);
+                if (code == KeyEvent.KEYCODE_C) return ic.performContextMenuAction(android.R.id.copy);
+                if (code == KeyEvent.KEYCODE_V) return ic.performContextMenuAction(android.R.id.paste);
+            }
         }
         return false;
     }
@@ -1267,6 +1306,49 @@ public class TrimeService extends InputMethodService {
             }
         }
         if (text.length() < 128) ic.deleteSurroundingText(text.length(), 0);
+    }
+
+    /**
+     * ★★ 2026-10-13 本地定制：把光标左右移动 delta 个字符（-1 = 左，+1 = 右）。
+     * <p>
+     * 为什么不用 {@code sendDownUpKeyEvents(KEYCODE_DPAD_*)}：DPAD 键事件经
+     * {@link InputConnection#sendKeyEvent} 交给编辑器后，若 EditText 已无法再移动
+     * （光标在文本开头/结尾），它的 {@code onKeyDown} 会返回 false，事件继续冒泡到
+     * {@code ViewRootImpl} 触发**焦点查找**（focusSearch），焦点于是跳到相邻控件 ——
+     * 这就是用户反馈的「空格滑动移动光标会移出输入框」。用 {@code setSelection} 则完全
+     * 由编辑器自己把位置 clamp 在 [0, 文本长度] 内，不存在越界。
+     * <p>
+     * 另外，滑动发送的是「每 20px 一次」的高频事件，{@code getExtractedText} 有跨进程
+     * 开销，但普通输入框文本量小（短信/聊天），实测可接受。
+     *
+     * @return true = 已处理（含「已在边界，吞掉事件」）；false = 拿不到编辑器状态，交给原逻辑
+     */
+    private boolean moveCursorBy(int delta) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return false;
+        ExtractedText et;
+        try {
+            et = ic.getExtractedText(new ExtractedTextRequest(), 0);
+        } catch (Exception e) {
+            return false;   // 编辑器已断开等异常情况，退回原生键事件
+        }
+        if (et == null || et.text == null) return false;
+        int selStart = et.selectionStart, selEnd = et.selectionEnd;
+        if (selStart < 0 || selEnd < 0) return false;
+        int len = et.text.length();
+        int target;
+        if (selStart != selEnd) {
+            // 有选区：先折叠到对应的一端（与编辑器原生方向键行为一致）
+            target = delta < 0 ? selStart : selEnd;
+        } else {
+            target = selStart + delta;
+            if (target < 0) target = 0;
+            if (target > len) target = len;
+        }
+        // 已在边界：吃掉事件，别让它冒泡出去把焦点带走
+        if (target == selStart && target == selEnd) return true;
+        ic.setSelection(target, target);
+        return true;
     }
 
     private void sendDownUpKeyEvents(int keyCode, int mask) {

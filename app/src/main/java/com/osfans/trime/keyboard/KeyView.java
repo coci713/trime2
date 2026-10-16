@@ -27,6 +27,7 @@ import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.SoundEffectConstants;
 import android.view.View;
@@ -46,7 +47,10 @@ import com.androlua.LuaBitmapDrawable;
 import com.osfans.trime.Config;
 import com.osfans.trime.Event;
 import com.osfans.trime.Key;
+import com.osfans.trime.KeyboardPrefs;
+import com.osfans.trime.RootInputView;
 import com.osfans.trime.TrimeService;
+import com.osfans.trime.candidate.ToolbarView;
 import com.osfans.trime.core.Rime;
 import com.osfans.trime.enums.KeyEventType;
 import com.osfans.trime.theme.KeyStyle;
@@ -84,10 +88,13 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     //private TextView mHintRight;
     private TextView[] mHints = new TextView[8];
     private boolean _hide_key_hint;
-    private final float mMinPx = ThemeManager.dp2px(12);
     // --- 新增遮罩相关变量 ---
     private View mMaskView;
     private KeyStyle mMaskStyle;
+    // --- 水波涟漪（mask.ripple）---
+    private RippleView mRippleView;
+    private float mDownX = -1f;
+    private float mDownY = -1f;
     private boolean mInKeyboard;
 
     // --- 3. 构造函数 ---
@@ -155,7 +162,10 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
                     //    );
                     //}
                 } else {
-                    if (mKey.getClick().getShiftLock().equals("double")) {
+                    // ★ 2026-10-15：hook_shift_lock（默认 **true** = 允许双击 Shift 锁定大写，
+                    //   与中文2 既有行为一致；关掉后禁用它）。注意主判定仍是主题键的
+                    //   shift_lock=="double"（同文 KeyView.kt:243 同款语义）。
+                    if (mKey.getClick().getShiftLock().equals("double") && KeyboardPrefs.hookShiftLock()) {
                         if (ModifierState.isShifted()) {
                             ModifierState.setShiftLock(true);
                         } else {
@@ -171,9 +181,36 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
                 setSelected(ModifierState.isShifted());
                 updateTextColor(mClick, ModifierState.isShiftLock(), mKeyStyle);
             } else {
-                mTrime.onEvent(mKey.getEvent());
-                if (ModifierState.isShifted() && !ModifierState.isShiftLock())
-                    mTrime.setShifted(false);
+                // ★★ 2026-10-15：同文 hook_shift_space / hook_shift_num / hook_shift_symbol。
+                //   开关开启时，这些类别的按键在 Shift（含锁定）状态下「忽略 Shift 直接发无修饰事件」。
+                //   中文2 的 shift 是 Event 发送时读取 ModifierState 的 ⇒ 发送前临时清掉即可；
+                //   锁定状态保留（只是这一次点击忽略它）。
+                int code = mKey.getEvent().getCode();
+                boolean hook =
+                        (KeyboardPrefs.hookShiftSpace() && code == KeyEvent.KEYCODE_SPACE) ||
+                        (KeyboardPrefs.hookShiftNum()
+                                && code >= KeyEvent.KEYCODE_0 && code <= KeyEvent.KEYCODE_9) ||
+                        (KeyboardPrefs.hookShiftSymbol()
+                                && (code >= KeyEvent.KEYCODE_GRAVE && code <= KeyEvent.KEYCODE_SLASH
+                                        || code == KeyEvent.KEYCODE_COMMA
+                                        || code == KeyEvent.KEYCODE_PERIOD));
+                // hook_shift_arrow（默认 true）：点方向键保持 Shift 锁定；关掉=点方向键解除锁定
+                boolean arrow = code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT
+                        || code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN;
+                if (!KeyboardPrefs.hookShiftArrow() && arrow) {
+                    ModifierState.setShiftLock(false);
+                }
+                if (hook) {
+                    boolean lock = ModifierState.isShiftLock();
+                    ModifierState.setShiftLock(false);
+                    ModifierState.setShifted(false);
+                    mTrime.onEvent(mKey.getEvent());
+                    ModifierState.setShiftLock(lock);
+                } else {
+                    mTrime.onEvent(mKey.getEvent());
+                    if (ModifierState.isShifted() && !ModifierState.isShiftLock())
+                        mTrime.setShifted(false);
+                }
             }
             return;
         }
@@ -209,7 +246,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         if (mKey != null && changed) {
             if (pressed) {
                 setOnClickListener(this);
-                if (mKey.getLongClick() != null || mKey.getEvent().isRepeatable() || (mKey.isShift())) {
+                if (mKey.getLongClick() != null || mKey.hasPopup() || mKey.getEvent().isRepeatable() || (mKey.isShift())) {
                     postDelayed(mLongClickRunnable, mKeyStyle.getLongClickTime());
                 }
             } else {
@@ -262,8 +299,19 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
                     .start();
             // 如果遮罩背景是可播放的动画 (如 Frame Animation)
             Drawable bg = mMaskView.getBackground();
-            if (bg instanceof AnimationDrawable) {
+            if (mRippleView != null) {
+                // 水波涟漪：从触点炸开（无触摸事件时退回按键中心）
+                float rcx = mDownX >= 0 ? mDownX : getWidth() / 2f;
+                float rcy = mDownY >= 0 ? mDownY : getHeight() / 2f;
+                mRippleView.start(rcx, rcy,
+                        mMaskStyle.getRippleColor(0x40FFFFFF),
+                        mMaskStyle.getRippleDuration(600),
+                        mMaskStyle.getRippleRings(2));
+            } else if (bg instanceof AnimationDrawable) {
                 ((AnimationDrawable) bg).start();
+            } else if (bg instanceof com.androlua.LuaBitmapDrawable) {
+                // GIF/视频遮罩：每次按下都从第一帧重播（按下即"炸开"，不跟全局时钟跳相位）
+                ((com.androlua.LuaBitmapDrawable) bg).restartAnimation();
             }
         } else {
             // 抬起特效：淡出并隐藏
@@ -474,6 +522,8 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
 
     @Override
     protected void onDetachedFromWindow() {
+        // ★ 2026-10-16：本键被移除（主题/方案切换会重建工具栏）时，别把静态的弹窗引用留成脏数据
+        if (sPopupOwner == this) dismissActivePopup();
         // ====== 新增：取消遮罩动画 ======
         if (mMaskView != null) {
             mMaskView.animate().cancel();
@@ -851,6 +901,21 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         // ====== 新增：初始化按下遮罩 View ======
         mMaskStyle = mPressedStyle.getKeyStyle("mask"); // 支持在配色/主题样式中单独配置 mask 属性
         if (mMaskStyle != null && mMaskStyle.isShow()) {
+            if (mMaskStyle.isRippleEnabled()) {
+                // 水波涟漪：自定义绘制视图（柔边+渐隐，GIF 做不到），从触点炸开。
+                // 复用 mMaskView 的显示/隐藏与 alpha 渐入/淡出逻辑。
+                mRippleView = new RippleView(getContext());
+                mMaskView = mRippleView;
+                mMaskView.setClipToOutline(false);
+                mMaskView.setAlpha(0f);
+                mMaskView.setVisibility(GONE);
+                FrameLayout.LayoutParams rp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        Gravity.CENTER
+                );
+                keyRoot.addView(mRippleView, rp);
+            } else {
             mMaskView = new View(getContext());
             mMaskView.setClipToOutline(false); // 允许阴影溢出边界绘制
 
@@ -874,6 +939,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
                     Gravity.CENTER
             );
             keyRoot.addView(mMaskView, maskParams);
+            }
         }
 
         keyRoot.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
@@ -984,6 +1050,79 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
 
     private boolean mLongClicked;
     private FloatKeyboard popupKeyboard;
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // ★ 2026-10-16 本地定制：长按弹窗 = 「驻留 N 毫秒 + 点按选择 + 超时消失」
+    //
+    //   上游实现的三处硬伤（工具栏场景下全暴露）：
+    //     1) 用 setTranslationX/Y 把弹窗画到键上方 —— **ViewGroup 的命中测试
+    //        （isTransformedTouchPointInView → transformPointToViewLocal，只按 mLeft/mTop）
+    //        和事件坐标换算（dispatchTransformedTouchEvent，只按 mScrollX - mLeft/mTop）
+    //        都不认 translation**（translation 只进 RenderNode 的绘制变换）。
+    //        ⇒ 弹窗「看得见、点不着」：点在画出来的位置上会穿透到下面的键；
+    //          点在原键位置上又会莫名选中弹窗某一格。
+    //     2) 弹窗是长按 200ms 后才 addView 的，触发它的那次手势的后续事件仍绑在原键上，
+    //        MOVE/UP 转发过去时坐标系已经错位。
+    //     3) UP 一到就 removeView ⇒ 手指一抬弹窗就没了，只能「按住不放再滑」。
+    //
+    //   现在改成：
+    //     · 弹窗挂在 **RootInputView.getCenterLayout()**（mCenterLayout）下，用真实 margin 摆位
+    //       —— 它是 mInputViewRoot 的**兄弟且后加入**，绘制天然在所有键盘/工具栏之上，
+    //         不需要任何 elevation/translationZ 的花招；
+    //     · 抬手不关，常驻 popup.timeout 毫秒（默认 3000），用户用**新手势**点某一格选中；
+    //     · 选中 / 超时 / 点别的键 / 键盘收起 ⇒ 关闭。
+    //
+    //   ⚠️ 弹窗**绝不能**画到内容区上方：TrimeService.onComputeInsets() 里
+    //      touchableRegion 被设成 mRoot 的矩形，内容区之外的像素收不到任何触摸事件。
+    //      而工具栏（ToolbarView）是 CandidateView 的子 View、占满候选栏那一行，
+    //      候选栏又是内容区的**最顶行** ⇒ 工具栏键的弹窗只能**向下**覆盖工具栏那一行。
+    // ══════════════════════════════════════════════════════════════════════════
+    /** 当前正在显示弹窗的那个键（同一时刻只允许一个）。 */
+    private static KeyView sPopupOwner;
+    private Runnable mPopupTimeoutRunnable;
+
+    /** 弹窗的宿主：IME 内容区（候选栏 + 键盘）那一层 FrameLayout。 */
+    private static FrameLayout popupHost() {
+        TrimeService trime = TrimeService.getInstance();
+        if (trime == null) return null;
+        RootInputView root = trime.getRootInputView();
+        return root == null ? null : root.getCenterLayout();
+    }
+
+    /** 本键是不是长在工具栏（候选栏那一行）里 —— 决定弹窗该往哪边摆。 */
+    private boolean isInToolbar() {
+        ViewParent p = getParent();
+        while (p != null) {
+            if (p instanceof ToolbarView) return true;
+            p = (p instanceof View) ? ((View) p).getParent() : null;
+        }
+        return false;
+    }
+
+    /** 关闭当前显示的弹窗（任何键在 ACTION_DOWN 时调用 ⇒ 点其它键也能收起）。 */
+    public static void dismissActivePopup() {
+        KeyView owner = sPopupOwner;
+        sPopupOwner = null;
+        if (owner == null) return;
+        // ★ 必须复位 mLongClicked：触发长按的那次手势的 UP 被吞掉了（见 onTouchEvent），
+        //   onClick() 从没跑过 ⇒ 标志位会一直留在 true，导致「下一次点麦克风没反应」
+        //   （onClick 进来第一件事就是 if (mLongClicked) return）。
+        owner.mLongClicked = false;
+        if (owner.mPopupTimeoutRunnable != null) {
+            owner.removeCallbacks(owner.mPopupTimeoutRunnable);
+            owner.mPopupTimeoutRunnable = null;
+        }
+        if (owner.popupKeyboard != null) {
+            // 宿主是 mCenterLayout（RootInputView.getCenterLayout()），
+            // 统一从它当前的父容器里摘掉。
+            ViewParent parent = owner.popupKeyboard.getParent();
+            if (parent instanceof ViewGroup) {
+                ((ViewGroup) parent).removeView(owner.popupKeyboard);
+            }
+            owner.popupKeyboard = null;
+        }
+    }
+
     // --- 7. 内部类与 Runnables ---
     private final Runnable mLongClickRunnable = new Runnable() {
         @Override
@@ -991,8 +1130,48 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             if (!isPressed()) return;
             List<String> popup = mKey.getPopupKeys();
             if (popup != null) {
-                popupKeyboard = new FloatKeyboard(getContext(), ThemeManager.getGlobals(), popup);
-                showPopup();
+                dismissActivePopup();
+                FrameLayout host = popupHost();
+                if (host == null) return;
+                // 工具栏键的弹窗：行高优先取主题的 popup.row_height（dp）；
+                // 不写则 = 候选栏行高（正好盖住工具栏那一行）。
+                //（工具栏上方就是窗口边缘 / touchableRegion 之外，画过去点不着 —— 见类内长注释）
+                int forcedRow = 0;
+                if (isInToolbar()) {
+                    int rowDp = ThemeManager.getStyle().getStyle("popup").getInt("row_height", 0);
+                    forcedRow = rowDp > 0
+                            ? Math.round(rowDp * getResources().getDisplayMetrics().density)
+                            : ThemeManager.getCandidateHeight();
+                }
+                popupKeyboard = new FloatKeyboard(getContext(), ThemeManager.getGlobals(), popup, forcedRow);
+                popupKeyboard.setOnPicked(new Runnable() {
+                    @Override
+                    public void run() {
+                        // 子键的点击是在它自己的 dispatchTouchEvent 里触发的，此刻还处在
+                        // ViewGroup 的分发过程中，直接 removeView 有风险 ⇒ 挪到下一帧收尾。
+                        post(new Runnable() {
+                            @Override
+                            public void run() {
+                                dismissActivePopup();
+                            }
+                        });
+                    }
+                });
+                if (!showPopup(host)) {
+                    popupKeyboard = null;
+                    return;
+                }
+                // 长按已被弹窗消费 ⇒ 抬手不要再触发 click（否则会顺带把语音/原动作也发一次）
+                mLongClicked = true;
+                sPopupOwner = KeyView.this;
+                int timeout = ThemeManager.getStyle().getStyle("popup").getInt("timeout", 3000);
+                mPopupTimeoutRunnable = new Runnable() {
+                    @Override
+                    public void run() {
+                        dismissActivePopup();
+                    }
+                };
+                postDelayed(mPopupTimeoutRunnable, Math.max(1000, timeout));
                 setPressed(false);
                 return;
             }
@@ -1035,28 +1214,84 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         }
     };
 
-    private void showPopup() {
-        int[] point = new int[2];
-        getLocationOnScreen(point);
-        int x = point[0];
-        int width = getWidth();
-        addView(popupKeyboard, new FrameLayout.LayoutParams(popupKeyboard.getRawWidth(), popupKeyboard.getRawHeight(), Gravity.TOP | Gravity.LEFT));
-        int dx = x + width / 2 - popupKeyboard.getRawWidth() / 2;
-        TrimeService trime = TrimeService.getInstance();
-        if (dx < 0)
-            dx = 0;
-        else if (dx + popupKeyboard.getRawWidth() > trime.getWidth())
-            dx = trime.getWidth() - popupKeyboard.getRawWidth();
-        popupKeyboard.setTranslationX(dx - x);
-        popupKeyboard.setTranslationY(-popupKeyboard.getRawHeight());
-        popupKeyboard.setOffsetX(x - dx);
+    /**
+     * ★★ 2026-10-16 本地定制：把弹窗摆进宿主（{@code RootInputView.getCenterLayout()}）。
+     * <p>
+     * 两条铁律（都由上游的 bug 换来的）：
+     * <ol>
+     *   <li>用**真实 margin** 摆位，绝不用 {@code setTranslationX/Y} —— ViewGroup 的命中测试
+     *       （{@code transformPointToViewLocal} 只按 mLeft/mTop）和事件坐标换算
+     *       （{@code dispatchTransformedTouchEvent} 只按 mScroll - mLeft/mTop）都不认 translation。
+     *       负 margin 能让 {@code child.mLeft/mTop} 变成真实位置，命中测试与坐标换算同时正确，
+     *       弹窗里也不用再手动补偿偏移。</li>
+     *   <li>弹窗**不得超出内容区**：{@code TrimeService.onComputeInsets()} 把 touchableRegion
+     *       设成 mRoot 的矩形，内容区之外的像素收不到任何触摸事件。</li>
+     * </ol>
+     * 宿主是 mCenterLayout（FrameLayout，且本 View 是 mInputViewRoot 的兄弟并后加入）
+     * ⇒ 绘制天然盖在所有键盘/工具栏之上，不需要 elevation / translationZ 的任何花招。
+     *
+     * @return 是否成功挂上
+     */
+    private boolean showPopup(FrameLayout host) {
+        int pw = popupKeyboard.getRawWidth();
+        int ph = popupKeyboard.getRawHeight();
+        if (pw <= 0 || ph <= 0) return false;
+
+        int[] kp = new int[2];
+        getLocationOnScreen(kp);
+        int[] hp = new int[2];
+        host.getLocationOnScreen(hp);
+
+        // 本键在宿主坐标系里的位置
+        int keyLeft = kp[0] - hp[0];
+        int keyTop = kp[1] - hp[1];
+        int keyWidth = getWidth();
+
+        // 水平：与触发键中心对齐，再夹进宿主宽度
+        int left = keyLeft + keyWidth / 2 - pw / 2;
+        int maxLeft = host.getWidth() - pw;
+        if (maxLeft < 0) maxLeft = 0;
+        if (left > maxLeft) left = maxLeft;
+        if (left < 0) left = 0;
+
+        // 垂直：
+        //   · 键盘内按键 —— 浮在键的**上方**（标准行为），上方不够就贴内容区顶部；
+        //   · 工具栏键 —— **原地替换工具栏那一行**，并在那一行里**垂直居中**。
+        //     工具栏就是内容区最顶行，上方在 touchableRegion 之外（画过去点不着），
+        //     所以只能往下走；而盖住自己那一行，比压在下面那排数字键上好看得多。
+        //     高度由 popup.row_height 决定（见 mLongClickRunnable）：
+        //       · 不写 = 候选栏行高 ⇒ ph == 行高 ⇒ top = 0，正好整行盖住；
+        //       · 写了更矮的值 ⇒ 上下留白均匀，视觉上正好对齐工具栏那排按钮。
+        int top;
+        if (isInToolbar()) {
+            top = (ThemeManager.getCandidateHeight() - ph) / 2;
+            if (top < 0) top = 0;
+        } else {
+            top = keyTop - ph;
+            if (top < 0) top = 0;
+        }
+        int maxTop = host.getHeight() - ph;
+        if (maxTop < 0) maxTop = 0;
+        if (top > maxTop) top = maxTop;
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(pw, ph, Gravity.TOP | Gravity.LEFT);
+        lp.leftMargin = left;
+        lp.topMargin = top;
+        host.addView(popupKeyboard, lp);
+        popupKeyboard.bringToFront(); // 兜底：确保它排在 mInputViewRoot 之后
+        return true;
     }
 
     private final Runnable mRepeatableRunnable = new Runnable() {
         @Override
         public void run() {
             if (!isPressed()) return;
-            if (mKeyStyle.getLongClickKeyStyle().isVibrationEnabled()) {
+            // ★ 2026-10-15：vibrate_on_key_repeat 全局开关（开=强制启用）
+            boolean vib = KeyboardPrefs.vibrateOnKeyRepeat()
+                    || mKeyStyle.getLongClickKeyStyle().isVibrationEnabled();
+            boolean snd = KeyboardPrefs.soundOnKeyPress()
+                    || mKeyStyle.getLongClickKeyStyle().isSoundEnabled();
+            if (vib) {
                 VibrationEffect ve = mKeyStyle.getLongClickKeyStyle().getVibrationEffect();
                 if (ve != null) {
                     ThemeManager.vibrate(ve);
@@ -1067,7 +1302,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
                     );
                 }
             }
-            if (mKeyStyle.getLongClickKeyStyle().isSoundEnabled()) {
+            if (snd) {
                 int sound = mKeyStyle.getLongClickKeyStyle().getSoundEffect();
                 if (sound > 0) {
                     ThemeManager.play(sound);
@@ -1147,7 +1382,23 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     public boolean onTouchEvent(MotionEvent event) {
 
         if (event.getAction() == MotionEvent.ACTION_DOWN) {
-            if (mKeyStyle.isVibrationEnabled()) {
+            // ★ 2026-10-16：任何键被按下都先收起还挂着的长按弹窗（点弹窗**内部**不会走到这里，
+            //   因为弹窗是子 View，ViewGroup 会把事件直接派发给它）⇒ 等价于「点外面收起」。
+            dismissActivePopup();
+            // 记录触点，供按下水波涟漪用（涟漪从手指点的地方炸开）
+            mDownX = event.getX();
+            mDownY = event.getY();
+            // ★ 2026-10-15：sound_on_keypress / vibrate_on_key_press 全局开关 = 强制启用（开=无视样式强制有）
+            if (KeyboardPrefs.soundOnKeyPress() || mKeyStyle.isSoundEnabled()) {
+                int sound = mKeyStyle.getSoundEffect();
+                if (sound > 0) {
+                    ThemeManager.play(sound);
+                } else {
+                    playSoundEffect(SoundEffectConstants.CLICK);
+                }
+            }
+            boolean vibrate = KeyboardPrefs.vibrateOnKeyPress() || mKeyStyle.isVibrationEnabled();
+            if (vibrate) {
                 VibrationEffect ve = mKeyStyle.getVibrationEffect();
                 if (ve != null) {
                     ThemeManager.vibrate(ve);
@@ -1158,14 +1409,6 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
                     );
                 }
             }
-            if (mKeyStyle.isSoundEnabled()) {
-                int sound = mKeyStyle.getSoundEffect();
-                if (sound > 0) {
-                    ThemeManager.play(sound);
-                } else {
-                    playSoundEffect(SoundEffectConstants.CLICK);
-                }
-            }
         }
 
         // A. 异形按键检测 (ACTION_DOWN)
@@ -1173,17 +1416,11 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             if (isPixelTransparent(event)) return false;
         }
         if (popupKeyboard != null) {
-            if (event.getActionMasked() == MotionEvent.ACTION_MOVE) {
-                popupKeyboard.dispatchTouchEvent(event);
-                return true;
-            }
-
-            if (event.getAction() == MotionEvent.ACTION_UP || event.getAction() == MotionEvent.ACTION_CANCEL) {
-                popupKeyboard.dispatchTouchEvent(event);
-                removeView(popupKeyboard);
-                popupKeyboard = null;
-                return true;
-            }
+            // ★ 2026-10-16：弹窗改成「驻留 + 点按选择」后，触发它的那次手势的后续事件
+            //   （MOVE/UP/CANCEL）一律吞掉 —— 既不选也不关。抬手后弹窗还在，
+            //   下一次点按是**新手势**，ACTION_DOWN 会被 ViewGroup 正常派发给弹窗子 View。
+            //   保留 MOVE 转发只会让「手指压在下沿的那一格」被误选（旧版就是这个毛病）。
+            return true;
         }
         if (mKey == null || !mKey.hasSwipeEvent())
             return super.onTouchEvent(event);
@@ -1234,6 +1471,13 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     private int lastDirection = 0;
     private final KeyStyle[] mHintStyles = new KeyStyle[8];
 
+    // ★ 2026-10-15：滑动手势触发距离（像素）。原为固定 12dp 常量 mMinPx，现支持
+    //   key_swipe_travel 全局覆盖（-1=跟随代码默认 12dp）。
+    private float swipeTravelPx() {
+        int t = KeyboardPrefs.keySwipeTravel();
+        return ThemeManager.dp2px(t >= 0 ? t : 12);
+    }
+
     private void handleSwipeEvent(MotionEvent event) {
         float x = event.getX();
         float y = event.getY();
@@ -1244,7 +1488,9 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         float dx = (x < 0) ? -x : (x > w ? x - w : 0);
         float dy = (y < 0) ? -y : (y > h ? y - h : 0);
 
-        if (dx < mMinPx && dy < mMinPx) {
+        // ★ 2026-10-15：key_swipe_travel（dp，-1=跟随代码默认 12dp）
+        float travelPx = swipeTravelPx();
+        if (dx < travelPx && dy < travelPx) {
             direction = SWIPE_NONE;
         } else if (dx > dy) {
             direction = (x < 0) ? SWIPE_LEFT : SWIPE_RIGHT;

@@ -17,6 +17,8 @@ import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.VibrationEffect;
+
+import com.osfans.trime.KeyboardPrefs;
 import android.text.Spannable;
 import android.text.SpannableString;
 import android.text.TextUtils;
@@ -136,6 +138,27 @@ public class KeyStyle extends Style {
             mScaleY = getFloat("scale_y", 1.0f);
         }
         return mScaleY;
+    }
+
+    // --- 按下水波涟漪（mask.ripple = true | { color=0x66FFFFFF, duration=600, rings=2 }）---
+    public boolean isRippleEnabled() {
+        LuaValue v = getTable().get("ripple");
+        return v.isboolean() ? v.toboolean() : v.istable();
+    }
+
+    public int getRippleColor(int def) {
+        LuaValue t = getTable().get("ripple");
+        return t.istable() ? t.get("color").optint(def) : def;
+    }
+
+    public int getRippleDuration(int def) {
+        LuaValue t = getTable().get("ripple");
+        return t.istable() ? t.get("duration").optint(def) : def;
+    }
+
+    public int getRippleRings(int def) {
+        LuaValue t = getTable().get("ripple");
+        return t.istable() ? t.get("rings").optint(def) : def;
     }
 
     public float getTranslationX() {
@@ -273,15 +296,21 @@ public class KeyStyle extends Style {
         return mSoundEnabled;
     }
 
+    // ★ 2026-10-15：「虚拟键盘」设置页的全局覆盖。keyLongPressTimeout/keyRepeatInterval 默认 -1
+    //   （= 跟随主题样式），用户显式设置后才覆盖样式值。
     public long getLongClickTime() {
-        if(mLongClickTime==0)
-            mLongClickTime=get("long_click_time").optlong(1000);
+        if(mLongClickTime==0) {
+            int g = KeyboardPrefs.keyLongPressTimeout();
+            mLongClickTime = g >= 0 ? g : get("long_click_time").optlong(1000);
+        }
         return mLongClickTime;
     }
 
     public long getRepeatClickTime() {
-        if(mRepeatClickTime==0)
-            mRepeatClickTime=get("repeat_click_time").optlong(200);
+        if(mRepeatClickTime==0) {
+            int g = KeyboardPrefs.keyRepeatInterval();
+            mRepeatClickTime = g >= 0 ? g : get("repeat_click_time").optlong(200);
+        }
         return mRepeatClickTime;
     }
 

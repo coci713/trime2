@@ -33,6 +33,7 @@ import com.androlua.LuaUtil;
 import com.osfans.trime.BuildConfig;
 import com.osfans.trime.Config;
 import com.osfans.trime.Key;
+import com.osfans.trime.KeyboardPrefs;
 import com.osfans.trime.TrimeService;
 import com.osfans.trime.core.Rime;
 import com.osfans.trime.core.RimeSchema;
@@ -375,8 +376,12 @@ public class ThemeManager {
 
     public static void play(int soundId) {
         if (mSoundPool != null && soundId > 0) {
+            // ★ 2026-10-15：sound_volume（-1=跟随系统，0~100 覆盖）
+            float vol = 1.0f;
+            int v = KeyboardPrefs.soundVolume();
+            if (v >= 0) vol = Math.max(0f, Math.min(1f, v / 100f));
             // 参数依次为：左声道、右声道、优先级、循环、速率
-            mSoundPool.play(soundId, 1.0f, 1.0f, 1, 0, 1.0f);
+            mSoundPool.play(soundId, vol, vol, 1, 0, 1.0f);
         }
     }
 

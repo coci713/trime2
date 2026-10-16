@@ -276,6 +276,29 @@ public class LuaBitmapDrawable extends Drawable implements Runnable, LuaGcable, 
         invalidateSelf();
     }
 
+    /**
+     * 从头重播动画（GIF / Movie / 视频）。
+     * 用于按键遮罩：每按一次键，涟漪从第一帧开始扩散，而不是跟着全局时钟跳相位。
+     */
+    public void restartAnimation() {
+        if (mIsVideo) {
+            if (mMediaPlayer != null) {
+                try {
+                    mMediaPlayer.seekTo(0);
+                    mMediaPlayer.start();
+                } catch (Exception e) {
+                    if (BuildConfig.DEBUG) e.printStackTrace();
+                }
+            }
+            return;
+        }
+        if (mGifDecoder2 != null) {
+            mGifDecoder2.reset(); // GifDecoder.reset(): currentFrame 回到第一帧
+        }
+        mMovieStart = 0;
+        mGifFrame = null; // 下次 draw() 重新取帧并重置起始时间
+    }
+
     public int getWidth() {
         if (mIsVideo) {
             return mVideoWidth;

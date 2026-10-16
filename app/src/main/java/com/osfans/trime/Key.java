@@ -19,6 +19,7 @@ package com.osfans.trime;
 
 import android.text.TextUtils;
 import android.view.KeyCharacterMap;
+import android.util.Log;
 import android.view.KeyEvent;
 
 import com.osfans.trime.core.Rime;
@@ -598,6 +599,18 @@ public class Key {
 
     public Event getLongClick() {
         return events[KeyEventType.LONG_CLICK.ordinal()];
+    }
+
+    /**
+     * ★ 2026-10-16：本键是否配置了**显式** popup 列表（长按弹出的菜单）。
+     *
+     * <p>上游只在 {@link #getLongClick()} 非空时才排长按检测（KeyView.java:248），
+     * 于是「只写 popup 不写 long_click」的键永远弹不出菜单（Silver Bullet 主题
+     * 是靠一个无效的 long_click = "AI" 蒙对的）。工具栏语音键要「单击语音、长按弹 AI」，
+     * 用这个判断把这一类键也排上长按。
+     */
+    public boolean hasPopup() {
+        return popupKeys != null;
     }
 
     public boolean hasEvent(int i) {

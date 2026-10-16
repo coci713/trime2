@@ -1,0 +1,510 @@
+/*
+ * SPDX-FileCopyrightText: 2025 Rime community
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+package com.osfans.trime;
+
+import android.content.SharedPreferences;
+
+import com.osfans.trime.theme.ThemeManager;
+import com.osfans.trime.util.Function;
+
+/**
+ * 「虚拟键盘」设置页的后端存储。
+ *
+ * <p>键名与默认值全部对齐同文输入法（osfans/trime）develop 分支的
+ * {@code data/prefs/AppPrefs.kt → Keyboard}，方便两边对照，也方便以后把同文的其他偏好项继续搬过来。
+ *
+ * <p>用法：
+ *
+ * <pre>
+ *   if (KeyboardPrefs.hideInputBar()) ...
+ * </pre>
+ *
+ * 修改开关后，界面上会按 {@link #RECREATE_KEYS} 决定要不要重建输入视图（同文称之为
+ * recreateInputViewPrefs）。
+ */
+public class KeyboardPrefs {
+
+    // ---- 键名（对齐同文 AppPrefs.kt Keyboard 常量区）----
+    public static final String LANDSCAPE_MODE = "keyboard_landscape_mode";
+    public static final String SPLIT_SPACE_PERCENT = "keyboard_split_space";
+    public static final String USE_SOFT_CURSOR = "use_soft_cursor";
+    public static final String HIDE_INPUT_BAR = "hide_input_bar";
+    public static final String HIDE_KEY_SYMBOL = "hide_key_symbol";
+    public static final String HIDE_KEY_HINT = "hide_key_hint";
+
+    public static final String SOUND_ON_KEYPRESS = "sound_on_keypress";
+    public static final String KEY_SOUND_VOLUME = "sound_volume";
+    public static final String USE_CUSTOM_SOUND_EFFECT = "custom_sound_effect_enabled";
+    public static final String CUSTOM_SOUND_EFFECT_NAME = "custom_sound_effect_name";
+
+    public static final String VIBRATE_ON_KEY_PRESS = "vibrate_on_key_press";
+    public static final String VIBRATE_ON_KEY_RELEASE = "vibrate_on_key_release";
+    public static final String VIBRATE_ON_KEY_REPEAT = "vibrate_on_key_repeat";
+    public static final String VIBRATION_DURATION = "vibrate_duration";
+    public static final String VIBRATION_AMPLITUDE = "vibrate_amplitude";
+
+    public static final String SPEAK_ON_KEYPRESS = "speak_on_keypress";
+    public static final String SPEAK_ON_COMMIT = "speak_on_commit";
+    public static final String POPUP_ON_KEY_PRESS = "popup_on_key_press";
+    public static final String EXPAND_KEYPRESS_AREA = "expand_keypress_area_to_edge";
+
+    public static final String KEY_SWIPE_TRAVEL = "key_swipe_travel";
+    public static final String KEY_SWIPE_VELOCITY = "key_swipe_velocity";
+
+    public static final String KEY_LONG_PRESS_TIMEOUT = "key_long_press_timeout";
+    public static final String KEY_REPEAT_INTERVAL = "key_repeat_interval";
+    public static final String KEY_DOUBLE_TAP_TIMEOUT = "key_double_tap_timeout";
+    public static final String KEY_SLIDE_STEP_SIZE = "key_slide_step_size";
+
+    /** 「跟随主题」开关：开着=用主题 key 样式里的 long_click_time / repeat_click_time。 */
+    public static final String FOLLOW_LONG_PRESS_TIMEOUT = "follow_long_press_timeout";
+    public static final String FOLLOW_REPEAT_INTERVAL = "follow_repeat_interval";
+
+    public static final String HORIZONTAL_CANDIDATE_MODE = "horizontal_candidate_style";
+    public static final String MAX_SPAN_COUNT = "max_span_count";
+    public static final String MAX_SPAN_COUNT_LANDSCAPE = "max_span_count_landscape";
+
+    public static final String HOOK_CTRL_A = "hook_ctrl_a";
+    public static final String HOOK_CTRL_CV = "hook_ctrl_cv";
+    public static final String HOOK_CTRL_LR = "hook_ctrl_lr";
+    public static final String HOOK_CTRL_ZY = "hook_ctrl_zy";
+    public static final String HOOK_SHIFT_SPACE = "hook_shift_space";
+    public static final String HOOK_SHIFT_NUM = "hook_shift_num";
+    public static final String HOOK_SHIFT_SYMBOL = "hook_shift_symbol";
+    public static final String HOOK_SHIFT_ARROW = "hook_shift_arrow";
+    public static final String HOOK_SHIFT_LOCK = "hook_shift_lock";
+
+    /** 默认值（与同文一致）。同文用「系统默认」占位的项在这里给 -1。 */
+    public static final int DEF_VOLUME = -1;
+    public static final int DEF_VIBRATION_DURATION = -1;
+    public static final int DEF_VIBRATION_AMPLITUDE = -1;
+    /**
+     * 默认值。同文给的是固定值（如长按 300ms），但中文2 的主题样式本身已带一套参数
+     * （样式级 long_click_time=1000 / repeat_click_time=200 / 滑动手势阈值 12dp），
+     * 无脑改成同文的固定值会改变既有手感 ⇒ 这些项默认 **-1 = 跟随主题样式**，
+     * 用户在设置页显式调整后才覆盖。布尔开关（声音/振动）同理：关=跟随样式，开=强制启用。
+     */
+    public static final int DEF_LONG_PRESS_TIMEOUT = -1; // 跟随样式
+    public static final int DEF_REPEAT_INTERVAL = -1; // 跟随样式
+    public static final int DEF_SWIPE_TRAVEL = -1; // 跟随代码默认 12dp
+    public static final int DEF_SWIPE_VELOCITY = -1; // 禁用（中文2 无速度判定）
+    public static final int DEF_DOUBLE_TAP_TIMEOUT = -1; // 无落点
+    public static final int DEF_SLIDE_STEP_SIZE = -1; // 无落点
+    public static final int DEF_MAX_SPAN_COUNT = 6;
+    public static final int DEF_MAX_SPAN_COUNT_LANDSCAPE = 8;
+
+    /** 这些开关改了之后必须重建输入视图才生效（同文 recreateInputViewPrefs 同款）。 */
+    public static final String[] RECREATE_KEYS = {
+        HIDE_INPUT_BAR,
+        HIDE_KEY_SYMBOL,
+        HIDE_KEY_HINT,
+        SOUND_ON_KEYPRESS,
+        VIBRATE_ON_KEY_PRESS,
+        VIBRATE_ON_KEY_RELEASE,
+        VIBRATE_ON_KEY_REPEAT,
+        SPEAK_ON_KEYPRESS,
+        SPEAK_ON_COMMIT,
+        POPUP_ON_KEY_PRESS,
+        EXPAND_KEYPRESS_AREA,
+        HORIZONTAL_CANDIDATE_MODE,
+        MAX_SPAN_COUNT,
+        KEY_SWIPE_TRAVEL,
+        KEY_SWIPE_VELOCITY,
+        KEY_LONG_PRESS_TIMEOUT,
+        FOLLOW_LONG_PRESS_TIMEOUT,
+        KEY_REPEAT_INTERVAL,
+        FOLLOW_REPEAT_INTERVAL,
+        KEY_DOUBLE_TAP_TIMEOUT,
+        KEY_SLIDE_STEP_SIZE,
+        LANDSCAPE_MODE,
+        SPLIT_SPACE_PERCENT,
+    };
+
+    private KeyboardPrefs() {}
+
+    private static SharedPreferences pref() {
+        return Function.getPref(com.androlua.LuaApplication.getInstance());
+    }
+
+    // ---- 布尔 ----
+    private static boolean getBool(String key, boolean def) {
+        return pref().getBoolean(key, def);
+    }
+
+    private static void putBool(String key, boolean value) {
+        pref().edit().putBoolean(key, value).apply();
+    }
+
+    // ---- 整数 ----
+    private static int getInt(String key, int def) {
+        return pref().getInt(key, def);
+    }
+
+    private static void putInt(String key, int value) {
+        pref().edit().putInt(key, value).apply();
+    }
+
+    // ---- 字符串 ----
+    private static String getString(String key, String def) {
+        return pref().getString(key, def);
+    }
+
+    private static void putString(String key, String value) {
+        pref().edit().putString(key, value).apply();
+    }
+
+    // ============================ 访问器 ============================
+
+    // 启用横屏模式 / 自动分割键盘比例 暂由字符串存（同文是枚举）
+    public static int landscapeMode() {
+        return getInt(LANDSCAPE_MODE, 0);
+    }
+
+    public static void landscapeMode(int v) {
+        putInt(LANDSCAPE_MODE, v);
+    }
+
+    public static int splitSpacePercent() {
+        return getInt(SPLIT_SPACE_PERCENT, 100);
+    }
+
+    public static void splitSpacePercent(int v) {
+        putInt(SPLIT_SPACE_PERCENT, v);
+    }
+
+    public static boolean useSoftCursor() {
+        return getBool(USE_SOFT_CURSOR, false);
+    }
+
+    public static void useSoftCursor(boolean v) {
+        putBool(USE_SOFT_CURSOR, v);
+    }
+
+    public static boolean hideInputBar() {
+        return getBool(HIDE_INPUT_BAR, false);
+    }
+
+    public static void hideInputBar(boolean v) {
+        putBool(HIDE_INPUT_BAR, v);
+    }
+
+    public static boolean hideKeySymbol() {
+        return getBool(HIDE_KEY_SYMBOL, false);
+    }
+
+    public static void hideKeySymbol(boolean v) {
+        putBool(HIDE_KEY_SYMBOL, v);
+    }
+
+    public static boolean hideKeyHint() {
+        return getBool(HIDE_KEY_HINT, false);
+    }
+
+    public static void hideKeyHint(boolean v) {
+        putBool(HIDE_KEY_HINT, v);
+    }
+
+    public static boolean soundOnKeyPress() {
+        return getBool(SOUND_ON_KEYPRESS, false);
+    }
+
+    public static void soundOnKeyPress(boolean v) {
+        putBool(SOUND_ON_KEYPRESS, v);
+    }
+
+    public static int soundVolume() {
+        return getInt(KEY_SOUND_VOLUME, DEF_VOLUME);
+    }
+
+    public static void soundVolume(int v) {
+        putInt(KEY_SOUND_VOLUME, v);
+    }
+
+    public static boolean useCustomSoundEffect() {
+        return getBool(USE_CUSTOM_SOUND_EFFECT, false);
+    }
+
+    public static void useCustomSoundEffect(boolean v) {
+        putBool(USE_CUSTOM_SOUND_EFFECT, v);
+    }
+
+    public static String customSoundEffectName() {
+        return getString(CUSTOM_SOUND_EFFECT_NAME, "");
+    }
+
+    public static void customSoundEffectName(String v) {
+        putString(CUSTOM_SOUND_EFFECT_NAME, v);
+    }
+
+    public static boolean vibrateOnKeyPress() {
+        return getBool(VIBRATE_ON_KEY_PRESS, false);
+    }
+
+    public static void vibrateOnKeyPress(boolean v) {
+        putBool(VIBRATE_ON_KEY_PRESS, v);
+    }
+
+    public static boolean vibrateOnKeyRelease() {
+        return getBool(VIBRATE_ON_KEY_RELEASE, false);
+    }
+
+    public static void vibrateOnKeyRelease(boolean v) {
+        putBool(VIBRATE_ON_KEY_RELEASE, v);
+    }
+
+    public static boolean vibrateOnKeyRepeat() {
+        return getBool(VIBRATE_ON_KEY_REPEAT, false);
+    }
+
+    public static void vibrateOnKeyRepeat(boolean v) {
+        putBool(VIBRATE_ON_KEY_REPEAT, v);
+    }
+
+    /** 系统默认 = -1 */
+    public static int vibrationDuration() {
+        return getInt(VIBRATION_DURATION, DEF_VIBRATION_DURATION);
+    }
+
+    public static void vibrationDuration(int v) {
+        putInt(VIBRATION_DURATION, v);
+    }
+
+    /** 系统默认 = -1 */
+    public static int vibrationAmplitude() {
+        return getInt(VIBRATION_AMPLITUDE, DEF_VIBRATION_AMPLITUDE);
+    }
+
+    public static void vibrationAmplitude(int v) {
+        putInt(VIBRATION_AMPLITUDE, v);
+    }
+
+    public static boolean speakOnKeyPress() {
+        return getBool(SPEAK_ON_KEYPRESS, false);
+    }
+
+    public static void speakOnKeyPress(boolean v) {
+        putBool(SPEAK_ON_KEYPRESS, v);
+    }
+
+    public static boolean speakOnCommit() {
+        return getBool(SPEAK_ON_COMMIT, false);
+    }
+
+    public static void speakOnCommit(boolean v) {
+        putBool(SPEAK_ON_COMMIT, v);
+    }
+
+    public static boolean popupOnKeyPress() {
+        return getBool(POPUP_ON_KEY_PRESS, false);
+    }
+
+    public static void popupOnKeyPress(boolean v) {
+        putBool(POPUP_ON_KEY_PRESS, v);
+    }
+
+    public static boolean expandKeypressArea() {
+        return getBool(EXPAND_KEYPRESS_AREA, false);
+    }
+
+    public static void expandKeypressArea(boolean v) {
+        putBool(EXPAND_KEYPRESS_AREA, v);
+    }
+
+    /** dp */
+    public static int keySwipeTravel() {
+        return getInt(KEY_SWIPE_TRAVEL, DEF_SWIPE_TRAVEL);
+    }
+
+    public static void keySwipeTravel(int v) {
+        putInt(KEY_SWIPE_TRAVEL, v);
+    }
+
+    /** 禁用 = -1 */
+    public static int keySwipeVelocity() {
+        return getInt(KEY_SWIPE_VELOCITY, DEF_SWIPE_VELOCITY);
+    }
+
+    public static void keySwipeVelocity(int v) {
+        putInt(KEY_SWIPE_VELOCITY, v);
+    }
+
+    /**
+     * 主题 key 样式里配的长按延时（毫秒）。读不到回 KeyStyle 自己的默认 1000。
+     * 设置页用它给滑杆做初始值，也用于「跟随主题」时的显示。
+     */
+    public static int themeLongClickTime() {
+        try {
+            return ThemeManager.getStyle().getStyle("key").getInt("long_click_time", 1000);
+        } catch (Throwable t) {
+            return 1000;
+        }
+    }
+
+    /** 主题 key 样式里配的重复按键间隔（毫秒）。读不到回 KeyStyle 默认 200。 */
+    public static int themeRepeatInterval() {
+        try {
+            return ThemeManager.getStyle().getStyle("key").getInt("repeat_click_time", 200);
+        } catch (Throwable t) {
+            return 200;
+        }
+    }
+
+    /** ms */
+    public static int keyLongPressTimeout() {
+        // 跟随主题 ⇒ -1（KeyStyle 见 -1 就去读样式本身的值）
+        if (followLongPressTimeout()) return -1;
+        return getInt(KEY_LONG_PRESS_TIMEOUT, themeLongClickTime());
+    }
+
+    public static void keyLongPressTimeout(int v) {
+        putInt(KEY_LONG_PRESS_TIMEOUT, v);
+    }
+
+    /** ms */
+    public static int keyRepeatInterval() {
+        if (followRepeatInterval()) return -1;
+        return getInt(KEY_REPEAT_INTERVAL, themeRepeatInterval());
+    }
+
+    public static boolean followLongPressTimeout() {
+        return getBool(FOLLOW_LONG_PRESS_TIMEOUT, true);
+    }
+
+    public static void followLongPressTimeout(boolean v) {
+        putBool(FOLLOW_LONG_PRESS_TIMEOUT, v);
+    }
+
+    public static boolean followRepeatInterval() {
+        return getBool(FOLLOW_REPEAT_INTERVAL, true);
+    }
+
+    public static void followRepeatInterval(boolean v) {
+        putBool(FOLLOW_REPEAT_INTERVAL, v);
+    }
+
+    public static void keyRepeatInterval(int v) {
+        putInt(KEY_REPEAT_INTERVAL, v);
+    }
+
+    /** ms */
+    public static int keyDoubleTapTimeout() {
+        return getInt(KEY_DOUBLE_TAP_TIMEOUT, DEF_DOUBLE_TAP_TIMEOUT);
+    }
+
+    public static void keyDoubleTapTimeout(int v) {
+        putInt(KEY_DOUBLE_TAP_TIMEOUT, v);
+    }
+
+    /** dp */
+    public static int keySlideStepSize() {
+        return getInt(KEY_SLIDE_STEP_SIZE, DEF_SLIDE_STEP_SIZE);
+    }
+
+    public static void keySlideStepSize(int v) {
+        putInt(KEY_SLIDE_STEP_SIZE, v);
+    }
+
+    /** 0=从不 1=横向 2=总是 */
+    public static int horizontalCandidateMode() {
+        return getInt(HORIZONTAL_CANDIDATE_MODE, 0);
+    }
+
+    public static void horizontalCandidateMode(int v) {
+        putInt(HORIZONTAL_CANDIDATE_MODE, v);
+    }
+
+    public static int maxSpanCount() {
+        return getInt(MAX_SPAN_COUNT, DEF_MAX_SPAN_COUNT);
+    }
+
+    public static void maxSpanCount(int v) {
+        putInt(MAX_SPAN_COUNT, v);
+    }
+
+    public static int maxSpanCountLandscape() {
+        return getInt(MAX_SPAN_COUNT_LANDSCAPE, DEF_MAX_SPAN_COUNT_LANDSCAPE);
+    }
+
+    public static void maxSpanCountLandscape(int v) {
+        putInt(MAX_SPAN_COUNT_LANDSCAPE, v);
+    }
+
+    public static boolean hookCtrlA() {
+        return getBool(HOOK_CTRL_A, false);
+    }
+
+    public static void hookCtrlA(boolean v) {
+        putBool(HOOK_CTRL_A, v);
+    }
+
+    public static boolean hookCtrlCV() {
+        return getBool(HOOK_CTRL_CV, false);
+    }
+
+    public static void hookCtrlCV(boolean v) {
+        putBool(HOOK_CTRL_CV, v);
+    }
+
+    public static boolean hookCtrlLR() {
+        return getBool(HOOK_CTRL_LR, false);
+    }
+
+    public static void hookCtrlLR(boolean v) {
+        putBool(HOOK_CTRL_LR, v);
+    }
+
+    public static boolean hookCtrlZY() {
+        return getBool(HOOK_CTRL_ZY, false);
+    }
+
+    public static void hookCtrlZY(boolean v) {
+        putBool(HOOK_CTRL_ZY, v);
+    }
+
+    public static boolean hookShiftSpace() {
+        return getBool(HOOK_SHIFT_SPACE, false);
+    }
+
+    public static void hookShiftSpace(boolean v) {
+        putBool(HOOK_SHIFT_SPACE, v);
+    }
+
+    public static boolean hookShiftNum() {
+        return getBool(HOOK_SHIFT_NUM, false);
+    }
+
+    public static void hookShiftNum(boolean v) {
+        putBool(HOOK_SHIFT_NUM, v);
+    }
+
+    public static boolean hookShiftSymbol() {
+        return getBool(HOOK_SHIFT_SYMBOL, false);
+    }
+
+    public static void hookShiftSymbol(boolean v) {
+        putBool(HOOK_SHIFT_SYMBOL, v);
+    }
+
+    public static boolean hookShiftArrow() {
+        return getBool(HOOK_SHIFT_ARROW, true);
+    }
+
+    public static void hookShiftArrow(boolean v) {
+        putBool(HOOK_SHIFT_ARROW, v);
+    }
+
+    /**
+     * 同文 hookShiftLock：true=**允许**双击 Shift 锁定大写；false=禁用双击锁定。
+     * 中文2 里 Shift 的双击锁定本就由主题键的 {@code shift_lock: "double"} 驱动
+     * （同文 KeyView.kt:243 的语义同样如此），所以这里默认 true 以保持既有行为不变。
+     */
+    public static boolean hookShiftLock() {
+        return getBool(HOOK_SHIFT_LOCK, true);
+    }
+
+    public static void hookShiftLock(boolean v) {
+        putBool(HOOK_SHIFT_LOCK, v);
+    }
+}

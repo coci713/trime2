@@ -967,6 +967,15 @@ public class RootInputView extends FrameLayout {
         return mCandidateView;
     }
 
+    /**
+     * ★ 2026-10-12 本地定制：键盘区域容器（FrameLayout，内含 候选/工具栏行 + 键盘）。
+     * 供「方案开关板」（{@code SwitchBoard}）作为浮层挂进来，实现同文那样
+     * **在键盘位置原地展开**的效果（而不是弹出悬浮对话框）。
+     */
+    public FrameLayout getCenterLayout() {
+        return mCenterLayout;
+    }
+
 
     public void onUpdateCursorAnchorInfo(CursorAnchorInfo cursorAnchorInfo) {
         if (cursorAnchorInfo == null)

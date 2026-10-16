@@ -138,7 +138,7 @@ public class StyleDialog {
                 chunk.call();
                 LuaValue nameValue = env.get("name");
                 if (nameValue.isstring()) {
-                    return nameValue.tojstring()+ " (" + styleId + ")"; // 仅返回名称，ID 在 UI 组装处处理
+                    return nameValue.tojstring();
                 }
             }
         } catch (Exception e) {

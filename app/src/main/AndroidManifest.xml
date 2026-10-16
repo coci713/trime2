@@ -64,6 +64,11 @@ SPDX-License-Identifier: GPL-3.0-or-later
             </intent-filter>
         </activity>
         <activity android:name="com.osfans.trime.ToolActivity" />
+        <!-- ★ 2026-10-15：虚拟键盘设置页（AppCompat 主题，AppCompatActivity 要求） -->
+        <activity
+            android:name="com.osfans.trime.KeyboardPrefActivity"
+            android:theme="@style/Theme.AppCompat.DayNight.NoActionBar"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
         <activity
             android:name="com.androlua.LuaActivity"
             android:theme="@android:style/Theme.DeviceDefault"

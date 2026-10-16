@@ -1,0 +1,129 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  中文2「虚拟键盘」设置页（2026-10-15 新增，搬自同文 osfans/trime 的虚拟键盘偏好页）。
+
+  只收录**已接上真实行为**的项；同文原页中在中文2 无底层支撑的开关（朗读字符、
+  按键弹窗、按键范围扩展、滑动手势速度、双击超时、滑动步长、横向候选、每行候选数、
+  横屏模式、分割比例、预编辑光标、自定义音效、松开时振动、振动时长/强度、隐藏键面符号）
+  暂不上页——避免出现“假开关”。其中“隐藏键面符号/提示”已由 Rime 方案选项
+  （_hide_key_hint / _hide_comment，⊞ 开关板里可切）提供，不重复做。
+
+  滑杆类 0 值 = 跟随主题样式（用了就恢复中文2 原有手感）。
+-->
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <PreferenceCategory android:title="按键反馈">
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="sound_on_keypress"
+            android:title="按键声音"
+            android:summary="开启后无视主题样式，所有按键都有声音" />
+
+        <SeekBarPreference
+            android:defaultValue="-1"
+            android:key="sound_volume"
+            android:max="100"
+            android:title="按键音量"
+            app:showSeekBarValue="false"
+            android:summary="系统默认；拖动即按百分比覆盖" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="vibrate_on_key_press"
+            android:title="按键振动"
+            android:summary="开启后无视主题样式，所有按键都振动" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="vibrate_on_key_repeat"
+            android:title="长按重复时振动" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="手势与延时">
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="follow_long_press_timeout"
+            android:title="长按延时跟随主题"
+            android:summary="开启时用主题 key 样式里的 long_click_time（当前 200ms）；关闭后可自己拖" />
+
+        <SeekBarPreference
+            android:defaultValue="200"
+            android:key="key_long_press_timeout"
+            android:max="1000"
+            app:showSeekBarValue="false"
+            android:title="长按触发延时（毫秒）"
+            android:summary="拖动调整 100～1000ms" />
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="follow_repeat_interval"
+            android:title="重复间隔跟随主题"
+            android:summary="开启时用主题 key 样式里的 repeat_click_time（当前 50ms）；关闭后可自己拖" />
+
+        <SeekBarPreference
+            android:defaultValue="50"
+            android:key="key_repeat_interval"
+            android:max="500"
+            app:showSeekBarValue="false"
+            android:title="重复按键间隔（毫秒）"
+            android:summary="拖动调整 30～500ms" />
+
+        <SeekBarPreference
+            android:defaultValue="-1"
+            android:key="key_swipe_travel"
+            android:max="60"
+            app:showSeekBarValue="false"
+            android:title="滑动手势触发距离（dp）"
+            android:summary="拖动调整 6～60dp" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="Shift 行为">
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="hook_shift_space"
+            android:title="点空格时忽略 Shift 状态" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="hook_shift_num"
+            android:title="点 0-9 时忽略 Shift 状态" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="hook_shift_symbol"
+            android:title="点符号键时忽略 Shift 状态" />
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="hook_shift_arrow"
+            android:title="点方向键时保持 Shift 锁定" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="hook_shift_lock"
+            android:title="双击 Shift 锁定大写" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="物理键盘快捷键">
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="hook_ctrl_a"
+            android:title="拦截 Ctrl+A（全选）" />
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="hook_ctrl_cv"
+            android:title="拦截 Ctrl+C / X / V（复制/剪切/粘贴）" />
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="hook_ctrl_zy"
+            android:title="拦截 Ctrl+Z / Y（撤销/重做）" />
+    </PreferenceCategory>
+
+</PreferenceScreen>

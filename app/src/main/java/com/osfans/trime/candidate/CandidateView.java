@@ -23,6 +23,7 @@ import androidx.annotation.NonNull;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
+import com.osfans.trime.KeyboardPrefs;
 import com.osfans.trime.TrimeService;
 import com.osfans.trime.core.CandidateItem;
 import com.osfans.trime.core.Rime;
@@ -203,16 +204,33 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
         root.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
     }
 
-    public void showToolbarView(boolean b) {
-        if (mToolbarView == null) {
-            mToolbarView = new ToolbarView(getContext());
-            addView(mToolbarView, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            // ★ 2026-10-12：工具栏是懒创建的；剪贴板建议可能先到（键盘还没弹过）⇒ 补显示
-            if (mPendingClipSuggestion != null) {
-                mToolbarView.showClipboardSuggestion(mPendingClipSuggestion);
-                mPendingClipSuggestion = null;
-            }
+    /**
+     * 懒创建工具栏 View。
+     *
+     * ★★ 2026-10-15：工具栏**即使隐藏也必须先创建**。RootInputView.initView 里有
+     *   {@code mCandidateView.getToolbar().getHide()}（浮动模式的拖拽把手，未判空），
+     *   而 ToolbarView.setSchema() 同样是无保护解引用。工具栏 View 一旦为 null，
+     *   这两处就会 NPE；统一走这里建，别在调用点提前 return 跳过创建。
+     */
+    private void ensureToolbar() {
+        if (mToolbarView != null) return;
+        mToolbarView = new ToolbarView(getContext());
+        addView(mToolbarView, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // ★ 2026-10-12：工具栏是懒创建的；剪贴板建议可能先到（键盘还没弹过）⇒ 补显示
+        if (mPendingClipSuggestion != null) {
+            mToolbarView.showClipboardSuggestion(mPendingClipSuggestion);
+            mPendingClipSuggestion = null;
         }
+    }
+
+    /**
+     * 工具栏/候选栏显隐（原生逻辑）。
+     *
+     * <p>b=true（无候选）⇒ 显示工具栏、收起候选栏；b=false（有候选）⇒ 反之。
+     * 候选栏只在该有候选时出现，无候选时不占位 —— 这条别动，否则空档很难看。
+     */
+    public void showToolbarView(boolean b) {
+        ensureToolbar();
         mToolbarView.setVisibility(b ? View.VISIBLE : View.GONE);
         root.setVisibility(!b ? View.VISIBLE : View.GONE);
     }
@@ -251,6 +269,7 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
     }
 
     public void setSchema(String id) {
+        ensureToolbar();
         mToolbarView.setSchema(id);
     }
 
@@ -306,6 +325,8 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
     }
 
     public ToolbarView getToolbar() {
+        // 外部（RootInputView 的浮动模式把手）会直接取用，必须保证非 null
+        ensureToolbar();
         return mToolbarView;
     }
 }

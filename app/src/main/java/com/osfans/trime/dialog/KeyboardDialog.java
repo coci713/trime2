@@ -176,7 +176,7 @@ public class KeyboardDialog implements ResourceFinder {
                 if(!env.get("lock").toboolean())
                     return null;
                 if (nameValue.isstring()) {
-                    return nameValue.tojstring()+ " (" + keyboardId + ")"; // 仅返回名称，ID 在 UI 组装处处理
+                    return nameValue.tojstring();
                 }
             }
         } catch (Exception e) {

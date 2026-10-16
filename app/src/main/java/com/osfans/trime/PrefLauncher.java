@@ -73,7 +73,8 @@ public class PrefLauncher extends Activity implements AdapterView.OnItemClickLis
                 "输入方案",
                 "键盘主题",
                 "颜色样式",
-                "默认键盘"
+                "默认键盘",
+                "虚拟键盘"   // ★ 2026-10-15 新增：同文风格的虚拟键盘设置页
         });
         ListView mListView = new ListView(this);
         // 解决内容被导航栏遮挡的关键：应用 WindowInsets
@@ -175,6 +176,10 @@ public class PrefLauncher extends Activity implements AdapterView.OnItemClickLis
                 break;
             case 6:
                 new KeyboardDialog(this).show();
+                break;
+            case 7:
+                // ★ 2026-10-15：虚拟键盘设置页（同文 hide_input_bar 等偏好项）
+                startActivity(new android.content.Intent(this, KeyboardPrefActivity.class));
                 break;
         }
     }

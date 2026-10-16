@@ -15,6 +15,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
 import android.util.TypedValue;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -117,13 +118,22 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         LayoutParams lp = new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         lp.setMargins(0, 0, 0, elevation);
         mRoot = root;
+        // ★ 2026-10-16：同上，让长按弹窗能越过工具栏边界绘制
+        mRoot.setClipChildren(false);
         addView(root, lp);
 
         mListView = new HorizontalScrollView(getContext());
         mListView.setHorizontalScrollBarEnabled(false); // 禁止水平滚动条
         mListView.setVerticalScrollBarEnabled(false);
+        // ★ 2026-10-16：工具栏键长按弹出的菜单（FloatKeyboard）是**加在 KeyView 自己身上**、
+        //    用 translationY(-高) 画到工具栏**上方**的 ⇒ 必须让 mListView / itemsLayout /
+        //    mRoot 都不裁切子 View，否则弹窗会被裁在工具栏那一行里看不见。
+        //    （键盘区的弹窗只需 KeyboardView + KeyView 关掉裁剪，因为弹窗落在键盘内部；
+        //     工具栏在键盘最上一行，弹窗要越过 Application 区域，整条链都得放开。）
+        mListView.setClipChildren(false);
         LinearLayout itemsLayout = new LinearLayout(getContext());
         itemsLayout.setGravity(Gravity.CENTER);
+        itemsLayout.setClipChildren(false);
         mListView.addView(itemsLayout, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         LuaValue hide = mToolbarStyle.get("hide");
         mHide = new KeyView(getContext(), hide.istable() ? mToolbarStyle.getKeyStyle("hide", mToolbarStyle.getKeyStyle("key", ThemeManager.getStyle().getKeyStyle("key"))) : mToolbarStyle.getKeyStyle("key", ThemeManager.getStyle().getKeyStyle("key")));
@@ -225,6 +235,14 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                     itemsLayout.addView(key, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
                     key.setMinimumWidth(keyMinWidth);
                     mKeys.add(key);
+                    // ★ 2026-10-16：语音键也可能写成**表项**（为了挂 popup：单击语音、长按弹 AI 菜单），
+                    //   这里同样要认出来，否则 setVoiceState() 找不到键、语音状态变色会失效。
+                    if ("VOICE_ASSIST".equals(o.get("click").optjstring(""))) {
+                        mVoiceKey = key;
+                        mVoiceIdleColor = style.getTextColor();
+                        mVoiceListenColor = mToolbarStyle.getColor("voice_color_listen", 0xffe53935);
+                        mVoiceBusyColor = mToolbarStyle.getColor("voice_color_busy", 0xfffb8c00);
+                    }
                 }
             } else if (o.isstring()) {
                 String keyName = o.tojstring();
