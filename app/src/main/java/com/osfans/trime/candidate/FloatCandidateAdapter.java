@@ -135,7 +135,8 @@ public class FloatCandidateAdapter extends RecyclerView.Adapter<FloatCandidateAd
             if (position != RecyclerView.NO_POSITION && mData != null) {
                 CandidateItem item = mData.get(position);
                 if (item.getIndex() == -1) {
-                    TrimeService.getInstance().commitText(item.getText());
+                    // ★ 2026-10-20：浮动候选（符号/表情/剪贴板/短语）是整段提交，不进词组词流
+                    TrimeService.getInstance().commitText(item.getText(), false);
                     TrimeService.getInstance().setCandidates(null);
                 } else {
                     TrimeService.getInstance().selectCandidate(item.getIndex());

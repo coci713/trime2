@@ -10,12 +10,16 @@ import com.osfans.trime.util.Function;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
-import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.MappedByteBuffer;
+import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -38,9 +42,10 @@ import java.util.Map;
  *       一起并进来（实测 files=44 words=785209），编码互相污染。</li>
  *   <li>**简码优先**：同一个词常有多条编码（全码 + 各级简码），只保留**最短**那条；
  *       若该编码在候选里不是第一个，还会记下选重键（「大家」→ {@code d4}）。</li>
- *   <li>**运行时读**（用户选的）：签名 = 候选文件的 路径+mtime+size 列表，变了才重解；
- *       解析结果序列化到 app 私有目录 {@code dict_hint_cache.bin}，启动时秒加载，
- *       平时改词库文件即时感应。方案组/当前方案变化也会触发重收集。</li>
+ *   <li>**运行时读**（用户选的）：签名 = 词库文件的 路径+mtime+size 列表，变了才重建索引；
+ *       索引写成 app 私有目录下的 {@code dict_hint_cache.bin}（按词排序的定长记录），
+ *       用 {@link MappedByteBuffer} 只读映射 + 二分查找 —— **Java 堆占用≈0**（旧实现是
+ *       HashMap 常驻 12.3MB）。方案组/当前方案变化也会触发重建。</li>
  *   <li>触发点：{@link TrimeService#commitText}。滚动保留最近 {@link #TAIL_MAX} 个上屏字符，
  *       只查**以刚上屏字结尾**的 2~MAX_CJK 字后缀；长词命中即不再报被它包含的短词。</li>
  *   <li>提示条件（2026-10-20 用户定）：①拆成两段打的词一律提示（哪怕没简码）；
@@ -86,7 +91,27 @@ public class DictHint {
      */
     private static final int SHORT_CODE_MAX = 2;
 
-    private static final int CACHE_MAGIC = 0x44493034; // "DI04"（★ MAX_CJK 6→9，旧缓存必须作废）
+    // ---------------------------------------------------------------- 磁盘索引格式（mmap）
+    //
+    // ★ 2026-10-20 内存优化：原来把 8.8 万词读成 HashMap<String,String>，实测常驻 ~12.3MB
+    //   （词条本身只有 1.43MB，剩下全是 String 对象头 + char[] 对象头 + HashMap.Node 的固定开销）。
+    //   现在改成**定长记录的排序文件**，用 MappedByteBuffer 只读映射 + 二分查找：
+    //     · 页是 file-backed、可被系统回收，**不计入 Java 堆**，不会 OOM；
+    //     · 文件 88040 × 32B = 2.69MB，按需换页，实际常驻物理内存通常只有几十 KB；
+    //     · 查询 = log2(88040) ≈ 17 次比较，远低于 1ms，上屏一次查一次完全无感。
+    //   ⚠️ Java 的 MappedByteBuffer 底层就是 mmap(2)，和 C++ 侧 mmap 是同一个系统调用，
+    //      所以**不需要改 librime**：改 native 也是新建一份反向索引（rime 自身没有
+    //      text→code 反查，table.h 里没有任何 reverse 索引），内存效果完全相同。
+    private static final int HINT_MAGIC = 0x44483230; // "DH20"
+    private static final int HINT_VERSION = 1;
+    /** 单条定长记录：词(18B, UTF-16BE) + 词长(1B) + 码(8B, ASCII) + 码长(1B) + 序号(1B) + 保留(3B)。 */
+    private static final int REC_SIZE = 32;
+    private static final int CODE_MAX_BYTES = 8;   // 五笔 4，拼音最长 6（zhuang），8 够
+    private static final int OFF_WORDLEN = MAX_CJK * 2;   // 18
+    private static final int OFF_CODE = OFF_WORDLEN + 1;  // 19
+    private static final int OFF_CODELEN = OFF_CODE + CODE_MAX_BYTES; // 27
+    private static final int OFF_RANK = OFF_CODELEN + 1;  // 28
+    private static final int HEADER_SIZE = 20;     // magic/version/count/recSize/sigLen
 
     /**
      * 词库内部值的分隔符：{@code 编码 + '\u0001' + 序号}。
@@ -99,13 +124,22 @@ public class DictHint {
     private static volatile DictHint sInstance;
 
     private final Context mAppContext;
-    private final File mCacheFile;
+    /** 磁盘索引文件（定长记录 + 二分），mmap 只读映射，不占 Java 堆。 */
+    private final File mHintFile;
     /**
      * 词 → 输入编码（词库里每行本来就带编码，顺手存下，提示时直接给出）。
+     * <p>★ 2026-10-20：**降级路径**专用。正常情况走 {@link #mBuf} 的 mmap 索引（堆占用≈0）；
+     * 只有 mmap 打不开（文件损坏 / 格式不符 / 映射失败）时才退回这张内存表。
      * volatile + 整表替换：重载时后台线程解析出一张新表再原子换上，
      * 主线程 check() 永远读到一张完整的表，不会读到「清空一半」的中间态。
      */
     private volatile Map<String, String> mWords = Collections.emptyMap();
+    /** mmap 索引（null ⇒ 未就绪，走 {@link #mWords} 降级）。整块替换，只读线程安全。 */
+    private volatile MappedByteBuffer mBuf = null;
+    /** 记录条数（配合 {@link #mRecBase} 做二分）。 */
+    private volatile int mRecCount = 0;
+    /** 第一条记录的文件偏移（= HEADER_SIZE + sigLen）。 */
+    private volatile int mRecBase = 0;
     private final StringBuilder mTail = new StringBuilder(TAIL_MAX + 8);
 
     private volatile String mSignature = "";
@@ -135,7 +169,7 @@ public class DictHint {
 
     private DictHint(Context appContext) {
         mAppContext = appContext;
-        mCacheFile = new File(appContext.getFilesDir(), "dict_hint_cache.bin");
+        mHintFile = new File(appContext.getFilesDir(), "dict_hint_cache.bin");
     }
 
     /**
@@ -211,7 +245,7 @@ public class DictHint {
     private void load() {
         // mLoading 由 ensureLoaded() 在起线程前置 true；这里只负责最后清零。
         mLastCheckAt = System.currentTimeMillis();
-        Log.i(TAG, "load start (v4 shortest-code)");
+        Log.i(TAG, "load start (v5 mmap-index)");
         try {
             // ★ 2026-10-20 事故修复：服务刚启动时 Rime 可能还没就绪，
             //   currentSchemaId() 返回空 ⇒ 以前会掉进「全目录扫描」兜底，把拼音/英文/
@@ -233,28 +267,43 @@ public class DictHint {
                 return; // finally 清 mLoading；mLoaded 仍 false ⇒ 下次 ensureLoaded 会重试
             }
             String sig = schemaId + "\n" + signatureOf(files);
-            if (!sig.equals(mSignature)) {
-                // 后台解析出一张全新的表，再原子换上——主线程不会读到半张表。
-                Map<String, String> fresh = new HashMap<>(1 << 17);
-                boolean ok = false;
-                try {
-                    ok = loadCache(sig, fresh);
-                } catch (Throwable ignored) {
-                }
-                if (!ok) {
-                    parseFiles(files, fresh);
-                }
-                mWords = fresh;
-                if (!ok) {
-                    try {
-                        saveCache(sig, fresh);
-                    } catch (Throwable ignored) {
-                    }
-                }
-                mSignature = sig;
+            if (sig.equals(mSignature) && mLoaded) {
+                // 同一份词库、索引已就绪。★ 必须留一行日志：否则"词库没变"和"功能没跑"
+                // 在 logcat 里长得一模一样（排查时白找半天）。
+                Log.i(TAG, "index current: count=" + mRecCount + " schema=" + schemaId
+                        + (mBuf != null ? " (mmap)" : " (map)"));
+                return;
             }
+            // ① 先试已有索引文件（签名匹配就直接 mmap，秒开，连 yaml 都不用解析）
+            if (openHintIndex(sig)) {
+                mSignature = sig;
+                mLoaded = true;
+                Log.i(TAG, "index mapped: count=" + mRecCount + " file=" + mHintFile.length() / 1024 + "KB"
+                        + " schema=" + schemaId);
+                selfTest();
+                return;
+            }
+            // ② 解析词库 → 写索引文件 → mmap。解析用的临时 Map 写完就丢（不再常驻）。
+            Map<String, String> fresh = new HashMap<>(1 << 17);
+            parseFiles(files, fresh);
+            boolean wrote = writeHintIndex(sig, fresh);
+            if (wrote && openHintIndex(sig)) {
+                fresh = null; // 让 12MB 的临时表尽快被回收，常驻只剩 mmap（堆≈0）
+                mWords = Collections.emptyMap();
+                mSignature = sig;
+                mLoaded = true;
+                Log.i(TAG, "index built: count=" + mRecCount + " words=" + mRecCount
+                        + " file=" + mHintFile.length() / 1024 + "KB schema=" + schemaId);
+                selfTest();
+                return;
+            }
+            // ③ 兜底：索引文件写不出来/映射失败 ⇒ 退回内存表（功能不受影响，只是占 12MB）
+            Log.w(TAG, "index unavailable, fallback to in-memory map (" + fresh.size() + " words)");
+            mWords = fresh;
+            mBuf = null;
+            mSignature = sig;
             mLoaded = true;
-            Log.i(TAG, "dict loaded: files=" + files.size() + " words=" + mWords.size()
+            Log.i(TAG, "dict loaded (map): files=" + files.size() + " words=" + mWords.size()
                     + " schema=" + schemaId);
         } catch (Throwable t) {
             Log.w(TAG, "dict load failed", t);
@@ -500,68 +549,180 @@ public class DictHint {
                 || (c >= 0x20000 && c <= 0x2A6DF); // 扩展 B（罕见）
     }
 
-    // ---------------------------------------------------------------- 缓存
+    // ---------------------------------------------------------------- 磁盘索引（mmap）
 
-    private boolean loadCache(String sig, Map<String, String> target) {
-        if (!mCacheFile.isFile()) return false;
-        try (DataInputStream in = new DataInputStream(
-                new BufferedInputStream(new FileInputStream(mCacheFile), 1 << 16))) {
-            if (in.readInt() != CACHE_MAGIC) return false;
-            int sigLen = in.readInt();
-            if (sigLen <= 0 || sigLen > 1 << 22) return false;
-            byte[] sb = new byte[sigLen];
-            in.readFully(sb);
-            if (!sig.equals(new String(sb, "UTF-8"))) return false;
-            int count = in.readInt();
-            if (count < 0 || count > MAX_WORDS) return false;
-            for (int i = 0; i < count; i++) {
-                int wLen = in.readUnsignedShort();
-                byte[] w = new byte[wLen];
-                in.readFully(w);
-                int cLen = in.readUnsignedShort();
-                byte[] c = new byte[cLen];
-                in.readFully(c);
-                target.put(new String(w, "UTF-8"), new String(c, "UTF-8"));
-                if (target.size() >= MAX_WORDS) break;
+    /**
+     * 把「词 → 编码+序号」写成**按词排序的定长记录文件**，供 {@link #openHintIndex} mmap 二分。
+     * <p>排序用 {@link Arrays#sort(Object[])}（即 {@code String.compareTo}：逐 char 比、短的在前），
+     * 必须与 {@link #compareWord} 的比较规则**完全一致**，否则二分找不到。
+     */
+    private boolean writeHintIndex(String sig, Map<String, String> map) {
+        File tmp = new File(mHintFile.getAbsolutePath() + ".tmp");
+        try {
+            byte[] sigBytes = sig.getBytes("UTF-8");
+            String[] keys = map.keySet().toArray(new String[0]);
+            java.util.Arrays.sort(keys);
+            int count = 0;
+            try (DataOutputStream out = new DataOutputStream(
+                    new BufferedOutputStream(new FileOutputStream(tmp), 1 << 16))) {
+                // 头部先占位，写完再回填 count（省一次数组遍历）
+                out.writeInt(HINT_MAGIC);
+                out.writeInt(HINT_VERSION);
+                out.writeInt(0);          // count，稍后回填
+                out.writeInt(REC_SIZE);
+                out.writeInt(sigBytes.length);
+                out.write(sigBytes);
+                byte[] rec = new byte[REC_SIZE];
+                for (String w : keys) {
+                    String v = map.get(w);
+                    if (w == null || v == null || w.length() < 2 || w.length() > MAX_CJK) continue;
+                    int sep = v.indexOf(RANK_SEP);
+                    String code = sep < 0 ? v : v.substring(0, sep);
+                    int rank = sep < 0 ? 1 : parseIntSafe(v.substring(sep + 1));
+                    if (code.isEmpty() || code.length() > CODE_MAX_BYTES) continue;
+                    java.util.Arrays.fill(rec, (byte) 0);
+                    for (int i = 0; i < w.length(); i++) {
+                        char c = w.charAt(i);
+                        rec[i * 2] = (byte) (c >> 8);      // UTF-16BE：与 getShort 的字节序一致
+                        rec[i * 2 + 1] = (byte) c;
+                    }
+                    rec[OFF_WORDLEN] = (byte) w.length();
+                    for (int i = 0; i < code.length(); i++) rec[OFF_CODE + i] = (byte) code.charAt(i);
+                    rec[OFF_CODELEN] = (byte) code.length();
+                    rec[OFF_RANK] = (byte) Math.min(rank, 255);
+                    out.write(rec);
+                    count++;
+                }
+                out.flush();
             }
-            return true;
+            // 回填真实条数（偏移 8 = count 字段）
+            try (RandomAccessFile raf = new RandomAccessFile(tmp, "rw")) {
+                raf.seek(8);
+                raf.writeInt(count);
+            }
+            // 原子替换：rename(2) 覆盖同名文件是原子的；旧 mmap 仍指向旧 inode，不会被破坏
+            if (!tmp.renameTo(mHintFile)) {
+                mHintFile.delete();
+                if (!tmp.renameTo(mHintFile)) return false;
+            }
+            return count > 0;
         } catch (Throwable t) {
+            Log.w(TAG, "write index failed", t);
+            try {
+                tmp.delete();
+            } catch (Throwable ignore) {
+            }
             return false;
         }
     }
 
-    private void saveCache(String sig, Map<String, String> map) throws Exception {
-        File tmp = new File(mCacheFile.getAbsolutePath() + ".tmp");
-        try (DataOutputStream out = new DataOutputStream(
-                new BufferedOutputStream(new FileOutputStream(tmp), 1 << 16))) {
-            byte[] sb = sig.getBytes("UTF-8");
-            out.writeInt(CACHE_MAGIC);
-            out.writeInt(sb.length);
-            out.write(sb);
-            out.writeInt(map.size());
-            int written = 0;
-            for (Map.Entry<String, String> e : map.entrySet()) {
-                if (written >= MAX_WORDS) break;
-                byte[] b = e.getKey().getBytes("UTF-8");
-                byte[] c = e.getValue() == null ? new byte[0] : e.getValue().getBytes("UTF-8");
-                if (b.length > 0xFFFF || c.length > 0xFFFF) continue;
-                out.writeShort(b.length);
-                out.write(b);
-                out.writeShort(c.length);
-                out.write(c);
-                written++;
+    /** 打开并校验索引文件，签名一致才映射。成功后堆上只多一个几十字节的 Buffer 对象。 */
+    private boolean openHintIndex(String sig) {
+        RandomAccessFile raf = null;
+        try {
+            if (!mHintFile.isFile()) return false;
+            raf = new RandomAccessFile(mHintFile, "r");
+            long size = raf.length();
+            if (size < HEADER_SIZE) return false;
+            FileChannel ch = raf.getChannel();
+            // 只读映射整文件：页由内核按需换入，file-backed 可回收，不进 Java 堆
+            MappedByteBuffer buf = ch.map(FileChannel.MapMode.READ_ONLY, 0, size);
+            buf.order(ByteOrder.BIG_ENDIAN);
+            if (buf.getInt(0) != HINT_MAGIC || buf.getInt(4) != HINT_VERSION) return false;
+            int count = buf.getInt(8);
+            int recSize = buf.getInt(12);
+            int sigLen = buf.getInt(16);
+            if (recSize != REC_SIZE || count <= 0 || sigLen <= 0 || sigLen > (1 << 20)) return false;
+            long expect = (long) HEADER_SIZE + sigLen + (long) count * REC_SIZE;
+            if (expect != size) return false; // 文件被截断/格式不符
+            byte[] sb = new byte[sigLen];
+            for (int i = 0; i < sigLen; i++) sb[i] = buf.get(HEADER_SIZE + i);
+            if (!sig.equals(new String(sb, "UTF-8"))) return false; // 词库变了，重新生成
+            mRecBase = HEADER_SIZE + sigLen;
+            mRecCount = count;
+            mBuf = buf;
+            mWords = Collections.emptyMap();
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "open index failed", t);
+            return false;
+        } finally {
+            try {
+                if (raf != null) raf.close(); // 关闭 fd 不影响已建立的映射
+            } catch (Throwable ignore) {
             }
-            out.flush();
         }
-        if (mCacheFile.isFile() && !mCacheFile.delete()) {
-            // 删不掉就算了：覆盖写也一样
-        }
-        if (!tmp.renameTo(mCacheFile)) {
-            // rename 失败时退化为直接覆盖
-            try (DataInputStream in = new DataInputStream(
-                    new BufferedInputStream(new FileInputStream(tmp), 1 << 16))) {
-                // noop: 实在不行就丢弃缓存，下次重解
+    }
+
+    /** 二分查找一条记录；命中返回 {@code 编码\u0001序号}，否则 null。 */
+    private String lookupIndex(String word) {
+        MappedByteBuffer b = mBuf;
+        if (b == null || word.length() < 2 || word.length() > MAX_CJK) return null;
+        // 快照式读入局部变量：重建索引时三个字段不是原子更新的，混代最多查不到（不会查错，
+        // 因为最终是逐字符比较命中），再配合越界判断保证绝不抛异常打断上屏。
+        final int count = mRecCount;
+        final int base = mRecBase;
+        final int cap = b.capacity();
+        final int wlen = word.length();
+        int lo = 0, hi = count - 1;
+        try {
+            while (lo <= hi) {
+                int mid = (lo + hi) >>> 1;
+                int off = base + mid * REC_SIZE;
+                if (off < 0 || off + REC_SIZE > cap) return null;
+                int cmp = compareWord(b, off, word, wlen);
+                if (cmp == 0) {
+                    int clen = b.get(off + OFF_CODELEN) & 0xFF;
+                    if (clen <= 0 || clen > CODE_MAX_BYTES) return null;
+                    char[] cs = new char[clen];
+                    for (int i = 0; i < clen; i++) cs[i] = (char) (b.get(off + OFF_CODE + i) & 0xFF);
+                    int rank = b.get(off + OFF_RANK) & 0xFF;
+                    return new String(cs) + RANK_SEP + rank;
+                }
+                if (cmp < 0) lo = mid + 1;
+                else hi = mid - 1;
             }
+        } catch (Throwable t) {
+            Log.w(TAG, "lookup failed: " + word, t);
+        }
+        return null;
+    }
+
+    /** 与 {@code String.compareTo} 语义一致：逐 char 比，前缀短者在前。 */
+    private static int compareWord(MappedByteBuffer b, int off, String w, int wlen) {
+        int len = b.get(off + OFF_WORDLEN) & 0xFF;
+        int n = Math.min(len, wlen);
+        for (int i = 0; i < n; i++) {
+            char c1 = (char) (((b.get(off + i * 2) & 0xFF) << 8) | (b.get(off + i * 2 + 1) & 0xFF));
+            char c2 = w.charAt(i);
+            if (c1 != c2) return c1 < c2 ? -1 : 1;
+        }
+        return Integer.compare(len, wlen);
+    }
+
+    /**
+     * 加载后自检：探几个常见词，确认索引真能查出来。
+     * <p>不依赖 {@code BuildConfig.DEBUG}（release 包也打），因为"词库加载成功"和
+     * "查得到词"是两件事 —— 前者日志正常、后者坏掉时，现象就是"完全没有提示"，
+     * 从外面看和"条件不满足"一模一样，极难分辨。
+     * <p>日志形如 {@code self-test: 大家=d4 你好=f7 中国=s6}；三个全 null ⇒ 索引/二分有问题。
+     */
+    private void selfTest() {
+        try {
+            StringBuilder sb = new StringBuilder();
+            for (String w : new String[]{"大家", "你好", "中国"}) {
+                String v = mBuf != null ? lookupIndex(w) : mWords.get(w);
+                sb.append(' ').append(w).append('=');
+                if (v == null) {
+                    sb.append("null");
+                } else {
+                    int sep = v.indexOf(RANK_SEP);
+                    sb.append(sep < 0 ? v : v.substring(0, sep) + v.substring(sep + 1));
+                }
+            }
+            Log.i(TAG, "self-test:" + sb);
+        } catch (Throwable t) {
+            Log.w(TAG, "self-test failed", t);
         }
     }
 
@@ -592,8 +753,8 @@ public class DictHint {
         }
         String display;
         synchronized (this) {
-            Map<String, String> w = mWords; // volatile 快照：重载是整表原子替换，不会读到半张表
-            if (w.isEmpty()) return;
+            // 就绪判定：mmap 索引或降级内存表，二者之一可用即可
+            if (mBuf == null && mWords.isEmpty()) return;
             // ★ 2026-10-20 用户反馈（打「社会主义」+「国家」不提示「社会主义国家」）：
             //   原来这里是 `boolean skip = w.containsKey(committed); ... if (skip) return;`
             //   —— 只要**本次上屏的这段本身是词**就直接返回，根本没机会查"拼起来更长的词"。
@@ -617,49 +778,69 @@ public class DictHint {
             //   也一起误杀了：buf 累积成"你好"恰好是词 ⇒ 直接 return，永远不提示。
             //   而"一次性上屏整词"（词组码 / 简码+选重）已由上面的 skip 拦住，无需重复拦。
             //   降噪改由「只认以刚上屏字结尾的后缀词」+「同词 60s」+「任意词最小间隔」负责。
-            String word = findWordLocked(w, buf);
+            String[] hit = findWordLocked(buf);
             if (BuildConfig.DEBUG) {
-                Log.d(TAG, "check: committed=" + committed + " buf=" + buf + " word=" + word);
+                Log.d(TAG, "check: committed=" + committed + " buf=" + buf + " word=" + (hit == null ? null : hit[0]));
             }
-            if (word == null) return;
+            if (hit == null) return;
+            String word = hit[0];
             // ★ 2026-10-20 用户要求（两条）：
             //   ① 拆成两段打的词（社会主义 + 国家）⇒ **一律提示**，哪怕它没有简码
             //      （用户可能并不知道这俩字其实是个词）；
             //   ② 一次性打完的词（全码 / 选重）⇒ 只有存在 ≤SHORT_CODE_MAX 键的简码时才提示，
             //      目的是告诉你"这词有更短的打法"；没简码就不打扰（低频词正属于这类）。
-            String codeField = w.get(word);
+            String codeField = hit[1];
             boolean splitTyped = !word.equals(committed);
             if (!splitTyped) {
                 int codeLen = codeLength(codeField);
-                if (codeLen > SHORT_CODE_MAX) return;   // 没简码 ⇒ 不打扰
+                if (codeLen > SHORT_CODE_MAX) {
+                    Log.i(TAG, "skip " + word + ": 无<=" + SHORT_CODE_MAX + "键简码（最短 " + codeLen + " 键）");
+                    return;   // 没简码 ⇒ 不打扰
+                }
                 // ★ 2026-10-20：这次敲的键数 ≤ 简码长度 ⇒ 你打的就是简码，已经会了，别再提示。
                 //   （打全码 dope 是 4 键 > 1，才会提示 d4；打 d 或 d+选重 都是 1 键 ⇒ 静默）
-                if (rawInput != null && !rawInput.isEmpty() && rawInput.length() <= codeLen) return;
+                if (rawInput != null && !rawInput.isEmpty() && rawInput.length() <= codeLen) {
+                    Log.i(TAG, "skip " + word + ": 打的就是简码 raw=" + rawInput + " 码长=" + codeLen);
+                    return;
+                }
             }
             long now = System.currentTimeMillis();
             // ② 同词 60s 内不重复提示
-            if (now - mLastShownAt < REPEAT_MS && word.equals(mLastShownWord)) return;
+            if (now - mLastShownAt < REPEAT_MS && word.equals(mLastShownWord)) {
+                Log.i(TAG, "skip " + word + ": " + REPEAT_MS + "ms 内已提示过");
+                return;
+            }
             // ③ 任意两个提示之间至少隔 MIN_HINT_GAP_MS（连续打字降噪）
-            if (now - mLastShownAt < MIN_HINT_GAP_MS) return;
+            if (now - mLastShownAt < MIN_HINT_GAP_MS) {
+                Log.i(TAG, "skip " + word + ": 距上次提示不足 " + MIN_HINT_GAP_MS + "ms");
+                return;
+            }
             mLastShownWord = word;
             mLastShownAt = now;
             display = buildDisplay(word, codeField);
+            Log.i(TAG, "hint: " + display + " (committed=" + committed
+                    + " split=" + splitTyped + " raw=" + rawInput + ")");
         }
         cb.onWords(Collections.singletonList(display));
     }
 
     /**
-     * 从一段连续汉字里找词库词组：**只认以 buf 末尾结尾的后缀词**，优先长词（最长 6 字）。
+     * 从一段连续汉字里找词库词组：**只认以 buf 末尾结尾的后缀词**，优先长词（最长 {@link #MAX_CJK} 字）。
      *
      * <p>为什么必须是后缀：{@code buf} 是滚动累积的，本次上屏的字永远在末尾。只有
      * "以刚打的字结尾"的词才是被这次输入**凑成**的词，才值得提示；否则会反复提示早就
      * 形成的旧词（例：已打"你好世界"，再打"界"时不该回头提示"你好"）。
+     *
+     * @return {@code [词, 编码字段]}，未命中返回 null。
+     *         <p>★ 2026-10-20：返回数组而不是 String，因为命中后还要取编码 —— 走 mmap 二分时
+     *         再查一次就白跑 17 次比较了，一次取出更划算。
      */
-    private String findWordLocked(Map<String, String> words, String buf) {
+    private String[] findWordLocked(String buf) {
         int n = buf.length();
         for (int len = Math.min(MAX_CJK, n); len >= 2; len--) {
             String w = buf.substring(n - len);
-            if (words.containsKey(w)) return w;
+            String codeField = mBuf != null ? lookupIndex(w) : mWords.get(w);
+            if (codeField != null) return new String[]{w, codeField};
         }
         return null;
     }

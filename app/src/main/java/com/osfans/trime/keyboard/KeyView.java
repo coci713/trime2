@@ -1099,7 +1099,29 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         return false;
     }
 
-    /** 关闭当前显示的弹窗（任何键在 ACTION_DOWN 时调用 ⇒ 点其它键也能收起）。 */
+    /**
+     * 本键是不是长在**长按弹窗**（{@link FloatKeyboard}）里。
+     *
+     * <p>★ 2026-10-20：弹窗格子也是 KeyView，必须能和普通键区分开 ——
+     * 普通键按下要收起弹窗，弹窗格子按下**不能**收起（否则按下的瞬间弹窗就没了，
+     * 见 {@link #onTouchEvent} 里的说明）。
+     */
+    private boolean isInPopup() {
+        ViewParent p = getParent();
+        while (p != null) {
+            if (p instanceof FloatKeyboard) return true;
+            p = (p instanceof View) ? ((View) p).getParent() : null;
+        }
+        return false;
+    }
+
+    /**
+     * 关闭当前显示的弹窗。
+     *
+     * <p>调用点：① 普通键（非弹窗格子）的 {@code ACTION_DOWN} ⇒ 点别处收起；
+     * ② 弹窗格子的 UP（经 {@code FloatKeyboard.mOnPicked}）⇒ 选完收起；
+     * ③ 超时 / 键盘重建（{@code onDetachedFromWindow}）。
+     */
     public static void dismissActivePopup() {
         KeyView owner = sPopupOwner;
         sPopupOwner = null;
@@ -1382,9 +1404,17 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     public boolean onTouchEvent(MotionEvent event) {
 
         if (event.getAction() == MotionEvent.ACTION_DOWN) {
-            // ★ 2026-10-16：任何键被按下都先收起还挂着的长按弹窗（点弹窗**内部**不会走到这里，
-            //   因为弹窗是子 View，ViewGroup 会把事件直接派发给它）⇒ 等价于「点外面收起」。
-            dismissActivePopup();
+            // ★ 2026-10-16：任何键被按下都先收起还挂着的长按弹窗 ⇒ 等价于「点外面收起」。
+            //
+            // ★ 2026-10-20 修：**弹窗内部的格子**必须排除在外。
+            //   弹窗格子本身也是 KeyView（见 FloatKeyboard.loadKey），以前它们按下时
+            //   同样会走这里 ⇒ DOWN 的瞬间就把整个 FloatKeyboard 从宿主 removeView 掉，
+            //   表现为「手指一按弹窗就没了」，而不是「点完才收」。
+            //   更糟的是选中依赖「View 已移除、但 ViewGroup 的 touch target 仍指向格子对象
+            //   所以 UP 还会派发」这个隐含框架行为，并不稳。
+            //   现在弹窗内的格子不在这里收起，交给 FloatKeyboard.mOnPicked 在 UP 后收。
+            //   （sPopupOwner == null 表示当前没有弹窗，直接跳过，正常打字零额外开销。）
+            if (sPopupOwner != null && !isInPopup()) dismissActivePopup();
             // 记录触点，供按下水波涟漪用（涟漪从手指点的地方炸开）
             mDownX = event.getX();
             mDownY = event.getY();

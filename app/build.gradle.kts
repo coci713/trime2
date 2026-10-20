@@ -42,7 +42,7 @@ android {
         applicationId = "com.nirenr.trime"
         minSdk = 21
         targetSdk = 35
-        versionCode = 86
+        versionCode = 91
         versionName = "0.8.2"
 
         multiDexEnabled = true

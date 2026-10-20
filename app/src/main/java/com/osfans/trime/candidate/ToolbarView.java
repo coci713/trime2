@@ -605,7 +605,13 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
      * 中间带同一时刻只显示一个 bar（词组优先，剪贴板建议顺延隐藏，数据不丢）。
      */
     public void showDictHint(java.util.List<String> words) {
-        if (mDictHintBar == null || mDictHintText == null) return;
+        // ★ 2026-10-20：常驻日志。以前这里 null 就直接 return，logcat 里
+        //   「DictHint 命中」和「界面没反应」长得一模一样，无法定位是没建条还是没显示。
+        if (mDictHintBar == null || mDictHintText == null) {
+            android.util.Log.w("DictHintUi", "show: bar=" + (mDictHintBar == null ? "null" : "ok")
+                    + " text=" + (mDictHintText == null ? "null" : "ok") + " ⇒ 未构建，放弃");
+            return;
+        }
         if (words == null || words.isEmpty()) {
             dismissDictHint();
             return;
@@ -615,6 +621,11 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         applyDictHintState();
         mDictHintHandler.removeCallbacks(mDictHintTimeout);
         mDictHintHandler.postDelayed(mDictHintTimeout, DICT_HINT_TIMEOUT_MS);
+        android.util.Log.i("DictHintUi", "show: " + words.get(0)
+                + " barVis=" + mDictHintBar.getVisibility()
+                + " listVis=" + (mListView == null ? -1 : mListView.getVisibility())
+                + " h=" + mDictHintBar.getHeight() + " w=" + mDictHintBar.getWidth()
+                + " parent=" + (mDictHintBar.getParent() == null ? "null" : "ok"));
     }
 
     /** ★ 2026-10-19：收起词组提醒条。 */
@@ -716,7 +727,10 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         }
         // ★ 只换中间那一块：最左（⊞/Windows）与最右（收起键盘）两个键常驻
         //   —— 与同文 AlwaysUi 完全一致。
-        mListView.setVisibility(mClipShowing ? GONE : VISIBLE);
+        // ★ 2026-10-20 修 bug：原来这里只认 mClipShowing，词组提示显示时
+        //   一旦走到 applyClipState()（显示/收起剪贴板建议）就把候选栏强行改回 VISIBLE，
+        //   和词组提示条抢同一格 ⇒ 提示条被压成 0 宽/看不见。现在两者都算「中间格被占用」。
+        mListView.setVisibility((mClipShowing || mDictHintShowing) ? GONE : VISIBLE);
         mClipBar.setVisibility(mClipShowing ? VISIBLE : GONE);
         // ★ 词组提醒与剪贴板建议互斥：dict 显示中时剪贴板条继续让位
         //   （mClipShowing 保留，词组 4s 消失/被点掉后自动恢复，数据不丢）。

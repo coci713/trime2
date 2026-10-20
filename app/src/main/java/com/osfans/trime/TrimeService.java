@@ -596,7 +596,10 @@ public class TrimeService extends InputMethodService {
 
                         s = Function.handle(this, event.getCommand(), arg);
                     }
-                    if (s != null) commitText(s);
+                    // ★ 2026-10-20：整段提交（lua 函数 / commit / gpt 生成结果）不进词组词流。
+                    //   走单参 commitText(s) 会默认 checkDict=true，把 AI 生成的一整段话
+                    //   塞进 DictHint 的滚动缓冲里查词，弹「词组」提示 —— 明显误报。
+                    if (s != null) commitText(s, false);
                     break;
                 case KeyEvent.KEYCODE_VOICE_ASSIST: //語音輸入
                     if (mSpeech != null)
@@ -803,7 +806,11 @@ public class TrimeService extends InputMethodService {
         hint.check(text == null ? null : text.toString(), rawInput, words -> {
             if (words == null || words.isEmpty()) return;
             final Handler h = getHandler();
-            if (h == null || mRootInputView == null) return;
+            if (h == null || mRootInputView == null) {
+                android.util.Log.w("DictHintUi", "post 失败: handler=" + (h == null ? "null" : "ok")
+                        + " rootView=" + (mRootInputView == null ? "null" : "ok"));
+                return;
+            }
             h.post(() -> mRootInputView.showDictHint(words));
         });
     }
@@ -845,13 +852,31 @@ public class TrimeService extends InputMethodService {
         }
     }
 
-    /** 把当前速度刷到工具栏（收起键 ▽ 上）。 */
+    /**
+     * 把当前速度刷到工具栏（收起键 ▽ 上）。
+     *
+     * <p>★ 2026-10-20 修：本方法由 {@link #recordTypingSpeed} 调用，而那条链的入口是
+     * {@link #handleRimeMessage} —— 它跑在 {@code RimeDispatcher} 的单线程 executor 上
+     * （{@code Rime.processKey → withRimeContext → dispatcher.submit}，logcat 里
+     * tid 是 9623 而不是主线程 9532），**不是** UI 线程。
+     *
+     * <p>以前这里直接 {@code setText}，会触发 {@code CalledFromWrongThreadException}，
+     * 又被下面的 {@code catch (Exception ignored)} 吃掉 ⇒ 症状是「速度数字永远不刷新」，
+     * 而不是崩溃，几乎没法从日志发现。
+     *
+     * <p>现在统一 post 到主线程再碰 View —— 与 {@link #checkDictHint} 的做法保持一致。
+     */
     private void updateSpeedText() {
-        try {
-            if (mRootInputView != null) mRootInputView.setTypingSpeed(getSpeed());
-        } catch (Exception ignored) {
-            // 输入法还没初始化完 / 工具栏未建 ⇒ 下一轮状态刷新会再刷
-        }
+        final int speed = getSpeed();
+        final Handler h = getHandler();
+        if (h == null) return;
+        h.post(() -> {
+            try {
+                if (mRootInputView != null) mRootInputView.setTypingSpeed(speed);
+            } catch (Exception ignored) {
+                // 输入法还没初始化完 / 工具栏未建 ⇒ 下一轮状态刷新会再刷
+            }
+        });
     }
 
     public void commitTextAndClearComposition(CharSequence text) {

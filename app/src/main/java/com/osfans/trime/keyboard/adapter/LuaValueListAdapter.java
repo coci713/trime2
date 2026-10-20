@@ -113,7 +113,8 @@ public class LuaValueListAdapter extends RecyclerView.Adapter<LuaValueListAdapte
             int position = holder.getBindingAdapterPosition(); // 获取当前实时位置
             if (position != RecyclerView.NO_POSITION && mData != null) {
                 String item = mData.get(position + 1).optjstring(String.valueOf(position + 1));
-                TrimeService.getInstance().commitText(item);
+                // ★ 2026-10-20：lua 值列表项是整段提交，不进词组词流
+                TrimeService.getInstance().commitText(item, false);
             }
         });
         return holder;

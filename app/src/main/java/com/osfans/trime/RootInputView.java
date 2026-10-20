@@ -884,9 +884,12 @@ public class RootInputView extends FrameLayout {
 
     /** ★ 2026-10-19：词组提醒 —— 逐字上屏的字可组成词库词组时，工具栏浮动提示（纯提示）。 */
     public void showDictHint(List<String> words) {
-        if (mCandidateView != null) {
-            mCandidateView.getToolbar().showDictHint(words);
+        if (mCandidateView == null || mCandidateView.getToolbar() == null) {
+            android.util.Log.w("DictHintUi", "root: candidateView=" + (mCandidateView == null ? "null" : "ok")
+                    + " toolbar=" + (mCandidateView == null || mCandidateView.getToolbar() == null ? "null" : "ok"));
+            return;
         }
+        mCandidateView.getToolbar().showDictHint(words);
     }
 
     /** ★ 2026-10-12：复制到剪贴板后，把内容显示到工具栏上（同文行为）。 */

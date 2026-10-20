@@ -69,8 +69,9 @@ public class DoubaoRecognizer implements Recognizer {
     // 20ms PCM @16k/mono/16bit = 16000 * 0.02 * 2 = 640 字节（协议允许 pcm 用 10 的倍数 ms）
     private static final int CHUNK = 640;
     private static final String AUDIO_FORMAT = "speech_opus"; // 豆包输入法默认编码（音频需 Opus）
-    /** 帧级调试日志开关：默认关。音频 50 帧/秒，每帧一行会把 logcat 刷爆、白耗电；
-     *  排查协议问题时临时改 true。 */
+    /** 详细日志开关（帧收发 + 每个 interim 结果 + 所有事件 payload）：默认关。
+     *  音频 50 帧/秒、interim 每秒十几条，全开会把 logcat 刷爆、白耗电；
+     *  排查协议问题时临时改 true。生命周期事件与失败事件不受此开关影响，永远打印。 */
     private static final boolean DEBUG_FRAME_LOG = false;
 
     private final TrimeService mService;
@@ -85,6 +86,10 @@ public class DoubaoRecognizer implements Recognizer {
     private Thread mRecvThread;
     private Thread mRecThread;
     private final Object mSendLock = new Object();
+    /** 保护 Opus 编码器句柄：录音线程 encode 与 cleanup 的 destroyEncoder 必须互斥，
+     *  否则取消/重开语音时会在 native 层 use-after-free（SIGSEGV，进程闪退，
+     *  Java 侧 catch(Throwable) 拦不住）。 */
+    private final Object mOpusLock = new Object();
 
     private String mTaskId = UUID.randomUUID().toString();
     private int mSeq = 0;
@@ -121,6 +126,10 @@ public class DoubaoRecognizer implements Recognizer {
     private long mLastFinalAt = 0;
     /** 末次结果后静默多久自动收尾会话（用户停嘴不再说）⇒ 图标回灰、下次点击即新会话。 */
     private static final long FINAL_IDLE_MS = 1500;
+    /** 单场会话时长上限 = **服务端**的硬限制（60s），不是本地随意定的。
+     *  ⚠️ 别想着「还在出结果就本地顺延」：豆包服务端到 60s 就不再回任何结果，
+     *  本地顺延只会让图标一直红着空等。到点必须收尾，用户再点一次就是新会话。 */
+    private static final long MAX_SESSION_MS = 60_000;
 
     public DoubaoRecognizer(TrimeService service, RecognizerListener listener) {
         mService = service;
@@ -212,7 +221,7 @@ public class DoubaoRecognizer implements Recognizer {
             mTaskId = UUID.randomUUID().toString(); // 每场会话一个独立 taskId
             Identity id = ensureIdentity();
             Log.i(TAG, "identity did=" + id.deviceId + " iid=" + id.installId);
-            connect(id);
+            connect(id, gen);
             mySocket = mSocket; // 本场 socket（stale 收尾时关旧场，防 fd 泄漏）
             sendEvent("StartTask", null);
             waitFlag(gen, () -> mTaskStarted, 10000);
@@ -227,11 +236,14 @@ public class DoubaoRecognizer implements Recognizer {
             // 别再白等 StartTask/StartSession 的 10s+10s 超时和 finishSession 的握手。
             if (!startRecording(gen)) return;
             long t0 = System.currentTimeMillis();
-            while (mRunning && !mStopped && !mSessionFinished && !mCancelled && System.currentTimeMillis() - t0 < 60000) {
+            long deadline = t0 + MAX_SESSION_MS; // 服务端 60s 硬上限，到点必须收尾
+            while (mRunning && !mStopped && !mSessionFinished && !mCancelled
+                    && System.currentTimeMillis() < deadline) {
                 Thread.sleep(100);
                 // ★ 末次结果后静默 1.5s 自动收尾：用户停嘴即结束（VAD 新分段到达会刷新计时），
-                //   会话不会挂着 60s 不放；结束后 onEnd → 图标回灰，再点即新会话。
-                if (mGotFinal && mLastFinalAt > 0 && System.currentTimeMillis() - mLastFinalAt > FINAL_IDLE_MS) {
+                //   不必等到服务端 60s 上限。结束后 onEnd → 图标回灰，再点即新会话。
+                if (mGotFinal && mLastFinalAt > 0
+                        && System.currentTimeMillis() - mLastFinalAt > FINAL_IDLE_MS) {
                     Log.i(TAG, "idle after final result, finishing session");
                     break;
                 }
@@ -345,31 +357,30 @@ public class DoubaoRecognizer implements Recognizer {
         }
         post(() -> mListener.onBegin());
         mRecThread = new Thread(() -> {
-            byte[] chunk = new byte[CHUNK * 10];
-            ByteArrayOutputStream pending = new ByteArrayOutputStream();
+            // ★ 本地引用：cleanup()/cancel() 会把 mRecorder 字段置 null，直接读字段会在
+            //   read() 处抛 NPE（虽被 catch 住，但会刷一条无意义的 "rec error" 日志）。
+            final AudioRecord rec = mRecorder;
+            // ★ 单块复用缓冲：旧实现每 20ms 帧都要 pending.toByteArray()（拷整块 6.4KB）
+            //   + new ByteArrayOutputStream + new byte[640]，50 帧/秒 ⇒ 约 350KB/s 垃圾。
+            //   现在只维护一个 CHUNK 大小的帧缓冲，读满就发，零分配。
+            final byte[] frame = new byte[CHUNK];
+            int fill = 0;
             try {
                 while (mRunning && !mStopped && !stale(gen)) {
-                    int n = mRecorder.read(chunk, 0, chunk.length);
+                    int n = rec.read(frame, fill, CHUNK - fill);
                     if (n <= 0) break;
-                    pending.write(chunk, 0, n);
-                    while (pending.size() >= CHUNK) {
-                        byte[] f = pending.toByteArray();
-                        byte[] frame = new byte[CHUNK];
-                        System.arraycopy(f, 0, frame, 0, CHUNK);
-                        ByteArrayOutputStream np = new ByteArrayOutputStream();
-                        if (f.length > CHUNK) np.write(f, CHUNK, f.length - CHUNK);
-                        pending = np;
-                        if (!mRunning || mStopped || stale(gen)) break;
-                        sendOpus(frame);
-                    }
+                    fill += n;
+                    if (fill < CHUNK) continue; // 没读满一帧，继续攒
+                    fill = 0;
+                    if (!mRunning || mStopped || stale(gen)) break;
+                    sendOpus(frame); // sendOpus 是同步的，不持有 frame 引用 ⇒ 可安全复用
                 }
                 // 收尾残帧：只在**本场会话**有效时补发（restart 后旧线程的残帧
                 // 绝不能进新会话的音频流，还会把共享的 mSeq 计数打乱）
-                if (pending.size() > 0 && !stale(gen)) {
-                    byte[] rest = pending.toByteArray();
-                    byte[] frame = new byte[CHUNK];
-                    System.arraycopy(rest, 0, frame, 0, Math.min(rest.length, CHUNK));
-                    sendOpus(frame);
+                if (fill > 0 && !stale(gen)) {
+                    byte[] rest = new byte[CHUNK]; // 补零到整帧（尾帧只发一次，分配无所谓）
+                    System.arraycopy(frame, 0, rest, 0, fill);
+                    sendOpus(rest);
                 }
             } catch (Throwable e) {
                 Log.e(TAG, "rec error", e);
@@ -627,7 +638,7 @@ public class DoubaoRecognizer implements Recognizer {
     }
 
     // ---------------- WebSocket ----------------
-    private void connect(Identity id) throws Exception {
+    private void connect(Identity id, int gen) throws Exception {
         String q = "device_id=" + id.deviceId + "&aid=" + AID;
         if (id.installId != null && !id.installId.isEmpty()) q += "&iid=" + id.installId;
         SSLSocketFactory f = (SSLSocketFactory) SSLSocketFactory.getDefault();
@@ -668,7 +679,7 @@ public class DoubaoRecognizer implements Recognizer {
             throw new RuntimeException("WebSocket 握手失败: " + statusLine);
         Log.i(TAG, "ws connected: " + resp.split("\r\n")[0]);
         mOut = os;
-        mRecvThread = new Thread(this::recvLoop, "DoubaoASR-Recv");
+        mRecvThread = new Thread(() -> recvLoop(gen), "DoubaoASR-Recv");
         mRecvThread.start();
     }
 
@@ -697,10 +708,14 @@ public class DoubaoRecognizer implements Recognizer {
         }
     }
 
-    private void recvLoop() {
+    private void recvLoop(int gen) {
         try {
             InputStream is = mSocket.getInputStream();
-            while (mRunning) {
+            // ★ 代际校验：旧会话的 socket 要等旧 run() 线程 finally 才关，这中间新会话可能
+            //   已经开始了。此时旧 socket 里残留的帧若继续被 handleMessage 解析，会把文字
+            //   和生命周期标志（mPendingFinal/mSessionFinished…）写进**新会话**的状态 ⇒
+            //   串话、莫名多出一句上一轮的话。这里一发现代际过期就立刻停。
+            while (mRunning && mGen.get() == gen) {
                 int b0 = is.read();
                 if (b0 < 0) break;
                 int b1 = is.read();
@@ -740,25 +755,26 @@ public class DoubaoRecognizer implements Recognizer {
                 }
             }
         } catch (Throwable e) {
-            if (mRunning) Log.e(TAG, "recv error", e);
+            if (mRunning && mGen.get() == gen) Log.e(TAG, "recv error", e);
         }
     }
 
     private void handleMessage(byte[] data) {
-        if (DEBUG_FRAME_LOG) {
-            StringBuilder hx = new StringBuilder();
-            for (int i = 0; i < Math.min(data.length, 64); i++) hx.append(String.format("%02x", data[i]));
-            Log.i(TAG, "recv frame len=" + data.length + " head=[" + hx + "]");
-        }
         Map<Integer, String> f = parseProtobuf(data);
         String event = f.get(4);
         final String payloadJson = f.get(7);
-        // 诊断：打印每个事件的 payload（尤其 *Failed 的真实原因），超长截断，避免刷屏
-        if (payloadJson != null) {
-            String p = payloadJson.length() > 500 ? payloadJson.substring(0, 500) + "…" : payloadJson;
+        // 日志降噪：识别过程中 interim 结果每秒十几帧，旧代码每帧都 Log.i 打 500 字 payload，
+        // 白耗电、把 logcat 冲掉、真出问题时反而看不到关键事件。现在只保留
+        // 生命周期事件（Task*/Session*）与失败事件的 payload，其余全部收进 DEBUG_FRAME_LOG。
+        if (DEBUG_FRAME_LOG) {
+            String p = payloadJson == null ? null
+                    : (payloadJson.length() > 500 ? payloadJson.substring(0, 500) + "…" : payloadJson);
             Log.i(TAG, "recv event=" + event + " payload=" + p);
-        } else {
-            Log.i(TAG, "recv event=" + event + " (no payload)");
+        } else if (event != null
+                && (event.startsWith("Task") || event.startsWith("Session") || event.endsWith("Failed"))) {
+            String p = payloadJson == null ? null
+                    : (payloadJson.length() > 300 ? payloadJson.substring(0, 300) + "…" : payloadJson);
+            Log.i(TAG, "recv event=" + event + " payload=" + p);
         }
         if (event == null) {
             // ⚠️ 服务端的 ASRResponse 帧不带 field4 事件名（结构：1=taskId 2=msgUuid
@@ -843,7 +859,7 @@ public class DoubaoRecognizer implements Recognizer {
                 if (lastInterim.equals(mLastPartial)) return;
                 mLastPartial = lastInterim;
                 final String t = lastInterim;
-                Log.i(TAG, "result partial: " + t);
+                if (DEBUG_FRAME_LOG) Log.i(TAG, "result partial: " + t);
                 post(() -> mListener.onPartial(t));
             }
         } catch (Throwable e) {
@@ -893,32 +909,43 @@ public class DoubaoRecognizer implements Recognizer {
     // 把 20ms PCM 帧编成 Opus 裸包后发出。libvopus_v5.so 的 encode 会外挂 2 字节长度前缀，
     // 剥掉前 2 字节即裸 opus 包（mode=2 时 frame_size = n/25，故传 采样点数*25）。
     private void sendOpus(byte[] pcm) {
-        if (mOpusEnc == 0) { // 编码器不可用，退回裸发（基本不被识别）
+        byte[] raw = null;           // 编好的裸 opus 包
+        boolean passthrough = false; // 编码器不可用/编码抛异常 ⇒ 退回裸发 PCM
+        // ★ 编解码全程持 mOpusLock：cleanup() 会在主线程 destroyEncoder()，若此处正在
+        //   opus_encode(handle) 就是 native use-after-free（SIGSEGV 闪退，非 Java 异常）。
+        synchronized (mOpusLock) {
+            if (mOpusEnc == 0) {
+                passthrough = true;
+            } else {
+                try {
+                    int samples = pcm.length / 2; // 16bit mono 每采样 2 字节
+                    // ⚠️ libvopus_v5.so 的 encode 只收 short[]（内部 GetShortArrayElements），
+                    // 直接传 byte[] 会被 ART 的 JNI 类型检查 abort → 进程闪退。这里按小端转成 short[]。
+                    short[] pcm16 = new short[samples];
+                    ByteBuffer.wrap(pcm, 0, samples * 2).order(ByteOrder.LITTLE_ENDIAN)
+                            .asShortBuffer().get(pcm16);
+                    byte[] framed = Opus.encode(mOpusEnc, pcm16, samples * 25, 2);
+                    if (framed == null || framed.length <= 2) {
+                        Log.w(TAG, "opus encode failed len=" + (framed == null ? "null" : framed.length));
+                        return; // 丢这一帧（旧行为：不裸发，避免把 PCM 当 opus 喂给服务端）
+                    }
+                    raw = Arrays.copyOfRange(framed, 2, framed.length); // 剥 2 字节帧头
+                    if (mOpusFrames == 0)
+                        Log.i(TAG, "opus#1 framedLen=" + framed.length + " opusLen=" + raw.length
+                                + " head=[" + hexHead(raw, 4) + "]");
+                } catch (Throwable t) {
+                    Log.e(TAG, "opus encode error", t);
+                    passthrough = true;
+                }
+            }
+        }
+        // 发送放在锁外：网络写可能阻塞，别把 cleanup() 的 destroyEncoder 卡在后面
+        if (passthrough) {
             sendAudio(pcm);
             return;
         }
-        try {
-            int samples = pcm.length / 2; // 16bit mono 每采样 2 字节
-            // ⚠️ libvopus_v5.so 的 encode 只收 short[]（内部 GetShortArrayElements），
-            // 直接传 byte[] 会被 ART 的 JNI 类型检查 abort → 进程闪退。这里按小端转成 short[]。
-            short[] pcm16 = new short[samples];
-            ByteBuffer.wrap(pcm, 0, samples * 2).order(ByteOrder.LITTLE_ENDIAN)
-                    .asShortBuffer().get(pcm16);
-            byte[] framed = Opus.encode(mOpusEnc, pcm16, samples * 25, 2);
-            if (framed == null || framed.length <= 2) {
-                Log.w(TAG, "opus encode failed len=" + (framed == null ? "null" : framed.length));
-                return;
-            }
-            byte[] raw = Arrays.copyOfRange(framed, 2, framed.length); // 剥 2 字节帧头
-            if (mOpusFrames == 0)
-                Log.i(TAG, "opus#1 framedLen=" + framed.length + " opusLen=" + raw.length
-                        + " head=[" + hexHead(raw, 4) + "]");
-            mOpusFrames++;
-            sendAudio(raw);
-        } catch (Throwable t) {
-            Log.e(TAG, "opus encode error", t);
-            sendAudio(pcm);
-        }
+        mOpusFrames++;
+        sendAudio(raw);
     }
 
     // TaskRequest：field 3="ASR", 5="TaskRequest", 6=meta, 7=audio, 8=taskId, 9=seq
@@ -969,10 +996,9 @@ public class DoubaoRecognizer implements Recognizer {
     }
 
     private void sendFrame(int opcode, byte[] payload) throws Exception {
-        ByteArrayOutputStream o = new ByteArrayOutputStream();
-        o.write(0x80 | opcode); // FIN + opcode
         int len = payload.length;
-        byte[] mask = randomBytes(4);
+        ByteArrayOutputStream o = new ByteArrayOutputStream(len + 14);
+        o.write(0x80 | opcode); // FIN + opcode
         if (len < 126) {
             o.write(0x80 | len);
         } else if (len < 65536) {
@@ -983,13 +1009,19 @@ public class DoubaoRecognizer implements Recognizer {
             o.write(0x80 | 127);
             for (int i = 7; i >= 0; i--) o.write((int) (((long) len >> (i * 8)) & 0xFF));
         }
-        o.write(mask);
-        byte[] masked = new byte[len];
-        for (int i = 0; i < len; i++) masked[i] = (byte) (payload[i] ^ mask[i & 3]);
-        o.write(masked);
+        // WS 掩码只为防中间代理缓存污染，不承担任何安全职责 ⇒ 用 ThreadLocalRandom 足够。
+        // （旧代码每帧调 SecureRandom.nextBytes，50 帧/秒的热路径上纯属浪费；
+        //   而且 SecureRandom 是全局同步点，会和其它线程抢同一把锁。）
+        int rnd = java.util.concurrent.ThreadLocalRandom.current().nextInt();
+        byte[] mask = {(byte) rnd, (byte) (rnd >>> 8), (byte) (rnd >>> 16), (byte) (rnd >>> 24)};
+        o.write(mask, 0, 4);
+        int base = o.size();
+        o.write(payload, 0, len);
+        byte[] buf = o.toByteArray();
+        for (int i = 0; i < len; i++) buf[base + i] ^= mask[i & 3];
         synchronized (mSendLock) {
             if (mOut != null) {
-                mOut.write(o.toByteArray());
+                mOut.write(buf);
                 mOut.flush();
                 if (DEBUG_FRAME_LOG) {
                     Log.i(TAG, "send frame opcode=" + opcode + " payloadLen=" + len
@@ -1132,12 +1164,14 @@ public class DoubaoRecognizer implements Recognizer {
         // 兜底：没走 finishSession 的路径（destroy 等）在这里补提交；
         // finishSession 正常收尾后 pending 已空，这里为空操作。
         if (!mCancelled) flushPendingFinal();
-        if (mOpusEnc != 0) {
-            try {
-                Opus.destroyEncoder(mOpusEnc);
-            } catch (Throwable ignore) {
+        synchronized (mOpusLock) { // 与录音线程的 Opus.encode 互斥（防 native use-after-free）
+            if (mOpusEnc != 0) {
+                try {
+                    Opus.destroyEncoder(mOpusEnc);
+                } catch (Throwable ignore) {
+                }
+                mOpusEnc = 0;
             }
-            mOpusEnc = 0;
         }
         try {
             if (mRecThread != null) mRecThread.interrupt();
