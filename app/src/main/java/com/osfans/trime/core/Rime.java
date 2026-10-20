@@ -451,9 +451,23 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
         startupRime(sharedDataDir, userDataDir, BuildConfig.BUILD_VERSION_NAME, fullCheck);
     }
 
+    /**
+     * ★ 2026-10-20：最近一次**非空**的原始输入串（如 "d" / "dope"）。
+     * <p>用途：提交时判断用户这次是打**简码**还是**全码**。提交键（空格/选重）处理完
+     * 会把输入清空，所以只在非空时覆盖，提交瞬间读到的就是刚打完的那串键。
+     * 由 {@code processKeyInner} 在 Rime 上下文锁内更新，主线程读它不抢锁。
+     */
+    private volatile String lastRawInput = "";
+
+    public String getLastRawInput() {
+        return lastRawInput;
+    }
+
     private boolean processKeyInner(int value, int modifiers, boolean isVirtual) {
         //lastAsciiTipsText = getAsciiTipsText();
         boolean handled = processRimeKey(value, modifiers);
+        String raw = getRimeRawInput();
+        if (raw != null && !raw.isEmpty()) lastRawInput = raw;
         emitResponse();
         if (!handled) {
             handleRimeMessage(

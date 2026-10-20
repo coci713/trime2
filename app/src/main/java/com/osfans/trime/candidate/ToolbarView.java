@@ -48,6 +48,21 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
     private final KeyStyle mKeyStyle;
     private ArrayList<KeyView> mKeys = new ArrayList<>();
     private KeyView mHide;
+    /**
+     * ★ 2026-10-17：打字速度键（可开关）。
+     * <p>
+     * 在样式的 {@code toolbar.keys} 里写一行 {@code "TB_speed"} 就会出现，
+     * 删掉就完全不显示 —— 键面实时显示「字/分钟」的数字，不发送任何事件。
+     * 数值来自 {@link TrimeService#getSpeed()}（算法移植自中文1 trime_pro）。
+     * <p>
+     * ⚠️ 早先的版本是把数字挂在「收起键盘 ▽」上（零宽度成本），用户反馈位置不好，
+     * 已改成独立键；{@link #mHideBaseText} 保留只为把 ▽ 还原成原样。
+     */
+    private String mHideBaseText = "▽";
+    private KeyView mSpeedKey;
+    private int mSpeed = 0;
+    /** 速度键在没数据时显示的占位符（不能显示 "0"，否则像数字键）。 */
+    private static final String SPEED_PLACEHOLDER = "—";
     // ★ 2026-10-12：语音键引用 + 三档配色（用于显示语音输入状态）
     private KeyView mVoiceKey;
     private int mVoiceIdleColor = 0xff333333;
@@ -84,6 +99,16 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
     private static final long CLIP_TIMEOUT_MS = 20000L;
     /** 同文 ClipboardSuggestionUi 里 `it.text.take(42)`。 */
     private static final int CLIP_PREVIEW_LEN = 42;
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // ★★ 2026-10-19 本地定制：词组提醒 pill（与剪贴板建议条同一位置/机制，
+    //    见 DictHint：上屏的字可组成词库词组时浮动提示，纯展示、4 秒自动消失，点/✕ 收起）
+    private LinearLayout mDictHintBar;
+    private TextView mDictHintText;
+    private boolean mDictHintShowing;
+    private final Handler mDictHintHandler = new Handler(Looper.getMainLooper());
+    private final Runnable mDictHintTimeout = () -> dismissDictHint();
+    private static final long DICT_HINT_TIMEOUT_MS = 4000L;
 
     public ToolbarView(Context context) {
         super(context);
@@ -138,16 +163,26 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         LuaValue hide = mToolbarStyle.get("hide");
         mHide = new KeyView(getContext(), hide.istable() ? mToolbarStyle.getKeyStyle("hide", mToolbarStyle.getKeyStyle("key", ThemeManager.getStyle().getKeyStyle("key"))) : mToolbarStyle.getKeyStyle("key", ThemeManager.getStyle().getKeyStyle("key")));
         if (hide.istable()) {
-            mHide.setText(hide.get("text").optjstring("▽"));
+            mHideBaseText = hide.get("text").optjstring("▽");
         } else {
-            mHide.setText(hide.optjstring("▽"));
+            mHideBaseText = hide.optjstring("▽");
         }
+        mHide.setText(mHideBaseText);
         mHide.setContentDescription("收起键盘");
         mHide.setOnClickListener(this);
         mHide.setMinimumWidth(keyMinWidth);
 
         root.addView(mListView, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height, 1));
         root.addView(mHide, new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, height));
+        // ★ 2026-10-19：每次重建都重新识别语音键/速度键；先清引用，
+        //   否则切换到没有 TB_speed / VOICE_ASSIST 的主题后，这两个字段还持有
+        //   上一轮已 detach 的旧 KeyView（当前逻辑只会给不可见 view setText 而不崩，
+        //   但留着陈旧引用是个隐患：以后谁拿它做事就会出诡异 bug）。
+        mVoiceKey = null;
+        mSpeedKey = null;
+        // 词组提醒条同样整条重建：旧状态清掉，别让新 bar 停在旧 showing 状态
+        mDictHintHandler.removeCallbacks(mDictHintTimeout);
+        mDictHintShowing = false;
         try {
             if (mToolbarStyle.get("schema_switches").optboolean(false) && !Rime.getCurrentRimeSchema().equals(".default")) {
                 RimeSchema currentRimeSchema = new RimeSchema(Rime.getCurrentRimeSchema());
@@ -231,13 +266,19 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                     key.setMinimumWidth(keyMinWidth);
                     mKeys.add(key);
                 } else {
-                    KeyView key = new KeyView(getContext(), o.get("click").isnil() ? new Key(new Event(o)) : new Key(o), style);
+                    // ★ 2026-10-12：记住语音键，语音输入过程中给它变色 ⇒ 用户能看到「正在听 / 正在识别」
+                    // ★ 2026-10-19：语音键的 click 有四种形态都要认出来，否则 setVoiceState() 找不到键、
+                    //   语音状态变色失效（工具栏一直灰）：
+                    //   ① click: VOICE_ASSIST（纯字符串）
+                    //   ② - VOICE_ASSIST（纯字符串表项，走 isstring 分支）
+                    //   ③ click: {send: VOICE_ASSIST, popup:...}（表项：单击语音、长按弹菜单）
+                    //   ④ long_click: VOICE_ASSIST（如 main.lua 的 VOICE_ASSIST 预设写法）
+                    Key keyObj = o.get("click").isnil() ? new Key(new Event(o)) : new Key(o);
+                    KeyView key = new KeyView(getContext(), keyObj, style);
                     itemsLayout.addView(key, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
                     key.setMinimumWidth(keyMinWidth);
                     mKeys.add(key);
-                    // ★ 2026-10-16：语音键也可能写成**表项**（为了挂 popup：单击语音、长按弹 AI 菜单），
-                    //   这里同样要认出来，否则 setVoiceState() 找不到键、语音状态变色会失效。
-                    if ("VOICE_ASSIST".equals(o.get("click").optjstring(""))) {
+                    if (isVoiceClick(o)) {
                         mVoiceKey = key;
                         mVoiceIdleColor = style.getTextColor();
                         mVoiceListenColor = mToolbarStyle.getColor("voice_color_listen", 0xffe53935);
@@ -246,7 +287,21 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                 }
             } else if (o.isstring()) {
                 String keyName = o.tojstring();
-                KeyView key = new KeyView(getContext(), new Key(keyName), mKeyStyle);
+                // ★ 2026-10-17：打字速度键 —— 只做展示，不能建成普通 Key
+                //   （new Key("TB_speed") 会当成一个会发送事件的键，甚至把名字打上屏）。
+                //   所以这里单独建一个不带 Key 的 KeyView：点击无效，键面由 applySpeed() 刷新。
+                if ("TB_speed".equals(keyName)) {
+                    KeyView speedKey = new KeyView(getContext(), mKeyStyle);
+                    speedKey.setText(SPEED_PLACEHOLDER);
+                    speedKey.setContentDescription("打字速度");
+                    itemsLayout.addView(speedKey, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                    speedKey.setMinimumWidth(keyMinWidth);
+                    mKeys.add(speedKey);
+                    mSpeedKey = speedKey;
+                    continue;
+                }
+                Key keyObj = new Key(keyName);
+                KeyView key = new KeyView(getContext(), keyObj, mKeyStyle);
                 itemsLayout.addView(key, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 key.setMinimumWidth(keyMinWidth);
                 mKeys.add(key);
@@ -268,6 +323,9 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         hoistFirstKey(height);
         // ★ 2026-10-12：重建（setSchema 会走这里）后把剪贴板建议条的状态补回去
         applyClipState();
+        // ★ 2026-10-17：同理，重建后把速度数字补回去，否则切一次主题就只剩占位符。
+        applySpeed();
+        buildDictHintBar(height);
     }
 
     /**
@@ -480,6 +538,107 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
     }
 
     /**
+     * ★ 2026-10-19 本地定制：词组提醒条（与剪贴板建议条同位置/同样式，纯展示）。
+     * 由 TrimeService.commitText → DictHint 查词命中后调 {@link #showDictHint(List)}。
+     */
+    private void buildDictHintBar(int height) {
+        Context ctx = getContext();
+        mDictHintBar = new LinearLayout(ctx);
+        mDictHintBar.setOrientation(LinearLayout.HORIZONTAL);
+        mDictHintBar.setGravity(Gravity.CENTER);
+        mDictHintBar.setBackground(null);
+        mDictHintBar.setPadding(ThemeManager.dp2px(8), 0, ThemeManager.dp2px(8), 0);
+        mDictHintBar.setClickable(true);
+        // 纯提示：点哪都是收起（不发送、不改文字）
+        mDictHintBar.setOnClickListener(v -> dismissDictHint());
+        mDictHintBar.setVisibility(GONE);
+
+        int fg = mKeyStyle.getTextColor();
+        MaxWidthLinearLayout pill = new MaxWidthLinearLayout(ctx);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER);
+        pill.setPadding(ThemeManager.dp2px(10), ThemeManager.dp2px(4),
+                ThemeManager.dp2px(2), ThemeManager.dp2px(4));
+        try {
+            android.graphics.drawable.GradientDrawable pillBg =
+                    new android.graphics.drawable.GradientDrawable();
+            pillBg.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+            pillBg.setColor(mToolbarStyle.getColor("clip_suggestion_bg", 0x1A808080));
+            pillBg.setCornerRadius(ThemeManager.dp2px(14));
+            pill.setBackground(pillBg);
+        } catch (Exception ignored) {
+        }
+        pill.setMaxWidth(computeClipPillMaxWidth(ctx));
+        pill.setClickable(true);
+        pill.setOnClickListener(v -> dismissDictHint());
+
+        mDictHintText = new TextView(ctx);
+        mDictHintText.setTextColor(fg);
+        mDictHintText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        mDictHintText.setSingleLine(true);
+        mDictHintText.setEllipsize(TextUtils.TruncateAt.END);
+        mDictHintText.setMaxWidth(Math.max(computeClipPillMaxWidth(ctx)
+                - ThemeManager.dp2px(72), ThemeManager.dp2px(60)));
+        pill.addView(mDictHintText, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 关闭圈：复用剪贴板建议条那个代码绘制的 CloseIconView
+        View dismiss = new CloseIconView(ctx, fg, ThemeManager.dp2px(1.4f));
+        dismiss.setContentDescription("关闭词组提醒");
+        dismiss.setOnClickListener(v -> dismissDictHint());
+        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(
+                ThemeManager.dp2px(18), ThemeManager.dp2px(18));
+        closeLp.leftMargin = ThemeManager.dp2px(12);
+        closeLp.gravity = Gravity.CENTER_VERTICAL;
+        pill.addView(dismiss, closeLp);
+
+        mDictHintBar.addView(pill, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 插在剪贴板建议条之后、收起键之前（index 2）
+        mRoot.addView(mDictHintBar, 2,
+                new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height, 1));
+    }
+
+    /**
+     * ★ 2026-10-19：显示词组提醒。words 已由 DictHint 组装成显示文本
+     * （如 {@code 词组「你好」 ni hao}，一次只来一条）；空 ⇒ 收起。
+     * 中间带同一时刻只显示一个 bar（词组优先，剪贴板建议顺延隐藏，数据不丢）。
+     */
+    public void showDictHint(java.util.List<String> words) {
+        if (mDictHintBar == null || mDictHintText == null) return;
+        if (words == null || words.isEmpty()) {
+            dismissDictHint();
+            return;
+        }
+        mDictHintText.setText(words.get(0));
+        mDictHintShowing = true;
+        applyDictHintState();
+        mDictHintHandler.removeCallbacks(mDictHintTimeout);
+        mDictHintHandler.postDelayed(mDictHintTimeout, DICT_HINT_TIMEOUT_MS);
+    }
+
+    /** ★ 2026-10-19：收起词组提醒条。 */
+    public void dismissDictHint() {
+        mDictHintHandler.removeCallbacks(mDictHintTimeout);
+        if (!mDictHintShowing) return;
+        mDictHintShowing = false;
+        applyDictHintState();
+    }
+
+    private void applyDictHintState() {
+        if (mDictHintBar == null || mListView == null) return;
+        boolean showDict = mDictHintShowing;
+        // 词组优先：它显示时把剪贴板建议条让出去（mClipShowing 保留，词组消失后自动恢复）
+        if (showDict) {
+            if (mClipBar != null) mClipBar.setVisibility(GONE);
+        } else if (mClipBar != null) {
+            mClipBar.setVisibility(mClipShowing ? VISIBLE : GONE);
+        }
+        mListView.setVisibility((showDict || mClipShowing) ? GONE : VISIBLE);
+        mDictHintBar.setVisibility(showDict ? VISIBLE : GONE);
+    }
+
+    /**
      * ★ 2026-10-12：把复制到的内容显示到工具栏上。
      * 中间那块键组换成「[图标] 内容 [✕]」，**最左 ⊞ 与最右收起键盘键保持不动**
      * （同文 AlwaysUi：只有 animator 那块在切换）。
@@ -559,6 +718,11 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         //   —— 与同文 AlwaysUi 完全一致。
         mListView.setVisibility(mClipShowing ? GONE : VISIBLE);
         mClipBar.setVisibility(mClipShowing ? VISIBLE : GONE);
+        // ★ 词组提醒与剪贴板建议互斥：dict 显示中时剪贴板条继续让位
+        //   （mClipShowing 保留，词组 4s 消失/被点掉后自动恢复，数据不丢）。
+        if (mDictHintShowing && mDictHintBar != null && mClipBar != null) {
+            mClipBar.setVisibility(GONE);
+        }
     }
 
     /**
@@ -575,7 +739,7 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
             dismissClipboardSuggestion();
             return;
         }
-        mTrime.commitText(content);
+        mTrime.commitText(content, false); // ★ 2026-10-19：粘贴整段不进词组词流
         dismissClipboardSuggestion();
         String brief = clipPreview(content);
         mTrime.sendMsg("已粘贴：" + (brief.length() > 12 ? brief.substring(0, 12) + "…" : brief));
@@ -585,6 +749,7 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
     public void onClick(View v) {
         // 收起键盘（mHide）时顺手把建议条状态清掉，免得下次弹出还是旧内容
         dismissClipboardSuggestion();
+        dismissDictHint();
         mTrime.requestHideSelf(0);
     }
 
@@ -592,6 +757,24 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         for (KeyView key : mKeys) {
             key.invalidateKey();
         }
+    }
+
+    /**
+     * 判断 toolbar 配置表项是否为「语音键」。覆盖四种 click 形态：
+     * ①{@code click: VOICE_ASSIST} ②纯字符串表项 {@code - VOICE_ASSIST}
+     * ③{@code click: {send: VOICE_ASSIST, popup:...}}（单击语音、长按弹菜单）
+     * ④{@code long_click: VOICE_ASSIST}（main.lua 的 VOICE_ASSIST 预设写法）。
+     * 任何一种没认出来都会让 setVoiceState() 找不到键 ⇒ 语音状态变色失效（工具栏一直灰）。
+     */
+    private static boolean isVoiceClick(LuaValue o) {
+        if (o == null) return false;
+        LuaValue click = o.get("click");
+        if ("VOICE_ASSIST".equals(click.optjstring(""))) return true;
+        if (click.istable()) {
+            if ("VOICE_ASSIST".equals(click.get("send").optjstring(""))) return true;
+            if ("VOICE_ASSIST".equals(click.get("action").optjstring(""))) return true;
+        }
+        return "VOICE_ASSIST".equals(o.get("long_click").optjstring(""));
     }
 
     /**
@@ -626,6 +809,42 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
 
     public KeyView getHide() {
         return mHide;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // ★★ 2026-10-17 本地定制：打字速度（移植自中文1 trime_pro）
+    //   中文1 是显示在「候选栏第一个候选的提示码」上；中文2 的候选栏只在组合中
+    //   出现、且提示码被五笔占着 ⇒ 改成工具栏上的一个**可开关的独立键**：
+    //   在样式 toolbar.keys 里写一行 "TB_speed" 就显示，删掉就完全不占位。
+    //   （早先版本把数字挂在收起键 ▽ 上，零宽度成本但位置不好，已废弃。）
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * 更新打字速度显示。0 表示数据还不够 ⇒ 键面显示占位符 {@value #SPEED_PLACEHOLDER}。
+     * 主题里没写 "TB_speed" 时 {@link #mSpeedKey} 为 null，本方法什么都不做。
+     *
+     * @param speed 字/分钟，见 {@link TrimeService#getSpeed()}
+     */
+    public void setSpeed(int speed) {
+        if (mSpeed == speed) return;
+        mSpeed = speed;
+        applySpeed();
+    }
+
+    public int getSpeed() {
+        return mSpeed;
+    }
+
+    /** 把 {@link #mSpeed} 刷到速度键的键面上。 */
+    private void applySpeed() {
+        if (mSpeedKey == null) return;
+        if (mSpeed > 0) {
+            mSpeedKey.setText(String.valueOf(mSpeed));
+            mSpeedKey.setContentDescription("打字速度 " + mSpeed + " 字/分");
+        } else {
+            mSpeedKey.setText(SPEED_PLACEHOLDER);
+            mSpeedKey.setContentDescription("打字速度：样本还不够");
+        }
     }
 
     /**

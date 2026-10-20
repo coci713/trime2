@@ -108,6 +108,21 @@
             android:title="双击 Shift 锁定大写" />
     </PreferenceCategory>
 
+    <PreferenceCategory android:title="词组提醒">
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="dict_hint"
+            android:summary="逐字上屏的字刚好是词库词组时，工具栏浮动提示（只提示、不改文字）"
+            android:title="上屏字可成词时提醒" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="dict_hint_code"
+            android:summary="提示时带上该词的编码（如「你好」 ni hao），方便下次直接词组上屏"
+            android:title="提示里显示词的编码" />
+    </PreferenceCategory>
+
     <PreferenceCategory android:title="物理键盘快捷键">
 
         <SwitchPreference

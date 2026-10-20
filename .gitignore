@@ -481,3 +481,6 @@ app/src/main/jni/boost/
 # kotlin
 .kotlin
 
+# 本地备份（旧 vivo AAR 等），不入库
+.archive/
+

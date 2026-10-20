@@ -98,6 +98,16 @@ public class TrimeService extends InputMethodService {
     private CharSequence lastCommittedText;
     private InlineModeType inlinePreedit = InlineModeType.INLINE_NONE;
 
+    // ★ 2026-10-17：打字速度统计（算法移植自中文1 trime_pro 的 Trime.getSpeed）
+    //   只有「距上次上屏 <5 秒、且本次上屏 <6 字」的连续输入才计入，隔 30 秒重新起算；
+    //   至少上屏 4 次、累计 ≥32 字才认为数据可信（否则刚开始打字会显示一个离谱的高值）。
+    //   显示位置见 ToolbarView#setSpeed（挂在工具栏收起键 ▽ 上，零宽度成本）。
+    private long mSpeedLastTime = 0;
+    private long mSpeedTimeSum = 0;
+    private long mSpeedCharSum = 0;
+    private long mSpeedTotalChars = 0;
+    private long mSpeedCommitCount = 0;
+
     // 成员变量 - 标志位
     private boolean mShowExtractedCandidatesView = false;
     private boolean keyUpNeeded;
@@ -379,6 +389,12 @@ public class TrimeService extends InputMethodService {
     @Override
     public void onStartInputView(EditorInfo info, boolean restarting) {
         super.onStartInputView(info, restarting);
+        // ★ 2026-10-19：词组提醒词库异步预热（有缓存秒开；内部只跑一次，失败静默）
+        DictHint hint = DictHint.get(this);
+        if (hint != null) {
+            hint.ensureLoaded();
+            hint.reset(); // 切换输入框 ⇒ 清空打字缓冲，别把上个输入框的字拿来组词
+        }
 
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) {
@@ -749,14 +765,97 @@ public class TrimeService extends InputMethodService {
 
     // 6. 文本提交与 Rime 消息处理 (Text Commitment & Rime Logic)
     public void commitText(CharSequence text) {
+        commitText(text, true);
+    }
+
+    /**
+     * @param checkDict 是否触发词组提醒。true = 逐字打字路径（Rime 提交 / 按键提交）；
+     *                  false = 整段提交路径（语音识别结果、剪贴板粘贴等）——整句里
+     *                  出现词组是正常的，不需要提醒，不区分会乱报。
+     */
+    public void commitText(CharSequence text, boolean checkDict) {
+        commitText(text, checkDict, null);
+    }
+
+    /**
+     * @param rawInput 这次上屏实际敲的键串（{@link Rime#getLastRawInput()}）。
+     *                 用于判断"打的是简码还是全码"——用简码上屏时不再提示同一条简码。
+     *                 null / 空 = 未知（非按键路径），按全码处理。
+     */
+    public void commitText(CharSequence text, boolean checkDict, String rawInput) {
         if (TextUtils.isEmpty(text)) return;
         lastCommittedText = text;
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) ic.commitText(text, 1);
+        recordTypingSpeed(text);
+        if (checkDict) checkDictHint(text, rawInput);
+    }
+
+    /**
+     * ★ 2026-10-19 本地定制：词组提醒 —— 逐字上屏的字刚好是方案词库里的词组时，
+     * 工具栏浮动提示一下（纯提示、不改文字）。查词在内存 Map 上做（微秒级）；
+     * 首次触发时异步加载词库（中文2 自定义 rime 目录下的 *.dict.yaml，有缓存秒开）。
+     * 详见 DictHint；设置页「词组提醒」可关。
+     */
+    private void checkDictHint(CharSequence text, String rawInput) {
+        DictHint hint = DictHint.get(this);
+        if (hint == null) return;
+        hint.check(text == null ? null : text.toString(), rawInput, words -> {
+            if (words == null || words.isEmpty()) return;
+            final Handler h = getHandler();
+            if (h == null || mRootInputView == null) return;
+            h.post(() -> mRootInputView.showDictHint(words));
+        });
+    }
+
+    /**
+     * ★ 2026-10-17：记录一次上屏，用于统计打字速度。
+     * <p>
+     * 算法与中文1（trime_pro）完全一致，只把「速度写到候选提示码」改成「写到工具栏收起键」：
+     * <ul>
+     *   <li>停顿 &gt; 30 秒 ⇒ 用「平均每字耗时」当新起点，旧数据不拖累；</li>
+     *   <li>距上次上屏 &lt; 5 秒且本次 &lt; 6 字 ⇒ 计入（长句/整段粘贴不算打字）；</li>
+     *   <li>速度 = 60000 / (累计耗时 / 累计字数)，即字/分钟。</li>
+     * </ul>
+     */
+    private void recordTypingSpeed(CharSequence text) {
+        long now = System.currentTimeMillis();
+        if (now - mSpeedLastTime > 30 * 1000 && mSpeedCharSum > 0) {
+            mSpeedLastTime = now - mSpeedTimeSum / mSpeedCharSum;
+            mSpeedTimeSum = mSpeedTimeSum / mSpeedCharSum;
+            mSpeedCharSum = 1;
+        }
+        if (now - mSpeedLastTime < 5 * 1000 && text.length() > 0 && text.length() < 6) {
+            mSpeedTimeSum += now - mSpeedLastTime;
+            mSpeedCharSum += text.length();
+            mSpeedTotalChars += text.length();
+            mSpeedCommitCount++;
+        }
+        mSpeedLastTime = now;
+        updateSpeedText();
+    }
+
+    /** 打字速度（字/分钟）。返回 0 表示样本还不够，界面不显示。 */
+    public int getSpeed() {
+        if (mSpeedCommitCount < 4 || mSpeedCharSum < 4 || mSpeedTotalChars < 32) return 0;
+        try {
+            return (int) (60 * 1000 / ((double) mSpeedTimeSum / mSpeedCharSum));
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /** 把当前速度刷到工具栏（收起键 ▽ 上）。 */
+    private void updateSpeedText() {
+        try {
+            if (mRootInputView != null) mRootInputView.setTypingSpeed(getSpeed());
+        } catch (Exception ignored) {
+            // 输入法还没初始化完 / 工具栏未建 ⇒ 下一轮状态刷新会再刷
+        }
     }
 
     public void commitTextAndClearComposition(CharSequence text) {
-        commitText(text);
+        commitText(text, true, mRime.getLastRawInput());
         mRime.clearComposition();
     }
 
@@ -893,13 +992,18 @@ public class TrimeService extends InputMethodService {
     private void handleRimeMessage(RimeMessage<?> message) {
         Log.w("rime", "handleRimeMessage:1 " + message.getClass() + ":" + message.getData());
         if (message instanceof RimeMessage.CommitTextMessage) {
-            commitText(((RimeMessage.CommitTextMessage) message).data.getText());
+            commitText(((RimeMessage.CommitTextMessage) message).data.getText(),
+                    true, mRime.getLastRawInput());
         } else if (message instanceof RimeMessage.SchemaMessage) {
             mRootInputView.setSchema(((RimeMessage.SchemaMessage) message).getData().getId());
+            // 切方案：通知词组提醒按新方案的词库在后台重载（主线程零阻塞）
+            DictHint.get(this).onSchemaChanged();
         } else if (message instanceof RimeMessage.DeployMessage) {
             RimeMessage.DeployMessage msg = (RimeMessage.DeployMessage) message;
             if (msg.getData() == RimeMessage.DeployMessage.State.Success) {
                 idx = 0;
+                // 重新部署后词库文件可能变了：作废节流、后台重载
+                DictHint.get(this).onSchemaChanged();
                 //setKeyboard(Rime.getCurrentRimeSchema());
                 //Log.w(TAG, "handleRimeMessage:getCurrentRimeSchema " + Rime.getCurrentRimeSchema());
                 mHandler.postDelayed(new Runnable() {
@@ -946,6 +1050,8 @@ public class TrimeService extends InputMethodService {
             // 在执行时再次获取最新的状态，确保 UI 与数据同步
             boolean isComp = mComposing;
             showToolbarView(!isComp);
+            // ★ 2026-10-17：工具栏每次出现前刷一次速度（工具栏刚被懒创建时也能补上）
+            updateSpeedText();
             mRootInputView.invalidateComposingKeys();
         }
     };

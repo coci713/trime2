@@ -39,6 +39,8 @@ import android.widget.Toast;
 
 
 import com.osfans.trime.data.opencc.OpenCCDictManager;
+import com.osfans.trime.speech.DoubaoRecognizer;
+import com.osfans.trime.speech.Recognizer;
 import com.osfans.trime.speech.RecognizerListener;
 import com.osfans.trime.speech.VivoRecognizer;
 import com.osfans.trime.theme.ThemeManager;
@@ -64,7 +66,7 @@ class Speech implements RecognitionListener, RecognizerListener {
     public static final String config = "config";
 
     private final SoundPool mSoundPool;
-    private VivoRecognizer vSpeech;
+    private Recognizer vSpeech;
     private int mSoundCancel;
     private int mSoundError;
     private int mSoundStart;
@@ -87,10 +89,15 @@ class Speech implements RecognitionListener, RecognizerListener {
 
     public Speech(TrimeService context) {
         this.context = context;
-        String[] name = Function.getPref(context).getString("recognition_service", "vivo").split("/");
+        // ★ 2026-10-19：语音引擎选项已从设置里移除（只剩豆包），默认值同步改 doubao。
+        //   vivo/system 分支代码保留作后路：手工把 pref 写成对应值仍可用。
+        String[] name = Function.getPref(context).getString("recognition_service", "doubao").split("/");
         if (name.length == 1) {
             if (name[0].equals("vivo")) {
                 vSpeech = new VivoRecognizer(context, this);
+            } else if (name[0].equals("doubao")) {
+                // 非官方「豆包输入法」流式语音识别（免费，无需火山引擎 token）
+                vSpeech = new DoubaoRecognizer(context, this);
             } else {
                 speech = SpeechRecognizer.createSpeechRecognizer(context);
                 if (speech != null)
@@ -176,15 +183,20 @@ class Speech implements RecognitionListener, RecognizerListener {
             return;
         }
         Log.i(TAG, "start " + state);
+        // ★★ 2026-10-19：会话**仍在进行**时被再次点击（豆包长会话 VAD 连续识别，
+        //   最多 60s 不自动结束），旧逻辑映射成 stop()/cancel()——用户看到的是
+        //   「第二次点麦克风没反应」（其实只是把还在进行的会话结束了）。
+        //   现在改成：先静默结束旧会话，立刻开新的 ⇒ 每次点击都是一次全新语音输入。
         switch (state) {
             case STATE_BEGIN:
-                stop();
-                break;
             case STATE_START:
             case STATE_READY:
             case STATE_END:
-                cancel();
-                break;
+                if (vSpeech != null) vSpeech.cancel();
+                if (speech != null) speech.cancel();
+                showPartial("");
+                startListening();
+                return;
             default:
                 startListening();
         }
@@ -319,7 +331,7 @@ class Speech implements RecognitionListener, RecognizerListener {
                     if (ret instanceof String)
                         result = ret.toString();
                 }
-                trime.commitText(result);
+                trime.commitText(result, false); // ★ 2026-10-19：语音整句提交不进词组词流（否则整句里的词组会乱报）
             }
         }
     }
@@ -436,7 +448,10 @@ class Speech implements RecognitionListener, RecognizerListener {
 
     @Override
     public void onEnd() {
-        onEndOfSpeech();
+        // 自定义 recognizer（豆包/vivo）的会话**彻底结束**（cleanup 之后才调）⇒ 直接回灰。
+        // 不要再走 onEndOfSpeech() 的 STATE_END（橙「正在识别」）—— 那是系统
+        // SpeechRecognizer 路径 onEndOfSpeech 的语义（话音停了、结果未出）。
+        setState(STATE_DONE);
     }
 
     @Override
@@ -445,7 +460,9 @@ class Speech implements RecognitionListener, RecognizerListener {
             return;
         //stop();
         playSound(mSoundSuccess);
-        setState(STATE_DONE);
+        // 会话仍活跃（豆包长会话：用户按住不放连续说，VAD 分段逐段出字）⇒ 保持「正在听」红，
+        // 别一出字就回灰；只有整段结束（松手/取消）才 STATE_DONE 回灰。
+        setState(vSpeech != null && vSpeech.isActive() ? STATE_BEGIN : STATE_DONE);
         showPartial("");
         TrimeService trime = TrimeService.getInstance();
         if (trime == null) return;
@@ -465,7 +482,7 @@ class Speech implements RecognitionListener, RecognizerListener {
                     if (ret instanceof String)
                         result = ret.toString();
                 }
-                trime.commitText(result);
+                trime.commitText(result, false); // ★ 2026-10-19：语音整句提交不进词组词流（否则整句里的词组会乱报）
         }
     }
 

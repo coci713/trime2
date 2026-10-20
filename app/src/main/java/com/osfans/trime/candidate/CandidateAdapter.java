@@ -164,6 +164,32 @@ public class CandidateAdapter extends RecyclerView.Adapter<CandidateAdapter.Cand
                     Gravity.CENTER);
             layout.addView(tvComment, commentLp);
             layout.addView(tvText, textLp);
+            // ★★ 2026-10-16 本地定制：提示码与候选字的额外间距。
+            //   叠放后提示码贴顶(TOP)、候选字绝对居中(CENTER)，两者间距**只由单元格高度决定**：
+            //       间距 = 单元格高/2 − 字高/2 − paddingTop(1dp) − 提示码高
+            //   ⇒ 靠加高单元格来拉间距，每 +2dp 单元格才换来 +1dp 间距，代价太大，
+            //     而且会把工具栏行高一起顶高（ToolbarView.java:112 同源）。
+            //   这里改走「把候选字整体下移」：样式项 `candidate.comment.gap`（整数 dp，默认 0）。
+            //   ⇒ 不动单元格高度，间距直接 +gap；以后改主题即可调，无需再编译。
+            //   ⚠️ 下移余量 = 字底到单元格底的距离（当前主题约 2~9dp），设太大底部会被裁，
+            //      故同时关掉本层裁剪（候选栏祖先 CandidateView 已 setClipChildren(false)）。
+            int commentGap = mCommentStyle.getSize("gap", 0);
+            if (commentGap != 0) {
+                layout.setClipChildren(false);
+                tvText.setTranslationY(commentGap);
+            }
+            // ★★ 2026-10-17 本地定制：提示码**单独**上移。
+            //   样式项 `candidate.comment.lift`（整数 dp，默认 0）⇒ 只动提示码，候选字原位不动。
+            //   与 `gap`（动候选字）互不影响，可以叠加，也可以只用其中一个：
+            //     · 只想让提示码离字远一点、字保持居中  ⇒ gap = 0，lift = N
+            //     · 只想让字往下、提示码不动            ⇒ gap = N，lift = 0
+            //   ⚠️ 提示码本来就贴顶（Gravity.TOP + paddingTop 1dp），而候选栏又是输入法窗口的**最上沿**
+            //      ⇒ 往上抬超过约 3~4dp 会被窗口边缘裁掉。要更大的间距请优先用 gap（动字）。
+            int commentLift = mCommentStyle.getSize("lift", 0);
+            if (commentLift != 0) {
+                layout.setClipChildren(false);
+                tvComment.setTranslationY(-commentLift);
+            }
         } else {
             // ★★ 2026-10-09 本地定制 ★★
             // 横排 —— 正文在左、提示码紧贴其右，两者都垂直居中（用户对比图里 `不排除~b` 的样子）。

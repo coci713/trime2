@@ -44,6 +44,7 @@ import com.osfans.trime.theme.ThemeManager;
 import com.osfans.trime.util.Function;
 
 import java.util.ArrayList;
+import java.util.List;
 
 public class RootInputView extends FrameLayout {
 
@@ -868,6 +869,23 @@ public class RootInputView extends FrameLayout {
     public void setVoiceState(int state) {
         if (mCandidateView != null) {
             mCandidateView.setVoiceState(state);
+        }
+    }
+
+    /**
+     * ★ 2026-10-17：打字速度转发给工具栏（显示在收起键 ▽ 上）。
+     * speed=0 ⇒ 恢复成纯 ▽。
+     */
+    public void setTypingSpeed(int speed) {
+        if (mCandidateView != null) {
+            mCandidateView.getToolbar().setSpeed(speed);
+        }
+    }
+
+    /** ★ 2026-10-19：词组提醒 —— 逐字上屏的字可组成词库词组时，工具栏浮动提示（纯提示）。 */
+    public void showDictHint(List<String> words) {
+        if (mCandidateView != null) {
+            mCandidateView.getToolbar().showDictHint(words);
         }
     }
 
