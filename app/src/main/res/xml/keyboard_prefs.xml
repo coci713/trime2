@@ -41,6 +41,33 @@
             android:title="长按重复时振动" />
     </PreferenceCategory>
 
+    <PreferenceCategory android:title="动效">
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="key_press_glow"
+            android:summary="按住按键时四周泛出一圈柔光（对标百度输入法），松开淡出"
+            android:title="按下光晕" />
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="key_press_ripple"
+            android:summary="按下时像石头丢进水里：从触点炸开两圈涟漪，自动扩散消失"
+            android:title="按下涟漪" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="key_press_bounce"
+            android:summary="按下轻微缩小、松手带一点过冲弹回。⚠️ 实测百度并无此效果（它只出气泡+光晕），故默认关闭"
+            android:title="按键回弹" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="keyboard_switch_anim"
+            android:summary="切换键盘时新键盘从下方轻滑入。⚠️ 实测百度切换几乎瞬时（无过渡帧），故默认关闭"
+            android:title="键盘切换上浮" />
+    </PreferenceCategory>
+
     <PreferenceCategory android:title="手势与延时">
 
         <SwitchPreference

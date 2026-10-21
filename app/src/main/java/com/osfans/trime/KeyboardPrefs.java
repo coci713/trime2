@@ -53,6 +53,13 @@ public class KeyboardPrefs {
     public static final String KEY_SWIPE_TRAVEL = "key_swipe_travel";
     public static final String KEY_SWIPE_VELOCITY = "key_swipe_velocity";
 
+    /** ★ 2026-10-21 动效开关（百度那种手感）。 */
+    public static final String KEY_PRESS_BOUNCE = "key_press_bounce";
+    public static final String KEYBOARD_SWITCH_ANIM = "keyboard_switch_anim";
+    /** 按下特效：贴边光晕 / 石头入水涟漪（可同时开）。 */
+    public static final String KEY_PRESS_GLOW = "key_press_glow";
+    public static final String KEY_PRESS_RIPPLE = "key_press_ripple";
+
     public static final String KEY_LONG_PRESS_TIMEOUT = "key_long_press_timeout";
     public static final String KEY_REPEAT_INTERVAL = "key_repeat_interval";
     public static final String KEY_DOUBLE_TAP_TIMEOUT = "key_double_tap_timeout";
@@ -176,6 +183,29 @@ public class KeyboardPrefs {
 
     public static boolean useSoftCursor() {
         return getBool(USE_SOFT_CURSOR, false);
+    }
+
+    /**
+     * 按键回弹动效：按下轻微缩小、松手带过冲弹回。
+     * 主题 key.pressed 里显式配了 scaleX/scaleY 时以主题为准（这里只补默认值）。
+     */
+    public static boolean keyPressBounce() {
+        return getBool(KEY_PRESS_BOUNCE, false); // 实测百度无此效果，默认关
+    }
+
+    /** 键盘切换动效：新键盘从下方轻滑入 + 淡入。 */
+    public static boolean keyboardSwitchAnim() {
+        return getBool(KEYBOARD_SWITCH_ANIM, false); // 实测百度切换近乎瞬时，默认关
+    }
+
+    /** 按下光晕：贴边泛光（对标百度），按住淡入、松开淡出。 */
+    public static boolean keyPressGlow() {
+        return getBool(KEY_PRESS_GLOW, true);
+    }
+
+    /** 按下涟漪：石头入水式同心圆扩散。 */
+    public static boolean keyPressRipple() {
+        return getBool(KEY_PRESS_RIPPLE, true);
     }
 
     public static void useSoftCursor(boolean v) {

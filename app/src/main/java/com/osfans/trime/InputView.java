@@ -12,6 +12,7 @@ import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -89,6 +90,7 @@ public class InputView extends FrameLayout implements ResourceFinder {
         // ★★ 单手模式：新构造 / 缓存复用的键盘都按服务里的当前状态重排一次
         TrimeService svc = TrimeService.getInstance();
         if (svc != null) setOneHand(svc.getOneHand());
+        animateKeyboardIn(keyboardView);
         if (oldView != null) {
             // 旧键盘淡出
             oldView.animate()
@@ -114,6 +116,7 @@ public class InputView extends FrameLayout implements ResourceFinder {
         // ★★ 单手模式：同上（Lua 注入的 View 也会走到这里）
         TrimeService svc = TrimeService.getInstance();
         if (svc != null) setOneHand(svc.getOneHand());
+        animateKeyboardIn(keyboardView);
         if (oldView != null) {
             // 旧键盘淡出
             oldView.animate()
@@ -128,8 +131,35 @@ public class InputView extends FrameLayout implements ResourceFinder {
         }
     }
 
-    private String mCurrentSchemaId;
+    /**
+     * ★ 2026-10-21 键盘切换动效（设置 → 虚拟键盘 → 动效）：新键盘从下方轻滑入 + 淡入。
+     * 只动绘制层（translationY / alpha），不改布局，所以不影响单手、分屏等排布。
+     */
+    private void animateKeyboardIn(View view) {
+        if (view == null) return;
+        view.animate().cancel();
+        if (!KeyboardPrefs.keyboardSwitchAnim()) {
+            view.setAlpha(1f);
+            view.setTranslationY(0f);
+            return;
+        }
+        view.setAlpha(0f);
+        view.setTranslationY(ThemeManager.dp2px(26));
+        view.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(180)
+                .setInterpolator(new DecelerateInterpolator(1.7f))
+                .withLayer()
+                .withEndAction(() -> {
+                    // 动画被中途取消时也要复位，避免键盘残留半透明/偏移
+                    view.setAlpha(1f);
+                    view.setTranslationY(0f);
+                })
+                .start();
+    }
 
+    private String mCurrentSchemaId;
     // 2. 视图缓存：SchemaId -> KeyboardView 实例
     private final Map<String, KeyboardView> mViewCache = new HashMap<>();
     private final Map<String, SymbolsKeyboardView> mSymbolsViewCache = new HashMap<>();
