@@ -406,36 +406,82 @@ public class ThemeManager {
     }
 
 
-    private static void loadAiClient() {
-        mAiClient = null;
-        LuaValue aiConfig = mGlobals.get("ai_config");
-        if (aiConfig.istable()) {
-            LuaValue base_url = aiConfig.get("base_url");
-            if (!base_url.isstring() || base_url.length() == 0)
-                return;
-            LuaValue model = aiConfig.get("model");
-            if (!model.isstring() || model.length() == 0)
-                return;
-            LuaValue key = aiConfig.get("key");
-            if (!key.isstring() || key.length() == 0)
-                return;
-            LuaValue mSystemPrompt = aiConfig.get("system_prompt");
-            LuaValue mExtraParams = aiConfig.get("extra_params");
+    /** 当前生效的 AI 配置签名：设置页改过就重建客户端，不必重新部署/切主题。 */
+    private static String mAiSignature = null;
 
-            mAiClient = new AiClient(base_url.tojstring(), key.tojstring());
-            mAiClient.setModel(model.tojstring());
-            if (mSystemPrompt.isstring() && mSystemPrompt.length() > 0) {
-                mAiClient.setSystemPrompt(mSystemPrompt.tojstring());
-            }
-            if (mExtraParams.isstring()) {
-                mAiClient.setExtraParams(mExtraParams.tojstring());
-            } else if (mExtraParams.istable()) {
-                mAiClient.setExtraParams(org.luaj.android.json.encode(mExtraParams));
+    /** 读设置页里的 5 项（键盘设置 → AI 接口）。 */
+    private static String[] readAiPrefs() {
+        Context ctx = LuaApplication.getInstance();
+        return new String[]{
+                Function.loadString(ctx, "ai_base_url", ""),
+                Function.loadString(ctx, "ai_model", ""),
+                Function.loadString(ctx, "ai_key", ""),
+                Function.loadString(ctx, "ai_system_prompt", ""),
+                Function.loadString(ctx, "ai_extra_params", ""),
+        };
+    }
+
+    /** 签名 = 设置页 5 项 + 主题 ai_config 的关键三项（任何一处变了都要重建）。 */
+    private static String buildAiSignature(String[] p) {
+        StringBuilder sb = new StringBuilder();
+        for (String s : p) sb.append(s == null ? "" : s).append('\u0001');
+        if (mGlobals != null) {
+            LuaValue c = mGlobals.get("ai_config");
+            if (c.istable()) {
+                sb.append(c.get("base_url").optjstring("")).append('\u0001');
+                sb.append(c.get("model").optjstring("")).append('\u0001');
+                sb.append(c.get("key").optjstring("")).append('\u0001');
             }
         }
+        return sb.toString();
+    }
+
+    /**
+     * 读取 AI 配置并构建客户端。
+     * ★ 2026-10-21：改成「**设置页优先，主题 ai_config 兜底**」——
+     *   设置项由程序直接读（键盘设置 → AI 接口），与主题解耦，换主题不用重填；
+     *   base_url/model/key 三项没填全时，才回落到上游的主题 ai_config 写法。
+     *   两者都没配 ⇒ mAiClient = null ⇒ Function 的 gpt 命令继续走内置 vivo 小V（流式）。
+     */
+    private static void loadAiClient() {
+        mAiClient = null;
+        String[] p = readAiPrefs();
+        mAiSignature = buildAiSignature(p);
+        String baseUrl = p[0], model = p[1], key = p[2], systemPrompt = p[3], extraParams = p[4];
+        if (TextUtils.isEmpty(baseUrl) || TextUtils.isEmpty(model) || TextUtils.isEmpty(key)) {
+            // 设置没填全 → 回落主题 ai_config（上游方式）
+            baseUrl = "";
+            model = "";
+            key = "";
+            systemPrompt = "";
+            extraParams = "";
+            LuaValue aiConfig = mGlobals == null ? LuaValue.NIL : mGlobals.get("ai_config");
+            if (aiConfig.istable()) {
+                baseUrl = aiConfig.get("base_url").optjstring("");
+                model = aiConfig.get("model").optjstring("");
+                key = aiConfig.get("key").optjstring("");
+                systemPrompt = aiConfig.get("system_prompt").optjstring("");
+                LuaValue extra = aiConfig.get("extra_params");
+                if (extra.isstring()) {
+                    extraParams = extra.tojstring();
+                } else if (extra.istable()) {
+                    extraParams = org.luaj.android.json.encode(extra);
+                }
+            }
+        }
+        if (TextUtils.isEmpty(baseUrl) || TextUtils.isEmpty(model) || TextUtils.isEmpty(key))
+            return;
+        mAiClient = new AiClient(baseUrl.trim(), key.trim());
+        mAiClient.setModel(model.trim());
+        if (!TextUtils.isEmpty(systemPrompt)) mAiClient.setSystemPrompt(systemPrompt);
+        if (!TextUtils.isEmpty(extraParams)) mAiClient.setExtraParams(extraParams);
     }
 
     public static AiClient getAiClient() {
+        // 设置页改完立刻生效：签名变了就重建（setTheme 只在切主题/部署时跑，指望不上）
+        if (!buildAiSignature(readAiPrefs()).equals(mAiSignature)) {
+            loadAiClient();
+        }
         return mAiClient;
     }
 

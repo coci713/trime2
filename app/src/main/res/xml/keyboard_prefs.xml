@@ -123,6 +123,39 @@
             android:title="提示里显示词的编码" />
     </PreferenceCategory>
 
+    <PreferenceCategory android:title="AI 接口（自定义）">
+
+        <EditTextPreference
+            android:dialogTitle="API 地址（base_url）"
+            android:key="ai_base_url"
+            android:summary="如 https://api.openai.com/v1（程序自动补 /chat/completions）；留空则用主题 ai_config，都空则走内置 vivo 小V"
+            android:title="API 地址" />
+
+        <EditTextPreference
+            android:dialogTitle="模型名称"
+            android:key="ai_model"
+            android:summary="按服务商文档填，如 gpt-4o-mini / deepseek-chat"
+            android:title="模型名称" />
+
+        <EditTextPreference
+            android:dialogTitle="鉴权 Key"
+            android:key="ai_key"
+            android:summary="以 Bearer 方式发送；保存在本机应用数据里"
+            android:title="鉴权 Key" />
+
+        <EditTextPreference
+            android:dialogTitle="系统提示词"
+            android:key="ai_system_prompt"
+            android:summary="可选。例：只输出改写后的文字，不要任何解释和总结"
+            android:title="系统提示词" />
+
+        <EditTextPreference
+            android:dialogTitle="扩展参数（JSON）"
+            android:key="ai_extra_params"
+            android:summary="可选。JSON 字符串，如 {&quot;temperature&quot;:0.3}"
+            android:title="扩展参数" />
+    </PreferenceCategory>
+
     <PreferenceCategory android:title="物理键盘快捷键">
 
         <SwitchPreference
