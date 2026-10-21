@@ -122,10 +122,17 @@ public class DoubaoRecognizer implements Recognizer {
     //   的 socket/recorder（否则「再点一次麦克风」会被旧线程当场掐死）。
     private final java.util.concurrent.atomic.AtomicInteger mGen =
             new java.util.concurrent.atomic.AtomicInteger(0);
-    /** 最后一次收到新 final 的时间（自动收尾计时用）；0=本会话还没出过结果。 */
+    /** 最后一次收到新 final 的时间（**收尾时等修正版**用）；0=本会话还没出过结果。 */
     private long mLastFinalAt = 0;
-    /** 末次结果后静默多久自动收尾会话（用户停嘴不再说）⇒ 图标回灰、下次点击即新会话。 */
-    private static final long FINAL_IDLE_MS = 1500;
+    /** 最后一次收到**任意**结果帧（final 或 interim）的时间（自动收尾计时用）。
+     *  ★ 2026-10-21：原来只用 mLastFinalAt 判静默，而「停顿后继续说话」先到的是 interim
+     *  （is_interim=true），它不刷新 final 计时 ⇒ 用户停 1s 再接着说，仍在旧计时到点时
+     *  被掐断。现在 interim 也刷新，才算真正「停嘴」。 */
+    private long mLastActivityAt = 0;
+    /** 末次结果后静默多久自动收尾会话（用户停嘴不再说）⇒ 图标回灰、下次点击即新会话。
+     *  ★ 2026-10-21：1.5s → 3.0s。豆包服务端 VAD 在停顿约 1s 就会吐 final，1.5s 判定
+     *  等于「中途换一口气就被结束」；3s 给自然停顿留余量（代价：真说完后上屏多等 ~1.5s）。 */
+    private static final long FINAL_IDLE_MS = 3000;
     /** 单场会话时长上限 = **服务端**的硬限制（60s），不是本地随意定的。
      *  ⚠️ 别想着「还在出结果就本地顺延」：豆包服务端到 60s 就不再回任何结果，
      *  本地顺延只会让图标一直红着空等。到点必须收尾，用户再点一次就是新会话。 */
@@ -214,6 +221,7 @@ public class DoubaoRecognizer implements Recognizer {
             mTaskFinished = false;
             mGotFinal = false;
             mLastFinalAt = 0;
+            mLastActivityAt = 0;
             mOpusFrames = 0;
             mAudioFrames = 0;
             mAudioBytes = 0;
@@ -240,10 +248,11 @@ public class DoubaoRecognizer implements Recognizer {
             while (mRunning && !mStopped && !mSessionFinished && !mCancelled
                     && System.currentTimeMillis() < deadline) {
                 Thread.sleep(100);
-                // ★ 末次结果后静默 1.5s 自动收尾：用户停嘴即结束（VAD 新分段到达会刷新计时），
-                //   不必等到服务端 60s 上限。结束后 onEnd → 图标回灰，再点即新会话。
-                if (mGotFinal && mLastFinalAt > 0
-                        && System.currentTimeMillis() - mLastFinalAt > FINAL_IDLE_MS) {
+                // ★ 末次结果后静默 3s 自动收尾：用户停嘴即结束（final **或** interim
+                //   到达都会刷新计时，中途换气不会误判），不必等到服务端 60s 上限。
+                //   结束后 onEnd → 图标回灰，再点即新会话。
+                if (mGotFinal && mLastActivityAt > 0
+                        && System.currentTimeMillis() - mLastActivityAt > FINAL_IDLE_MS) {
                     Log.i(TAG, "idle after final result, finishing session");
                     break;
                 }
@@ -840,6 +849,9 @@ public class DoubaoRecognizer implements Recognizer {
                 }
             }
             if (finalText != null) {
+                // 任何结果帧都算「还在说」（重复 final 帧也要刷新，否则修正版连发期间
+                // 计时不前进，容易在服务端仍在出结果时被本地判成静默）
+                mLastActivityAt = System.currentTimeMillis();
                 // 同一 final 的重复帧（服务端二遍/三遍重发，实测同句连发 4 次）跳过。
                 // 但用户在一场会话里故意重复同一句话（"你好。你好。"）应正常上屏：
                 // 只要过程中有过 interim（= 新分段开始了）就清空记忆，
@@ -848,12 +860,15 @@ public class DoubaoRecognizer implements Recognizer {
                 mLastFinal = finalText;
                 mPendingFinal = finalText; // 只更新 pending，不提交（见类内注释）
                 mGotFinal = true;
-                mLastFinalAt = System.currentTimeMillis(); // 刷新自动收尾计时（新分段=还在说）
+                mLastFinalAt = System.currentTimeMillis(); // 收尾时等修正版用（只认 final）
                 // 实时预览：显示在预编辑区，用户看得到；上屏由 finishSession() 统一提交
                 final String t = finalText;
                 Log.i(TAG, "result final(pending): " + t);
                 post(() -> mListener.onPartial(t));
             } else if (lastInterim != null) {
+                // ★ 继续说话（interim）也刷新收尾计时：停顿后重新开口，计时立刻顺延，
+                //   不会因为「旧 final 的时间」到点被掐断。
+                mLastActivityAt = System.currentTimeMillis();
                 // 新分段开始了：清空 final 判重记忆，允许与上一段相同的文本再次提交
                 mLastFinal = null;
                 if (lastInterim.equals(mLastPartial)) return;
