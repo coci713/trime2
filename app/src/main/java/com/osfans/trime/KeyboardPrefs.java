@@ -53,12 +53,12 @@ public class KeyboardPrefs {
     public static final String KEY_SWIPE_TRAVEL = "key_swipe_travel";
     public static final String KEY_SWIPE_VELOCITY = "key_swipe_velocity";
 
-    /** ★ 2026-10-21 动效开关（百度那种手感）。 */
-    public static final String KEY_PRESS_BOUNCE = "key_press_bounce";
-    public static final String KEYBOARD_SWITCH_ANIM = "keyboard_switch_anim";
-    /** 按下特效：贴边光晕 / 石头入水涟漪（可同时开）。 */
-    public static final String KEY_PRESS_GLOW = "key_press_glow";
-    public static final String KEY_PRESS_RIPPLE = "key_press_ripple";
+    /** ★ 2026-10-22 剪贴板同步（SyncClipboard 协议，第一期纯文本）。 */
+    public static final String CLIP_SYNC_ENABLED = "clip_sync_enabled";
+    public static final String CLIP_SYNC_URL = "clip_sync_url";
+    public static final String CLIP_SYNC_USER = "clip_sync_user";
+    public static final String CLIP_SYNC_PASSWORD = "clip_sync_password";
+    public static final String CLIP_SYNC_INTERVAL = "clip_sync_interval";
 
     public static final String KEY_LONG_PRESS_TIMEOUT = "key_long_press_timeout";
     public static final String KEY_REPEAT_INTERVAL = "key_repeat_interval";
@@ -101,6 +101,9 @@ public class KeyboardPrefs {
     public static final int DEF_SLIDE_STEP_SIZE = -1; // 无落点
     public static final int DEF_MAX_SPAN_COUNT = 6;
     public static final int DEF_MAX_SPAN_COUNT_LANDSCAPE = 8;
+
+    /** 剪贴板同步默认轮询间隔 5 秒（fcitx5 插件默认 3s，略放宽省点电）。 */
+    public static final int DEF_CLIP_SYNC_INTERVAL = 5000;
 
     /** 这些开关改了之后必须重建输入视图才生效（同文 recreateInputViewPrefs 同款）。 */
     public static final String[] RECREATE_KEYS = {
@@ -185,27 +188,27 @@ public class KeyboardPrefs {
         return getBool(USE_SOFT_CURSOR, false);
     }
 
-    /**
-     * 按键回弹动效：按下轻微缩小、松手带过冲弹回。
-     * 主题 key.pressed 里显式配了 scaleX/scaleY 时以主题为准（这里只补默认值）。
-     */
-    public static boolean keyPressBounce() {
-        return getBool(KEY_PRESS_BOUNCE, false); // 实测百度无此效果，默认关
+    // ---- 剪贴板同步（ClipSyncManager）----
+    public static boolean clipSyncEnabled() {
+        return getBool(CLIP_SYNC_ENABLED, false);
     }
 
-    /** 键盘切换动效：新键盘从下方轻滑入 + 淡入。 */
-    public static boolean keyboardSwitchAnim() {
-        return getBool(KEYBOARD_SWITCH_ANIM, false); // 实测百度切换近乎瞬时，默认关
+    /** 服务器地址，如 {@code http://192.168.1.50:5033}；为空视为未配置。 */
+    public static String clipSyncUrl() {
+        return getString(CLIP_SYNC_URL, "");
     }
 
-    /** 按下光晕：贴边泛光（对标百度），按住淡入、松开淡出。 */
-    public static boolean keyPressGlow() {
-        return getBool(KEY_PRESS_GLOW, true);
+    public static String clipSyncUser() {
+        return getString(CLIP_SYNC_USER, "");
     }
 
-    /** 按下涟漪：石头入水式同心圆扩散。 */
-    public static boolean keyPressRipple() {
-        return getBool(KEY_PRESS_RIPPLE, true);
+    public static String clipSyncPassword() {
+        return getString(CLIP_SYNC_PASSWORD, "");
+    }
+
+    /** 轮询间隔（毫秒）。只读一次配置即可，不用重建键盘。 */
+    public static int clipSyncInterval() {
+        return getInt(CLIP_SYNC_INTERVAL, DEF_CLIP_SYNC_INTERVAL);
     }
 
     public static void useSoftCursor(boolean v) {

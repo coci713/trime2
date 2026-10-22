@@ -36,7 +36,6 @@ import android.view.ViewOutlineProvider;
 import android.view.ViewParent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.animation.Interpolator;
-import android.view.animation.OvershootInterpolator;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
@@ -58,16 +57,24 @@ import com.osfans.trime.theme.KeyStyle;
 import com.osfans.trime.theme.Style;
 import com.osfans.trime.theme.ThemeManager;
 
+import java.util.ArrayList;
 import java.util.List;
 
 public class KeyView extends FrameLayout implements View.OnClickListener {
 
     // --- 1. 静态常量 ---
     private static final Interpolator FAST_OUT_SLOW_IN = new FastOutSlowInInterpolator();
-    /** ★ 2026-10-21 按键回弹：主题没显式配 scale 时的默认按下缩放（0.94 ≈ 百度那种"陷一下"）。 */
-    private static final float PRESS_SCALE = 0.94f;
-    /** 松手回弹曲线：轻微过冲再归位（1.6 的张力比弹簧动画更"脆"，适合键盘）。 */
-    private static final Interpolator OVERSHOOT = new OvershootInterpolator(1.6f);
+
+    /**
+     * ★ 2026-10-22 涟漪（水波）总开关 —— 现在「mask 掉」：代码保留、不启用。
+     *
+     * <p>置 false 时，即使主题 {@code key.pressed.mask.ripple = true} 也一律走普通遮罩，
+     * 不再创建 {@link RippleView}。想重新启用把这里改回 true 即可（无需改主题）。
+     *
+     * <p>为什么先关掉：涟漪在真机上观感不稳（浅色键面几乎看不见、深色键面又抢眼），
+     * 而且每次按下都要跑一个自绘 View 的动画循环，键盘本身已够重，先不加进输入法。
+     */
+    private static final boolean MASK_RIPPLE_ENABLED = false;
 
     // --- 2. 成员变量 ---
     private final TrimeService mTrime;
@@ -98,9 +105,6 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     private KeyStyle mMaskStyle;
     // --- 水波涟漪（mask.ripple）---
     private RippleView mRippleView;
-    /** ★ 2026-10-21 独立特效层（不依赖主题 mask，设置里可单独开关）。 */
-    private GlowView mGlowView;   // 贴边光晕（百度那种）
-    private RippleView mFxRipple; // 石头入水的涟漪
     private float mDownX = -1f;
     private float mDownY = -1f;
     private boolean mInKeyboard;
@@ -272,39 +276,9 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         }
     }
 
-    /**
-     * 按下特效（光晕/涟漪）的颜色。
-     * 主题可在 {@code key.pressed.mask} 里配 {@code glow = 0x88RRGGBB} 指定；
-     * 没配就按键面亮度自动选：浅色键面用冷蓝光（白光在浅色上根本看不见），深色键面用白光。
-     */
-    private int fxColor() {
-        if (mMaskStyle != null) {
-            int c = mMaskStyle.getColor("glow", 0);
-            if (c != 0) return c;
-        }
-        int bg = mKeyStyle.getBackgroundColor(0xFFFFFFFF);
-        int lum = (((bg >> 16) & 0xFF) * 299 + ((bg >> 8) & 0xFF) * 587 + (bg & 0xFF) * 114) / 1000;
-        return lum > 150 ? 0x884A90E2 : 0x88FFFFFF;
-    }
-
     private void showMask(boolean pressed) {
         if (!mInKeyboard)
             return;
-        // ★ 2026-10-21 独立特效触发（与主题 mask 无关）：
-        //   光晕按住淡入、松开淡出；涟漪按下瞬间从触点炸开（松手后自然扩散完，不打断）。
-        final int fxColor = fxColor();
-        if (mGlowView != null) {
-            if (pressed) {
-                mGlowView.start(fxColor, 140);
-            } else {
-                mGlowView.stop(180);
-            }
-        }
-        if (mFxRipple != null && pressed) {
-            float rcx = mDownX >= 0 ? mDownX : getWidth() / 2f;
-            float rcy = mDownY >= 0 ? mDownY : getHeight() / 2f;
-            mFxRipple.start(rcx, rcy, fxColor, 620, 2);
-        }
         // ====== 2. 新增：遮罩特效动画处理 ======
         if (mMaskView == null)
             return;
@@ -391,22 +365,16 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         float translationY = isPressed ? mPressedStyle.getTranslationY() : 0;
         float translationX = isPressed ? mPressedStyle.getTranslationX() : 0;
 
-        // ★ 2026-10-21 按键回弹（设置 → 虚拟键盘 → 动效）：主题没显式配 scale 时补一个默认
-        //   按下缩放，松手用 OvershootInterpolator 弹回 ⇒「按下去陷一下、松手弹回来」。
-        boolean bounce = KeyboardPrefs.keyPressBounce();
-        if (bounce && isPressed && scaleX == 1.0f && scaleY == 1.0f) {
-            scaleX = PRESS_SCALE;
-            scaleY = PRESS_SCALE;
-        }
-
+        // ★ 2026-10-22 撤销动效：不再补默认缩放/过冲回弹，完全按主题 key.pressed 的
+        //   scaleX/scaleY/translation 走（主题没配 = 不动），回到「只有遮罩/底色变化」的干净手感。
         keyRoot.animate()
                 .scaleX(scaleX)
                 .scaleY(scaleY)
                 .translationZ(translationZ)
                 .translationY(translationY)
                 .translationX(translationX)
-                .setDuration(isPressed ? 55 : (bounce ? 170 : 50))
-                .setInterpolator(isPressed || !bounce ? FAST_OUT_SLOW_IN : OVERSHOOT)
+                .setDuration(isPressed ? 55 : 50)
+                .setInterpolator(FAST_OUT_SLOW_IN)
                 .start();
 
 
@@ -608,6 +576,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         }
         super.onDetachedFromWindow();
     }
+
 
     @Override
     public boolean performAccessibilityAction(int action, Bundle arguments) {
@@ -947,7 +916,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         // ====== 新增：初始化按下遮罩 View ======
         mMaskStyle = mPressedStyle.getKeyStyle("mask"); // 支持在配色/主题样式中单独配置 mask 属性
         if (mMaskStyle != null && mMaskStyle.isShow()) {
-            if (mMaskStyle.isRippleEnabled()) {
+            if (MASK_RIPPLE_ENABLED && mMaskStyle.isRippleEnabled()) {
                 // 水波涟漪：自定义绘制视图（柔边+渐隐，GIF 做不到），从触点炸开。
                 // 复用 mMaskView 的显示/隐藏与 alpha 渐入/淡出逻辑。
                 mRippleView = new RippleView(getContext());
@@ -986,32 +955,6 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             );
             keyRoot.addView(mMaskView, maskParams);
             }
-        }
-
-        // ★ 2026-10-21 独立特效层（设置 → 虚拟键盘 → 动效），与主题 mask 互不干扰：
-        //   光晕 = 贴边泛光（对标百度）；涟漪 = 石头入水的同心圆扩散（复用 RippleView）。
-        if (KeyboardPrefs.keyPressGlow()) {
-            int bleed = (int) (20 * getResources().getDisplayMetrics().density);
-            mGlowView = new GlowView(getContext());
-            mGlowView.setBleed(bleed);
-            mGlowView.setVisibility(GONE);
-            FrameLayout.LayoutParams glowLp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    Gravity.CENTER
-            );
-            // 负 margin 外扩：光晕要能溢出按键边界才像"发光"，不外扩会被裁掉
-            glowLp.setMargins(-bleed, -bleed, -bleed, -bleed);
-            keyRoot.addView(mGlowView, glowLp);
-        }
-        if (KeyboardPrefs.keyPressRipple() && mRippleView == null) {
-            mFxRipple = new RippleView(getContext());
-            FrameLayout.LayoutParams ripLp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    Gravity.CENTER
-            );
-            keyRoot.addView(mFxRipple, ripLp);
         }
 
         keyRoot.setOutlineProvider(ViewOutlineProvider.BACKGROUND);

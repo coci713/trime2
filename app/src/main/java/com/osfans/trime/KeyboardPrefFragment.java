@@ -9,6 +9,7 @@ import android.os.Bundle;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.preference.EditTextPreference;
 import androidx.preference.Preference;
 import androidx.preference.PreferenceFragmentCompat;
 import androidx.preference.SeekBarPreference;
@@ -38,6 +39,59 @@ public class KeyboardPrefFragment extends PreferenceFragmentCompat
         // 长按延时 / 重复间隔：跟随主题开关 + 读主题值的滑杆
         mapThemeSeek(KeyboardPrefs.KEY_LONG_PRESS_TIMEOUT, KeyboardPrefs.FOLLOW_LONG_PRESS_TIMEOUT);
         mapThemeSeek(KeyboardPrefs.KEY_REPEAT_INTERVAL, KeyboardPrefs.FOLLOW_REPEAT_INTERVAL);
+
+        // ★ 2026-10-22 剪贴板同步：轮询间隔摘要 + 配置回显 + 「立即同步」按钮
+        setupClipSync();
+    }
+
+    /**
+     * 剪贴板同步（{@link ClipSyncManager}）的设置项绑定。
+     *
+     * <p>这几项都是「下次轮询/下次同步时读 pref」的，不需要重建键盘，所以只做摘要回显。
+     */
+    private void setupClipSync() {
+        // 轮询间隔：ms 换算成秒更直观（滑杆 1~60 秒）
+        SeekBarPreference interval = findPreference(KeyboardPrefs.CLIP_SYNC_INTERVAL);
+        if (interval != null) {
+            interval.setMin(1000);
+            interval.setSummaryProvider(p -> {
+                int v = getPreferenceManager().getSharedPreferences()
+                        .getInt(KeyboardPrefs.CLIP_SYNC_INTERVAL, KeyboardPrefs.DEF_CLIP_SYNC_INTERVAL);
+                return String.format("每 %.1f 秒查一次服务器", v / 1000f);
+            });
+        }
+        // 地址 / 用户名：摘要直接回显当前值（没配就提示）
+        bindTextSummary(KeyboardPrefs.CLIP_SYNC_URL, "未配置");
+        bindTextSummary(KeyboardPrefs.CLIP_SYNC_USER, "未设置");
+        EditTextPreference pass = findPreference(KeyboardPrefs.CLIP_SYNC_PASSWORD);
+        if (pass != null) {
+            pass.setSummaryProvider(p -> {
+                String v = getPreferenceManager().getSharedPreferences()
+                        .getString(KeyboardPrefs.CLIP_SYNC_PASSWORD, "");
+                return v == null || v.isEmpty() ? "未设置" : "已保存（" + v.length() + " 位）";
+            });
+        }
+        // 立即同步：不等轮询，马上拉一次
+        Preference now = findPreference("clip_sync_now");
+        if (now != null) {
+            now.setOnPreferenceClickListener(p -> {
+                ClipSyncManager.init(requireContext());
+                ClipSyncManager.syncNow();
+                android.widget.Toast.makeText(requireContext(),
+                        "已触发同步，结果见 logcat Tag=ClipSync",
+                        android.widget.Toast.LENGTH_SHORT).show();
+                return true;
+            });
+        }
+    }
+
+    private void bindTextSummary(String key, String emptyText) {
+        EditTextPreference p = findPreference(key);
+        if (p == null) return;
+        p.setSummaryProvider(pref -> {
+            String v = getPreferenceManager().getSharedPreferences().getString(key, "");
+            return v == null || v.trim().isEmpty() ? emptyText : v.trim();
+        });
     }
 
     /** seekbar 存储值 <follow 时显示 followText，否则显示「值 + 单位」。 */

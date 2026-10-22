@@ -12,7 +12,6 @@ import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
-import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -132,31 +131,14 @@ public class InputView extends FrameLayout implements ResourceFinder {
     }
 
     /**
-     * ★ 2026-10-21 键盘切换动效（设置 → 虚拟键盘 → 动效）：新键盘从下方轻滑入 + 淡入。
-     * 只动绘制层（translationY / alpha），不改布局，所以不影响单手、分屏等排布。
+     * ★ 2026-10-22 撤销「键盘切换上浮」动效（连同设置项一起删）：
+     * 只保留把复用视图状态复位的必要动作，不再做 alpha/translationY 过渡。
      */
     private void animateKeyboardIn(View view) {
         if (view == null) return;
         view.animate().cancel();
-        if (!KeyboardPrefs.keyboardSwitchAnim()) {
-            view.setAlpha(1f);
-            view.setTranslationY(0f);
-            return;
-        }
-        view.setAlpha(0f);
-        view.setTranslationY(ThemeManager.dp2px(26));
-        view.animate()
-                .alpha(1f)
-                .translationY(0f)
-                .setDuration(180)
-                .setInterpolator(new DecelerateInterpolator(1.7f))
-                .withLayer()
-                .withEndAction(() -> {
-                    // 动画被中途取消时也要复位，避免键盘残留半透明/偏移
-                    view.setAlpha(1f);
-                    view.setTranslationY(0f);
-                })
-                .start();
+        view.setAlpha(1f);
+        view.setTranslationY(0f);
     }
 
     private String mCurrentSchemaId;

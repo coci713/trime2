@@ -10,8 +10,11 @@ import static com.osfans.trime.core.RimeKeyMap.RimeKey_VoidSymbol;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ClipDescription;
+import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.PixelFormat;
+import android.net.Uri;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.inputmethodservice.InputMethodService;
@@ -119,6 +122,14 @@ public class TrimeService extends InputMethodService {
     private boolean mAsciiMode;
     private View mCustomView;
     private List<String> mClipboard;
+    /**
+     * ★ 2026-10-22 图片剪贴板历史（只存文件名，路径由 {@link #getClipboardImages()} 拼）。
+     *
+     * <p>和 {@link #mClipboard}（纯文本 List&lt;String&gt;）分开存——内置面板和 Lua 面板的
+     * 文字历史都是 List&lt;String&gt;，塞不进图片；图片单独一份，用户主题的 Lua 剪贴板
+     * 面板（scripts/clip.lua）读它来画缩略图区。
+     */
+    private ArrayList<String> mClipboardImages;
     private ClipboardManager manager;
     private ClipboardManager.OnPrimaryClipChangedListener mOnPrimaryClipChangedListener;
     private int mClipboardSize = 300;
@@ -170,6 +181,10 @@ public class TrimeService extends InputMethodService {
         mRime.startup();
         Rime.registerRimeMessageHandler(mMessageHandler);
         registerClipEvents();
+        // ★★ 2026-10-22 剪贴板同步（SyncClipboard 协议，见 ClipSyncManager）。
+        //   只在键盘显示期间轮询：onWindowShown 起、onWindowHidden 停（省电，
+        //   也避开 Android 12+ 后台启动限制）。息屏无感同步属第二期。
+        ClipSyncManager.init(this);
         // ★★ 2026-10-10 本地定制：IME 启动后提前预建符号面板，塞进 InputView.mSymbolsViewCache，
         //   让首次用户打开「更多/☻」时直接 cache-hit，避免 Lua 解析 + TabLayout 构建 + 99 表情键
         //   RecyclerView 首屏测量的冷启动卡顿（同文用 ResidentWindow 隐式做到，中文2 靠显式预建）。
@@ -226,6 +241,7 @@ public class TrimeService extends InputMethodService {
     @Override
     public void onDestroy() {
         unregisterClipEvents();
+        ClipSyncManager.destroy();
         mHandler.removeCallbacksAndMessages(null);
         sInstance = null;
         Rime.unregisterRimeMessageHandler(mMessageHandler);
@@ -246,6 +262,8 @@ public class TrimeService extends InputMethodService {
         Rime.setRimeOption(soft_cursor_key, true); //軟光標
         ThemeManager.callFunction("onWindowShown");
         mSpeech = new Speech(this);
+        // 键盘显示 ⇒ 开始剪贴板同步轮询（未启用/未配置地址时内部直接返回）
+        ClipSyncManager.startPolling();
     }
 
     @Override
@@ -269,6 +287,7 @@ public class TrimeService extends InputMethodService {
         }
         super.onWindowHidden();
         ThemeManager.callFunction("onWindowHidden");
+        ClipSyncManager.stopPolling();
         if (mSpeech != null)
             mSpeech.destroy();
         mSpeech = null;
@@ -1829,6 +1848,7 @@ public class TrimeService extends InputMethodService {
 
     private void registerClipEvents() {
         loadClipboard();
+        loadClipboardImages();
         loadPhrase();
         manager = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         if (manager == null)
@@ -1855,10 +1875,49 @@ public class TrimeService extends InputMethodService {
                                 String text = addedText.toString();
                                 addClipboard(text);
                                 lastProcessTime = currentTime;
+                                // ★★ 2026-10-22 推给同步器（内部按 hash 防循环，
+                                //   服务器刚推下来的内容会被跳过，不会推回去）。
+                                ClipSyncManager.onLocalClip(text);
                                 // ★★ 2026-10-12 本地定制：复制之后把内容显示到工具栏上
                                 //   （同文 ClipboardSuggestionUi 的做法）⇒ 点一下就能粘贴，
                                 //   不必再「点粘贴键 → 打开剪贴板面板 → 点条目」两步走。
                                 showClipboardSuggestion(text);
+                            } else {
+                                // ★★ 2026-10-22 图片：content:// URI 形态的剪贴板。
+                                //   文本为 null 但 URI 非空就是图片/文件（同步拉下来的也是这形态）。
+                                Uri uri = item.getUri();
+                                if (uri != null) {
+                                    String mime = null;
+                                    try {
+                                        mime = clip.getDescription().getMimeType(0);
+                                    } catch (Exception ignored) {
+                                    }
+                                    if (mime == null) mime = "image/png";
+                                    if (mime.startsWith("image/")) {
+                                        ClipSyncManager.onLocalImage(uri, mime);
+                                        CharSequence label = clip.getDescription().getLabel();
+                                        String name = label != null ? label.toString()
+                                                : uri.getLastPathSegment();
+                                        // MediaStore 的 URI 末段是数字 id（如 content://media/external/images/media/12345），
+                                        // 查询 DISPLAY_NAME 拿到真实文件名，药丸才不像 "[图片] 12345"
+                                        if (name == null || name.matches("\\d+")) {
+                                            android.database.Cursor c = null;
+                                            try {
+                                                c = getContentResolver().query(uri,
+                                                        new String[]{android.provider.OpenableColumns.DISPLAY_NAME},
+                                                        null, null, null);
+                                                if (c != null && c.moveToFirst()) {
+                                                    String dn = c.getString(0);
+                                                    if (!TextUtils.isEmpty(dn)) name = dn;
+                                                }
+                                            } catch (Exception ignored) {
+                                            } finally {
+                                                if (c != null) c.close();
+                                            }
+                                        }
+                                        showClipboardFileSuggestion(uri, mime, name);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1908,6 +1967,120 @@ public class TrimeService extends InputMethodService {
         mClipboard = JsonUtil.load(new File(Config.getDataDir(), "clipboard.json"));
     }
 
+    /** ★ 2026-10-22 图片剪贴板历史（{@code clipboard_images.json}，只存文件名）。 */
+    private void loadClipboardImages() {
+        mClipboardImages = JsonUtil.load(new File(Config.getDataDir(), "clipboard_images.json"));
+    }
+
+    /** 图片历史（完整路径，新的在前）。Lua 剪贴板面板读它画缩略图。 */
+    public ArrayList<String> getClipboardImages() {
+        if (mClipboardImages == null) loadClipboardImages();
+        File dir = new File(getExternalFilesDir(null), "sync");
+        ArrayList<String> out = new ArrayList<>();
+        for (String name : mClipboardImages) {
+            out.add(new File(dir, name).getAbsolutePath());
+        }
+        return out;
+    }
+
+    /** 记一条图片历史（同步拉下来的 / 本地复制的都走这里；去重置顶，上限 20 条）。 */
+    public void addClipboardImage(String fileName) {
+        if (fileName == null || fileName.isEmpty()) return;
+        if (mClipboardImages == null) loadClipboardImages();
+        if (mClipboardImages.contains(fileName)) mClipboardImages.remove(fileName);
+        mClipboardImages.add(0, fileName);
+        for (int i = mClipboardImages.size() - 1; i >= 20; i--) mClipboardImages.remove(i);
+        JsonUtil.save(new File(Config.getDataDir(), "clipboard_images.json"), mClipboardImages);
+    }
+
+    /** 删一条图片历史（同时删文件，省得 sync 目录无限涨）。 */
+    public void removeClipboardImage(int i) {
+        if (mClipboardImages == null) loadClipboardImages();
+        if (i < 0 || i >= mClipboardImages.size()) return;
+        String name = mClipboardImages.remove(i);
+        JsonUtil.save(new File(Config.getDataDir(), "clipboard_images.json"), mClipboardImages);
+        try {
+            File f = new File(new File(getExternalFilesDir(null), "sync"), name);
+            if (f.exists() && !f.delete()) Log.w(TAG, "removeClipboardImage: 删文件失败 " + f);
+        } catch (Exception e) {
+            Log.w(TAG, "removeClipboardImage: " + e);
+        }
+    }
+
+    /**
+     * 从 Lua 剪贴板面板点图片：塞进系统剪贴板 + 立即插入当前编辑器。
+     *
+     * @param path {@link #getClipboardImages()} 返回的完整路径
+     */
+    public void pasteClipboardImage(String path) {
+        if (TextUtils.isEmpty(path)) return;
+        try {
+            File f = new File(path);
+            if (!f.exists()) {
+                sendMsg("图片文件不存在");
+                return;
+            }
+            Uri uri = android.content.FileProvider.getUriForFile(
+                    this, getPackageName() + ".fileprovider", f);
+            String mime = mimeOfFile(f.getName());
+            applySyncedFile(uri, mime, f.getName());
+            commitImageToEditor(uri, mime);
+        } catch (Exception e) {
+            Log.e(TAG, "pasteClipboardImage: " + e);
+            sendMsg("粘贴图片失败");
+        }
+    }
+
+    /** 按扩展名猜 MIME（和 ClipSyncManager 里那份保持一致）。 */
+    private static String mimeOfFile(String name) {
+        String n = name == null ? "" : name.toLowerCase();
+        if (n.endsWith(".png")) return "image/png";
+        if (n.endsWith(".jpg") || n.endsWith(".jpeg")) return "image/jpeg";
+        if (n.endsWith(".gif")) return "image/gif";
+        if (n.endsWith(".webp")) return "image/webp";
+        if (n.endsWith(".bmp")) return "image/bmp";
+        if (n.endsWith(".heic")) return "image/heic";
+        if (n.endsWith(".heif")) return "image/heif";
+        return "image/png";
+    }
+
+    /**
+     * 把图片插进当前编辑器（{@code InputConnection.commitContent}，API 24+）。
+     *
+     * <p>ToolbarView 药丸点击和 Lua 面板点图都走这里。返回 false = 目标 App 没声明
+     * {@code contentMimeTypes}（很多国产 App 没声明），调用方应提示用户用 App 自己的
+     * 「长按 → 粘贴」（URI 读权限在 setPrimaryClip 时已授给当前编辑器包）。
+     */
+    public boolean commitImageToEditor(Uri uri, String mime) {
+        if (uri == null) return false;
+        if (android.os.Build.VERSION.SDK_INT < 25) return false;
+        try {
+            android.view.inputmethod.InputConnection ic = getCurrentInputConnection();
+            android.view.inputmethod.EditorInfo ei = getCurrentInputEditorInfo();
+            if (ic == null || ei == null) return false;
+            String[] supported = ei.contentMimeTypes;
+            boolean ok = false;
+            if (supported != null) {
+                for (String m : supported) {
+                    if (m != null && (m.equals(mime) || m.equals("*/*") || m.equals("image/*"))) {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            if (!ok) return false;
+            android.view.inputmethod.InputContentInfo ics =
+                    new android.view.inputmethod.InputContentInfo(
+                            uri, new ClipDescription("image", new String[]{mime}));
+            return ic.commitContent(ics,
+                    android.view.inputmethod.InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION,
+                    null);
+        } catch (Exception e) {
+            Log.w(TAG, "commitImageToEditor: " + e);
+            return false;
+        }
+    }
+
     public void addClipboard(String text) {
         if (mClipboard.contains(text))
             mClipboard.remove(text);
@@ -1951,6 +2124,83 @@ public class TrimeService extends InputMethodService {
     public void dismissClipboardSuggestion() {
         if (mRootInputView == null) return;
         mRootInputView.dismissClipboardSuggestion();
+    }
+
+    /**
+     * ★★ 2026-10-22 剪贴板同步：把服务器推来的文本写进系统剪贴板。
+     *
+     * <p>由 {@link ClipSyncManager} 轮询到新内容时调用（已切回主线程）。
+     *
+     * <p>顺序有讲究：先 {@link #addClipboard} 进历史 + 弹药丸，再
+     * {@code setPrimaryClip}。这样即使系统监听器有 100ms 去抖把随后的
+     * onPrimaryClipChanged 吞掉，内容也已经进了历史，不会「剪贴板变了但面板里没有」。
+     *
+     * <p>setPrimaryClip 触发的监听会回调 {@link ClipSyncManager#onLocalClip}，
+     * 但那时 hash 命中 {@code lastRemoteHash} 被跳过 ⇒ 不会推回服务器形成循环。
+     */
+    public void applySyncedClip(String text) {
+        if (TextUtils.isEmpty(text)) return;
+        addClipboard(text);
+        showClipboardSuggestion(text);
+        try {
+            if (manager != null) {
+                manager.setPrimaryClip(ClipData.newPlainText("sync", text));
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "applySyncedClip: " + e);
+        }
+    }
+
+    /**
+     * ★★ 2026-10-22 剪贴板同步：把服务器推来的图片/文件塞进系统剪贴板。
+     *
+     * <p>URI 是自家 FileProvider 的（{@code com.nirenr.trime.fileprovider}，目录
+     * {@code getExternalFilesDir("sync")}）。除 setPrimaryClip 外还做两件事：
+     *
+     * <ul>
+     *   <li>给**当前编辑器 App** 授 URI 读权限 —— 它自己的「长按 → 粘贴」菜单读的是
+     *       剪贴板里的 content:// URI，没权限会 SecurityException；</li>
+     *   <li>先弹药丸再写剪贴板（避开监听器 100ms 去抖把同步内容吞掉）。</li>
+     * </ul>
+     *
+     * <p>药丸点下去的粘贴走 {@code InputConnection.commitContent()}（IME 插入富内容
+     * 的正道，会自动把读权限授给编辑器），目标 App 不支持时 Toast 提示。
+     */
+    public void applySyncedFile(Uri uri, String mime, String name) {
+        if (uri == null) return;
+        addClipboardImage(name); // 进图片历史 ⇒ Lua 剪贴板面板的缩略图区能看到
+        showClipboardFileSuggestion(uri, mime, name);
+        try {
+            if (manager != null) {
+                ClipData clip = new ClipData(
+                        new ClipDescription(name, new String[]{mime}),
+                        new ClipData.Item(uri));
+                manager.setPrimaryClip(clip);
+                grantUriToEditor(uri);
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "applySyncedFile: " + e);
+        }
+    }
+
+    /** 把 FileProvider URI 的读权限授给当前编辑器（让它自己的粘贴菜单能读）。 */
+    private void grantUriToEditor(Uri uri) {
+        try {
+            EditorInfo ei = getCurrentInputEditorInfo();
+            String pkg = ei != null ? ei.packageName : null;
+            if (pkg != null) {
+                grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                Log.i(TAG, "grantUriToEditor: " + pkg);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "grantUriToEditor: " + e);
+        }
+    }
+
+    /** 工具栏药丸显示图片剪贴板（同步拉下来 / 本地复制图片都走这里）。 */
+    public void showClipboardFileSuggestion(Uri uri, String mime, String name) {
+        if (mRootInputView == null) return;
+        mRootInputView.showClipboardFileSuggestion(uri, mime, name);
     }
 
     private void showToolbarView(boolean b) {

@@ -247,6 +247,12 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
         mToolbarView.showClipboardSuggestion(text);
     }
 
+    /** ★ 2026-10-22：图片剪贴板（同步/本地复制）显示到工具栏上。 */
+    public void showClipboardFileSuggestion(android.net.Uri uri, String mime, String name) {
+        if (mToolbarView == null) return;
+        mToolbarView.showClipboardFileSuggestion(uri, mime, name);
+    }
+
     /** ★ 2026-10-12：收起工具栏上的剪贴板建议条。 */
     public void dismissClipboardSuggestion() {
         mPendingClipSuggestion = null;

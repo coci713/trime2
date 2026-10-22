@@ -87,6 +87,9 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
     private TextView mClipText;
     /** 完整内容（显示时截断到 42 字，粘贴时上屏完整内容）。 */
     private String mClipContent;
+    /** ★ 2026-10-22 图片剪贴板：URI + MIME（点药丸 = commitContent 插进编辑器）。 */
+    private android.net.Uri mClipUri;
+    private String mClipMime;
     private boolean mClipShowing;
     private final Handler mClipHandler = new Handler(Looper.getMainLooper());
     private final Runnable mClipTimeout = new Runnable() {
@@ -681,7 +684,28 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         if (!mClipShowing) return;
         mClipShowing = false;
         mClipContent = null;
+        mClipUri = null;
+        mClipMime = null;
         applyClipState();
+    }
+
+    /**
+     * ★ 2026-10-22：显示图片剪贴板药丸（同步拉下来的图片 / 本地复制的图片）。
+     *
+     * <p>文字形态的预览是内容本身，图片没有可显示的短文本，就用「[图片] 文件名」。
+     * 点药丸 = {@link #commitClipboardSuggestion()} 里的 commitContent 分支。
+     */
+    public void showClipboardFileSuggestion(android.net.Uri uri, String mime, String name) {
+        if (mClipBar == null || mClipText == null || uri == null) return;
+        String label = "[图片] " + (name == null || name.isEmpty() ? "clipboard" : name);
+        mClipUri = uri;
+        mClipMime = mime;
+        mClipContent = null; // 明确这不是文本，别走 commitText 分支
+        mClipText.setText(label);
+        mClipShowing = true;
+        applyClipState();
+        mClipHandler.removeCallbacks(mClipTimeout);
+        mClipHandler.postDelayed(mClipTimeout, CLIP_TIMEOUT_MS);
     }
 
     public boolean isClipboardSuggestionShowing() {
@@ -748,6 +772,11 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
      * 所以这里补一个 Toast 回执，让「确实粘贴了」可见。
      */
     private void commitClipboardSuggestion() {
+        // ★ 2026-10-22 图片优先：走 commitContent（IME 插富内容的正道）
+        if (mClipUri != null) {
+            commitClipboardFile();
+            return;
+        }
         String content = mClipContent;
         if (TextUtils.isEmpty(content)) {
             dismissClipboardSuggestion();
@@ -757,6 +786,27 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         dismissClipboardSuggestion();
         String brief = clipPreview(content);
         mTrime.sendMsg("已粘贴：" + (brief.length() > 12 ? brief.substring(0, 12) + "…" : brief));
+    }
+
+    /**
+     * 把图片插进当前编辑器。
+     *
+     * <p>逻辑已收到 {@link TrimeService#commitImageToEditor}（药丸和 Lua 面板点图共用），
+     * 这里只负责Toast 回执。返回 false = 目标 App 没声明 {@code contentMimeTypes}
+     * （很多国产 App 没声明），提示用户用 App 自己的「长按 → 粘贴」
+     * （URI 读权限在 {@link TrimeService#applySyncedFile} 时已经授过）。
+     */
+    private void commitClipboardFile() {
+        final android.net.Uri uri = mClipUri;
+        final String mime = mClipMime;
+        dismissClipboardSuggestion();
+        if (uri == null || mTrime == null) return;
+        boolean done = mTrime.commitImageToEditor(uri, mime);
+        if (done) {
+            mTrime.sendMsg("已插入图片");
+        } else {
+            mTrime.sendMsg("当前应用不支持插入图片，可长按输入框→粘贴");
+        }
     }
 
     @Override

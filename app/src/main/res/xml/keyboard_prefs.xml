@@ -41,33 +41,6 @@
             android:title="长按重复时振动" />
     </PreferenceCategory>
 
-    <PreferenceCategory android:title="动效">
-
-        <SwitchPreference
-            android:defaultValue="true"
-            android:key="key_press_glow"
-            android:summary="按住按键时四周泛出一圈柔光（对标百度输入法），松开淡出"
-            android:title="按下光晕" />
-
-        <SwitchPreference
-            android:defaultValue="true"
-            android:key="key_press_ripple"
-            android:summary="按下时像石头丢进水里：从触点炸开两圈涟漪，自动扩散消失"
-            android:title="按下涟漪" />
-
-        <SwitchPreference
-            android:defaultValue="false"
-            android:key="key_press_bounce"
-            android:summary="按下轻微缩小、松手带一点过冲弹回。⚠️ 实测百度并无此效果（它只出气泡+光晕），故默认关闭"
-            android:title="按键回弹" />
-
-        <SwitchPreference
-            android:defaultValue="false"
-            android:key="keyboard_switch_anim"
-            android:summary="切换键盘时新键盘从下方轻滑入。⚠️ 实测百度切换几乎瞬时（无过渡帧），故默认关闭"
-            android:title="键盘切换上浮" />
-    </PreferenceCategory>
-
     <PreferenceCategory android:title="手势与延时">
 
         <SwitchPreference
@@ -181,6 +154,48 @@
             android:key="ai_extra_params"
             android:summary="可选。JSON 字符串，如 {&quot;temperature&quot;:0.3}"
             android:title="扩展参数" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="剪贴板同步（SyncClipboard）">
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="clip_sync_enabled"
+            android:summary="与 SyncClipboard 服务器双向同步纯文本：电脑复制 → 手机自动进剪贴板；手机复制 → 自动上传。服务器需支持 WebDAV（官方服务器 / NextCloud / AList 均可）"
+            android:title="启用剪贴板同步" />
+
+        <EditTextPreference
+            android:key="clip_sync_url"
+            android:title="服务器地址"
+            android:summary="如 http://192.168.1.50:5033（只填 ip:port 会自动补 http://）"
+            android:dialogTitle="服务器地址" />
+
+        <EditTextPreference
+            android:key="clip_sync_user"
+            android:title="用户名"
+            android:summary="服务器未设认证可留空"
+            android:dialogTitle="用户名" />
+
+        <EditTextPreference
+            android:inputType="textPassword"
+            android:key="clip_sync_password"
+            android:title="密码"
+            android:summary="保存在本机应用数据里"
+            android:dialogTitle="密码" />
+
+        <SeekBarPreference
+            android:defaultValue="5000"
+            android:key="clip_sync_interval"
+            android:max="60000"
+            android:min="1000"
+            android:title="轮询间隔（毫秒）"
+            app:showSeekBarValue="false"
+            android:summary="多久查一次服务器有没有新内容：1000~60000ms。越小越即时，越费电" />
+
+        <Preference
+            android:key="clip_sync_now"
+            android:title="立即同步一次"
+            android:summary="马上拉一次服务器（不用等下一轮），结果看 logcat Tag=ClipSync" />
     </PreferenceCategory>
 
     <PreferenceCategory android:title="物理键盘快捷键">

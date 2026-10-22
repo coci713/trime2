@@ -899,6 +899,13 @@ public class RootInputView extends FrameLayout {
         }
     }
 
+    /** ★ 2026-10-22：图片剪贴板（同步拉下来 / 本地复制图片）显示到工具栏上。 */
+    public void showClipboardFileSuggestion(android.net.Uri uri, String mime, String name) {
+        if (mCandidateView != null) {
+            mCandidateView.showClipboardFileSuggestion(uri, mime, name);
+        }
+    }
+
     /** ★ 2026-10-12：收起工具栏上的剪贴板建议条。 */
     public void dismissClipboardSuggestion() {
         if (mCandidateView != null) {
