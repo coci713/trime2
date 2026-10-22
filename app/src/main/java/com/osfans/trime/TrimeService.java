@@ -130,6 +130,8 @@ public class TrimeService extends InputMethodService {
      * 面板（scripts/clip.lua）读它来画缩略图区。
      */
     private ArrayList<String> mClipboardImages;
+    /** 图片历史条数上限（超出淘汰最老的，并删掉对应文件）。 */
+    private static final int IMAGE_HISTORY_MAX = 20;
     private ClipboardManager manager;
     private ClipboardManager.OnPrimaryClipChangedListener mOnPrimaryClipChangedListener;
     private int mClipboardSize = 300;
@@ -1989,8 +1991,25 @@ public class TrimeService extends InputMethodService {
         if (mClipboardImages == null) loadClipboardImages();
         if (mClipboardImages.contains(fileName)) mClipboardImages.remove(fileName);
         mClipboardImages.add(0, fileName);
-        for (int i = mClipboardImages.size() - 1; i >= 20; i--) mClipboardImages.remove(i);
+        // ★ 2026-10-22 超出上限的老条目连文件一起删：只移出列表不删盘的话，
+        //   sync 目录会随「PC 每次复制同一张图都换个时间戳文件名」无限涨。
+        ArrayList<String> evicted = new ArrayList<>();
+        for (int i = mClipboardImages.size() - 1; i >= IMAGE_HISTORY_MAX; i--) {
+            evicted.add(mClipboardImages.remove(i));
+        }
         JsonUtil.save(new File(Config.getDataDir(), "clipboard_images.json"), mClipboardImages);
+        for (String name : evicted) deleteSyncedFile(name);
+    }
+
+    /** 删 sync 目录下的一个文件（图片历史淘汰/用户删除共用）。 */
+    private void deleteSyncedFile(String name) {
+        if (TextUtils.isEmpty(name)) return;
+        try {
+            File f = new File(new File(getExternalFilesDir(null), "sync"), name);
+            if (f.exists() && !f.delete()) Log.w(TAG, "deleteSyncedFile: 删文件失败 " + f);
+        } catch (Exception e) {
+            Log.w(TAG, "deleteSyncedFile: " + e);
+        }
     }
 
     /** 删一条图片历史（同时删文件，省得 sync 目录无限涨）。 */
@@ -1999,12 +2018,7 @@ public class TrimeService extends InputMethodService {
         if (i < 0 || i >= mClipboardImages.size()) return;
         String name = mClipboardImages.remove(i);
         JsonUtil.save(new File(Config.getDataDir(), "clipboard_images.json"), mClipboardImages);
-        try {
-            File f = new File(new File(getExternalFilesDir(null), "sync"), name);
-            if (f.exists() && !f.delete()) Log.w(TAG, "removeClipboardImage: 删文件失败 " + f);
-        } catch (Exception e) {
-            Log.w(TAG, "removeClipboardImage: " + e);
-        }
+        deleteSyncedFile(name);
     }
 
     /**

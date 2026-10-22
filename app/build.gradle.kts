@@ -42,8 +42,10 @@ android {
         applicationId = "com.nirenr.trime"
         minSdk = 21
         targetSdk = 35
+        // ★ 2026-10-22 合并上游 0.8.4：版本名跟进上游，versionCode 保留本分支更高的 91
+        //   （本地已发到 91，上游 0.8.4 是 84；取 91 才能覆盖安装不降级）
         versionCode = 91
-        versionName = "0.8.3"
+        versionName = "0.8.4"
 
         multiDexEnabled = true
         buildConfigField("String", "BUILDER", "\"${project.builder}\"")

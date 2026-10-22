@@ -44,6 +44,7 @@ import com.osfans.trime.speech.Recognizer;
 import com.osfans.trime.speech.RecognizerListener;
 import com.osfans.trime.speech.VivoRecognizer;
 import com.osfans.trime.theme.ThemeManager;
+import com.osfans.trime.util.AudioRecorderHelper;
 import com.osfans.trime.util.Function;
 import com.osfans.trime.core.Rime;
 
@@ -66,7 +67,11 @@ class Speech implements RecognitionListener, RecognizerListener {
     public static final String config = "config";
 
     private final SoundPool mSoundPool;
+    /** 引擎无关的识别器接口（豆包 / vivo 都实现它）。 */
     private Recognizer vSpeech;
+    /** ★ 2026-10-22 上游 0.8.4：主题 {@code asr_config} 配了自定义 ASR 服务器时走它（优先于内置引擎）。 */
+    private final AiClient mAsrClient;
+    private AudioRecorderHelper mAudioRecorderHelper;
     private int mSoundCancel;
     private int mSoundError;
     private int mSoundStart;
@@ -92,7 +97,12 @@ class Speech implements RecognitionListener, RecognizerListener {
         // ★ 2026-10-19：语音引擎选项已从设置里移除（只剩豆包），默认值同步改 doubao。
         //   vivo/system 分支代码保留作后路：手工把 pref 写成对应值仍可用。
         String[] name = Function.getPref(context).getString("recognition_service", "doubao").split("/");
-        if (name.length == 1) {
+        // ★ 2026-10-22 上游 0.8.4：主题 asr_config 配了自定义 ASR 服务器 ⇒ 用它（录音+HTTP 识别），
+        //   没配才走内置引擎（豆包/vivo/系统）。默认仍是 doubao，不受影响。
+        mAsrClient = ThemeManager.getAsrClient();
+        if (mAsrClient != null) {
+            mAudioRecorderHelper = new AudioRecorderHelper();
+        } else if (name.length == 1) {
             if (name[0].equals("vivo")) {
                 vSpeech = new VivoRecognizer(context, this);
             } else if (name[0].equals("doubao")) {
@@ -134,6 +144,7 @@ class Speech implements RecognitionListener, RecognizerListener {
         mSoundStart = mSoundPool.load(context, R.raw.speech_recognition_start, 1);
         mSoundSuccess = mSoundPool.load(context, R.raw.speech_recognition_success, 1);
         mSoundEnd = mSoundPool.load(context, R.raw.speech_speech_end, 1);
+
     }
 
 
@@ -177,7 +188,7 @@ class Speech implements RecognitionListener, RecognizerListener {
 
 
     public void start() {
-        if (speech == null && vSpeech == null) {
+        if (speech == null && vSpeech == null && mAsrClient == null) {
             alert("未正确设置识别引擎");
             playSound(mSoundError);
             return;
@@ -192,6 +203,8 @@ class Speech implements RecognitionListener, RecognizerListener {
             case STATE_START:
             case STATE_READY:
             case STATE_END:
+                if (mAudioRecorderHelper != null)
+                    mAudioRecorderHelper.stopRecord(); // 自定义 ASR：丢弃上一段，开新会话
                 if (vSpeech != null) vSpeech.cancel();
                 if (speech != null) speech.cancel();
                 showPartial("");
@@ -203,7 +216,10 @@ class Speech implements RecognitionListener, RecognizerListener {
     }
 
     private void startListening() {
-        if (vSpeech != null) {
+        if (mAudioRecorderHelper != null) {
+            mAudioRecorderHelper.startRecord();
+            setState(STATE_BEGIN);   // ★ 走 setState：ASR 路径也要让语音键变红（上游直接赋值不刷新 UI）
+        } else if (vSpeech != null) {
             vSpeech.startInputting();
             setState(STATE_START);
         } else if (speech != null) {
@@ -224,6 +240,10 @@ class Speech implements RecognitionListener, RecognizerListener {
         setState(STATE_CANCEL);
         vibrate();
         showPartial("");
+        // ★ 2026-10-22：自定义 ASR 路径也要把录音停掉（上游漏了 ⇒ 取消后麦克风一直录、
+        //   ByteArrayOutputStream 无限涨）
+        if (mAudioRecorderHelper != null)
+            mAudioRecorderHelper.stopRecord();
         if (vSpeech != null)
             vSpeech.cancel();
         if (speech != null)
@@ -233,6 +253,49 @@ class Speech implements RecognitionListener, RecognizerListener {
     public void stop() {
         Log.i(TAG, "stop");
         vibrate();
+        if (mAudioRecorderHelper != null) {
+            setState(STATE_END);
+            playSound(mSoundEnd);
+            byte[] bs = mAudioRecorderHelper.stopRecord();
+            // ★ 2026-10-22 去掉上游的调试落盘（LuaUtil.save(.../a.wav)）：每次说完都在主线程
+            //   写几百 KB，既卡顿又往 rime 数据目录扔垃圾文件，识别流程完全不需要它。
+            mAsrClient.recognizeAudio(bs, new AiClient.AiCallback() {
+                @Override
+                public void onSuccess(String result) {
+                    Log.w(TAG, "onSuccess: " + result);
+                    playSound(mSoundSuccess);
+                    setState(STATE_DONE);
+                    TrimeService trime = TrimeService.getInstance();
+                    if (trime == null) return;
+                    boolean s2t2 = Function.getPref(context).getBoolean("voice_input_s2t", false);
+                    boolean s2t = !Rime.getRimeOption("simplification");
+                    if (result != null) {
+                        if (s2t2) {
+                            if (s2t)
+                                result = OpenCCDictManager.convertLine(result, "s2t.json");
+                            else
+                                result = OpenCCDictManager.convertLine(result, "t2s.json");
+                        }
+                        Object ret = ThemeManager.callFunction("onSpeechResults", result);
+                        if (ret != null) {
+                            if (ret.equals(Boolean.FALSE))
+                                return;
+                            if (ret instanceof String)
+                                result = ret.toString();
+                        }
+                        trime.commitText(result, false); // 同内置引擎：语音整句不进词组词流
+                    }
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    Log.w(TAG, "onFailure: " + e.getMessage());
+                    setState(STATE_ERROR);
+                    playSound(mSoundError);
+                }
+            });
+            return;
+        }
         if (vSpeech != null)
             vSpeech.stop();
         if (speech != null)
@@ -248,6 +311,9 @@ class Speech implements RecognitionListener, RecognizerListener {
             speech.destroy();
         if (vSpeech != null)
             vSpeech.destroy();
+        // ★ 2026-10-22 自定义 ASR 路径：释放 AudioRecord，否则麦克风句柄跟着 IME 一直占着
+        if (mAudioRecorderHelper != null)
+            mAudioRecorderHelper.release();
         vSpeech = null;
         speech = null;
     }
@@ -325,7 +391,7 @@ class Speech implements RecognitionListener, RecognizerListener {
                         result = OpenCCDictManager.convertLine(result, "t2s.json");
                 }
                 Object ret = ThemeManager.callFunction("onSpeechResults", result);
-                if(ret!=null){
+                if (ret != null) {
                     if (ret.equals(Boolean.FALSE))
                         return;
                     if (ret instanceof String)
@@ -469,20 +535,20 @@ class Speech implements RecognitionListener, RecognizerListener {
         boolean s2t2 = Function.getPref(context).getBoolean("voice_input_s2t", false);
         boolean s2t = !Rime.getRimeOption("simplification");
         if (result != null) {
-                if (s2t2) {
-                    if (s2t)
-                        result = OpenCCDictManager.convertLine(result, "s2t.json");
-                    else
-                        result = OpenCCDictManager.convertLine(result, "t2s.json");
-                }
-                Object ret = ThemeManager.callFunction("onSpeechResults", result);
-                if(ret!=null){
-                    if (ret.equals(Boolean.FALSE))
-                        return;
-                    if (ret instanceof String)
-                        result = ret.toString();
-                }
-                trime.commitText(result, false); // ★ 2026-10-19：语音整句提交不进词组词流（否则整句里的词组会乱报）
+            if (s2t2) {
+                if (s2t)
+                    result = OpenCCDictManager.convertLine(result, "s2t.json");
+                else
+                    result = OpenCCDictManager.convertLine(result, "t2s.json");
+            }
+            Object ret = ThemeManager.callFunction("onSpeechResults", result);
+            if (ret != null) {
+                if (ret.equals(Boolean.FALSE))
+                    return;
+                if (ret instanceof String)
+                    result = ret.toString();
+            }
+            trime.commitText(result, false); // ★ 2026-10-19：语音整句提交不进词组词流（否则整句里的词组会乱报）
         }
     }
 

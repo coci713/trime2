@@ -367,6 +367,27 @@ public final class ClipSyncManager {
      * 文件名沿用服务器的 {@code dataName}（{@code Image_xxxx.png} 这种）。
      */
     private void applyRemoteFile(byte[] data, String dataName, String type) {
+        // ★ 2026-10-22 落盘放在 IO 线程（这里本来就是 poll 的线程），只有「塞剪贴板」才回主线程：
+        //   一次最多 10MB 的写盘放主线程会明显卡键盘。
+        File f;
+        try {
+            File dir = new File(appContext.getExternalFilesDir(null), SYNC_DIR);
+            if (!dir.exists() && !dir.mkdirs()) {
+                Log.w(TAG, "applyRemoteFile: 建目录失败 " + dir);
+                return;
+            }
+            f = new File(dir, dataName);
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+            try {
+                fos.write(data);
+            } finally {
+                fos.close();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "applyRemoteFile: 写文件失败 " + e);
+            return;
+        }
+        final File file = f;
         main.post(() -> {
             TrimeService svc = TrimeService.getInstance();
             if (svc == null) {
@@ -374,20 +395,8 @@ public final class ClipSyncManager {
                 return;
             }
             try {
-                File dir = new File(svc.getExternalFilesDir(null), SYNC_DIR);
-                if (!dir.exists() && !dir.mkdirs()) {
-                    Log.w(TAG, "applyRemoteFile: 建目录失败 " + dir);
-                    return;
-                }
-                File f = new File(dir, dataName);
-                java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
-                try {
-                    fos.write(data);
-                } finally {
-                    fos.close();
-                }
                 Uri uri = android.content.FileProvider.getUriForFile(
-                        svc, svc.getPackageName() + ".fileprovider", f);
+                        svc, svc.getPackageName() + ".fileprovider", file);
                 String mime = mimeFromName(dataName);
                 Log.i(TAG, "applyRemoteFile: uri=" + uri);
                 svc.applySyncedFile(uri, mime, dataName);
