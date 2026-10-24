@@ -84,6 +84,15 @@ class Speech implements RecognitionListener, RecognizerListener {
     private String TAG = "Speech";
     private Context context;
     private int state = STATE_CANCEL;
+
+    // ★★ 2026-10-24 语音「实时上屏」
+    //   true（默认）= 识别中的文字作为 composing 直接写进输入框（带下划线），
+    //                 修正版到了整体覆盖，收尾时定稿 —— 用户在输入框里就能看到字。
+    //   false        = 老行为：中间结果只画在键盘上方的预编辑浮条里，整段说完才一次性上屏。
+    //   可用 pref voice_inline_composing=false 关掉（个别输入框对 composing 支持差时）。
+    private final boolean mInline;
+    /** inline 模式下输入框里当前 composing 的内容（用于取消/出错时判断要不要清）。 */
+    private String mLastVoiceText = "";
     public static final int STATE_DONE = -1;
     public static final int STATE_ERROR = -2;
     public static final int STATE_READY = 0;
@@ -94,6 +103,8 @@ class Speech implements RecognitionListener, RecognizerListener {
 
     public Speech(TrimeService context) {
         this.context = context;
+        // ★ 2026-10-24：语音文字直接写进输入框（而不是键盘上方的浮条）。默认开，可关。
+        mInline = Function.getPref(context).getBoolean("voice_inline_composing", true);
         // ★ 2026-10-19：语音引擎选项已从设置里移除（只剩豆包），默认值同步改 doubao。
         //   vivo/system 分支代码保留作后路：手工把 pref 写成对应值仍可用。
         String[] name = Function.getPref(context).getString("recognition_service", "doubao").split("/");
@@ -207,7 +218,20 @@ class Speech implements RecognitionListener, RecognizerListener {
                     mAudioRecorderHelper.stopRecord(); // 自定义 ASR：丢弃上一段，开新会话
                 if (vSpeech != null) vSpeech.cancel();
                 if (speech != null) speech.cancel();
-                showPartial("");
+                if (mInline) {
+                    // ★ 2026-10-24：已识别的字已经实时写在输入框里了 ⇒ 定稿保留，
+                    //   再开新会话接着往下写。这同时解决豆包 60s 硬上限的问题：
+                    //   快到点时再点一下语音键，前面说的内容不会丢。
+                    TrimeService t = TrimeService.getInstance();
+                    if (t != null) {
+                        if (mLastVoiceText != null && !mLastVoiceText.isEmpty())
+                            t.finishVoiceComposing();
+                        t.setComposingText("");
+                    }
+                    mLastVoiceText = "";
+                } else {
+                    showPartial("");
+                }
                 startListening();
                 return;
             default:
@@ -216,6 +240,12 @@ class Speech implements RecognitionListener, RecognizerListener {
     }
 
     private void startListening() {
+        if (mInline) {
+            // 语音的 composing 与 Rime 的预编辑是两套状态：用户刚打了拼音没选字就点语音时，
+            // 先把拼音提交上屏，否则两边会互相覆盖。
+            TrimeService t = TrimeService.getInstance();
+            if (t != null) t.flushRimeComposition();
+        }
         if (mAudioRecorderHelper != null) {
             mAudioRecorderHelper.startRecord();
             setState(STATE_BEGIN);   // ★ 走 setState：ASR 路径也要让语音键变红（上游直接赋值不刷新 UI）
@@ -239,6 +269,8 @@ class Speech implements RecognitionListener, RecognizerListener {
         playSound(mSoundCancel);
         setState(STATE_CANCEL);
         vibrate();
+        // ★ 2026-10-24：inline 模式下 showPartial("") 会把输入框里的 composing 清掉，
+        //   正是「取消 = 这段不要了」的语义。
         showPartial("");
         // ★ 2026-10-22：自定义 ASR 路径也要把录音停掉（上游漏了 ⇒ 取消后麦克风一直录、
         //   ByteArrayOutputStream 无限涨）
@@ -484,10 +516,30 @@ class Speech implements RecognitionListener, RecognizerListener {
         });
     }
 
+    /**
+     * ★★ 2026-10-24：中间/最终识别结果的显示。
+     * <p>
+     * inline 模式（默认）：直接把文本作为 composing 写进**输入框**（带下划线）。
+     * 服务端晚到的修正版再调一次本方法整体覆盖即可 —— composing 是可替换区域，
+     * 不存在「首版已经 commit 出去、修正版只能追加」的重复上屏问题。
+     * <p>
+     * 老模式：只画在键盘上方的预编辑浮条里，等整段识别完再一次性 commitText。
+     */
     private void showPartial(String text) {
         TrimeService trime = TrimeService.getInstance();
-        if (trime != null)
-            trime.setComposingText(text == null ? "" : text);
+        if (trime == null) return;
+        String t = text == null ? "" : text;
+        if (mInline) {
+            mLastVoiceText = t;
+            if (t.isEmpty())
+                trime.clearVoiceComposing();   // 空 = 清掉输入框里的 composing
+            else
+                trime.setVoiceComposingText(t);
+            // 输入框里已经有字了，浮条再显示一份只会重复 ⇒ 顺手清掉
+            trime.setComposingText("");
+        } else {
+            trime.setComposingText(t);
+        }
     }
 
     @Override
@@ -529,7 +581,9 @@ class Speech implements RecognitionListener, RecognizerListener {
         // 会话仍活跃（豆包长会话：用户按住不放连续说，VAD 分段逐段出字）⇒ 保持「正在听」红，
         // 别一出字就回灰；只有整段结束（松手/取消）才 STATE_DONE 回灰。
         setState(vSpeech != null && vSpeech.isActive() ? STATE_BEGIN : STATE_DONE);
-        showPartial("");
+        // ★ 2026-10-24：inline 模式下**绝不能**在这里清空 —— 输入框里的 composing
+        //   就是这次要定稿的正文，清掉等于把用户说的话删了。
+        if (!mInline) showPartial("");
         TrimeService trime = TrimeService.getInstance();
         if (trime == null) return;
         boolean s2t2 = Function.getPref(context).getBoolean("voice_input_s2t", false);
@@ -543,19 +597,59 @@ class Speech implements RecognitionListener, RecognizerListener {
             }
             Object ret = ThemeManager.callFunction("onSpeechResults", result);
             if (ret != null) {
-                if (ret.equals(Boolean.FALSE))
+                if (ret.equals(Boolean.FALSE)) {
+                    // 主题主动吞掉这次结果：inline 模式下仍要把输入框里的 composing 定稿，
+                    // 否则下划线会一直挂着。
+                    if (mInline) {
+                        trime.finishVoiceComposing();
+                        mLastVoiceText = "";
+                    }
                     return;
+                }
                 if (ret instanceof String)
                     result = ret.toString();
             }
-            trime.commitText(result, false); // ★ 2026-10-19：语音整句提交不进词组词流（否则整句里的词组会乱报）
+            if (mInline) {
+                // 输入框里已经有这次识别的 composing 文本（含服务端修正版）。
+                // 这里再写一次是为了覆盖「简繁转换 / 主题 onSpeechResults 改写」后的结果，
+                // 然后定稿（下划线消失）——**不能再 commitText**，否则同一段文字会上屏两遍。
+                String finalText = result;
+                // 兜底：DoubaoRecognizer 的收尾是按「已提交过的前缀」算增量的，
+                // 极端情况下（restart 复用实例且新会话文本以旧文本开头）只会回增量。
+                // 这时以输入框里已有的全文为准，别把已经显示的字截掉。
+                if (mLastVoiceText != null && !mLastVoiceText.isEmpty()
+                        && !mLastVoiceText.equals(finalText) && mLastVoiceText.endsWith(finalText))
+                    finalText = mLastVoiceText;
+                trime.setVoiceComposingText(finalText);
+                trime.finishVoiceComposing();
+                mLastVoiceText = "";
+            } else {
+                trime.commitText(result, false); // ★ 2026-10-19：语音整句提交不进词组词流（否则整句里的词组会乱报）
+            }
+        } else if (mInline) {
+            trime.finishVoiceComposing();
+            mLastVoiceText = "";
         }
     }
 
     @Override
     public void onError(String msg) {
         setState(STATE_ERROR);
-        showPartial("");
+        if (mInline) {
+            // 已经识别出来的字留在输入框里（用户已经看见了，突然消失更困惑）；
+            // 一个字都还没出来时才做清理，免得留个空 composing 挂着。
+            TrimeService trime = TrimeService.getInstance();
+            if (trime != null) {
+                if (mLastVoiceText != null && !mLastVoiceText.isEmpty())
+                    trime.finishVoiceComposing();
+                else
+                    trime.clearVoiceComposing();
+                trime.setComposingText("");
+            }
+            mLastVoiceText = "";
+        } else {
+            showPartial("");
+        }
         alert(msg);
         playSound(mSoundError);
     }

@@ -163,6 +163,10 @@ public class TrimeService extends InputMethodService {
         sInstance = this;
         ThemeManager.setTheme(Config.getTheme());
         mRootInputView = new RootInputView(this);
+        // ★★ 2026-10-22：InputView 在 RootInputView 构造里就把键盘载进来了（那时
+        //   getRootInputView() 还是 null，InputView.syncRootKeyboardHeight() 会跳过），
+        //   所以这里补一次：让「键盘文件自己声明的总高」（如 26 键 200dp）在首次显示就生效。
+        mRootInputView.applyKeyboardHeight();
         LuaUtil.rmDir(new File(Config.getDataDir()), "LOCK");
         mRime = new Rime(new Runnable() {
             @Override
@@ -1307,6 +1311,58 @@ public class TrimeService extends InputMethodService {
 
     public void setComposingText(String s) {
         mRootInputView.setComposingText(s);
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // ★★ 2026-10-24 语音「实时上屏」：识别中的文字直接写进输入框
+    //
+    //   旧做法：中间结果只画在键盘上方的预编辑浮条（mPreedit）里，等整段识别完
+    //   才 commitText 一次性进输入框 ⇒ 用户说话时输入框是空的，得抬头看键盘上方。
+    //
+    //   现在：把识别文本作为 **InputConnection 的 composing 文本** 写进输入框
+    //   （就是打字时那种带下划线的未定稿状态）。好处有两个：
+    //     ① 字直接出现在该出现的地方，不用盯着键盘；
+    //     ② 服务端晚 1.4~2.2s 到的「修正版」直接 setComposingText 整体覆盖即可，
+    //        不像 commitText 那样需要先删掉旧的再写新的 —— 结构上不可能重复上屏。
+    //   会话收尾时 finishVoiceComposing() 定稿（下划线消失）。
+    // ═══════════════════════════════════════════════════════════════
+
+    /** 语音实时上屏：把识别中的文本作为 composing 写进输入框（带下划线，可被后续修正版整体替换）。 */
+    public void setVoiceComposingText(CharSequence text) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return;
+        ic.setComposingText(text == null ? "" : text, 1);
+    }
+
+    /** 语音定稿：把输入框里的 composing 转成正式文本（去掉下划线）。 */
+    public void finishVoiceComposing() {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic != null) ic.finishComposingText();
+    }
+
+    /** 语音取消：把输入框里的 composing 整个删掉（连同已显示的字）。 */
+    public void clearVoiceComposing() {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return;
+        // setComposingText("") 在标准实现里会清空 composing 区；个别输入框不会，
+        // 再补一次 finishComposingText 收尾（此时 composing 已空，等于无操作）。
+        ic.setComposingText("", 1);
+        ic.finishComposingText();
+    }
+
+    /**
+     * 语音开始前收尾 Rime 的预编辑：用户刚打了拼音没选字就点语音时，
+     * 先把拼音提交上屏，否则 Rime 内部组合状态与语音的 composing 会互相打架。
+     */
+    public void flushRimeComposition() {
+        try {
+            if (mRime == null) return;
+            if (!isComposing()) return;
+            String t = mRime.getComposingText();
+            mRime.clearComposition();
+            if (!TextUtils.isEmpty(t)) commitText(t, false);
+        } catch (Throwable ignore) {
+        }
     }
 
     public void setCloudText(String s) {

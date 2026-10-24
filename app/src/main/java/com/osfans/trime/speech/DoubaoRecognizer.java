@@ -115,6 +115,15 @@ public class DoubaoRecognizer implements Recognizer {
     // 到齐）由 flushPendingFinal() **只提交最新版一次**，结构上不可能重复。
     private String mCommitted = null;
     private String mPendingFinal = null;
+    // ★★ 2026-10-24 分段累积（修「说两段话只留下最后一段」）：
+    //   豆包是按 **VAD 分段**返回结果的 —— 每段 final 只含该段文字，不是整场累积。
+    //   原来 mPendingFinal 直接被每段覆盖 ⇒ 长口述里前面的段落全丢。
+    //   （以前只在键盘上方浮条预览、且一次性提交最后一段，用户看不到所以没暴露；
+    //     改成实时上屏后立刻显现。）
+    //   mSegDone = 已封存的段落（拼接后的完整前缀）；mCurSeg = 当前正在识别的这一段。
+    //   mPendingFinal 恒等于 mSegDone + mCurSeg，即「这一场语音到目前为止的全部文字」。
+    private String mSegDone = "";
+    private String mCurSeg = null;
     private boolean mCancelled = false; // cancel() 置位：不提交 pending 结果
     private boolean mFinishSent = false;
     // ★ 2026-10-19：会话代际。每次 startInputting() 自增；旧会话的后台线程在
@@ -213,6 +222,8 @@ public class DoubaoRecognizer implements Recognizer {
             mLastPartial = null;
             mCommitted = null;
             mPendingFinal = null;
+            mSegDone = "";
+            mCurSeg = null;
             mCancelled = false;
             mFinishSent = false;
             mTaskStarted = false;
@@ -825,6 +836,57 @@ public class DoubaoRecognizer implements Recognizer {
         }
     }
 
+    /**
+     * 两段识别文本是否属于同一个 VAD 分段（同段 = 首版/修正版，应当替换；否则是新的一段，应当追加）。
+     * <p>
+     * 踩过的坑：一开始用「公共前缀」判断，结果实测翻车 —— 服务端首版是
+     * {@code "号码现在搞一下他是不是…"}（无标点），修正版是
+     * {@code "好嘛，现在搞一下它是不是…"}（加标点 + 开头两个字都改了），
+     * 公共前缀是 **0** ⇒ 被判成两段 ⇒ 整段话在输入框里上屏了两遍。
+     * <p>
+     * 现在改成：去标点后先看前缀关系（最省事也最准），不行再算 2-gram Jaccard 相似度。
+     * 阈值 0.6 是拿实测数据标定的：
+     * <pre>
+     *   首版 vs 修正版（同一段，实测重复上屏的那句）  0.667 → 同段 ✓
+     *   「我想买一个手机。」vs「我想买一个电脑。」     0.500 → 新段 ✓（阈值低于 0.5 就会把这段吞掉）
+     *   「今天天气不错。」vs「我们出去走走吧。」       0.000 → 新段 ✓
+     * </pre>
+     */
+    private static boolean sameSegment(String a, String b) {
+        if (a == null || b == null) return true;
+        String x = onlyWordChars(a), y = onlyWordChars(b);
+        int lx = x.length(), ly = y.length();
+        if (lx == 0 || ly == 0) return true;
+        if (x.startsWith(y) || y.startsWith(x)) return true;
+        // 太短（"好。""嗯。"）时 2-gram 只有一两个，相似度没意义 ⇒ 只有前缀关系才算同段
+        if (Math.min(lx, ly) < 6) return false;
+        return bigramSimilarity(x, y) >= 0.6;
+    }
+
+    /** 只保留文字/数字，去掉中英文标点与空格（标点是首版和修正版之间最大的噪声）。 */
+    private static String onlyWordChars(String s) {
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isLetterOrDigit(c)) sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    private static double bigramSimilarity(String a, String b) {
+        java.util.HashSet<String> sa = bigrams(a), sb = bigrams(b);
+        if (sa.isEmpty() || sb.isEmpty()) return 0;
+        int inter = 0;
+        for (String s : sa) if (sb.contains(s)) inter++;
+        return (double) inter / (sa.size() + sb.size() - inter);
+    }
+
+    private static java.util.HashSet<String> bigrams(String s) {
+        java.util.HashSet<String> set = new java.util.HashSet<>();
+        for (int i = 0; i + 1 < s.length(); i++) set.add(s.substring(i, i + 2));
+        return set;
+    }
+
     private void parseResult(String payloadJson) {
         try {
             JSONObject jo = new JSONObject(payloadJson);
@@ -858,11 +920,18 @@ public class DoubaoRecognizer implements Recognizer {
                 // 只在「连续相同 final 帧」时才判重（见下面 interim 分支）。
                 if (finalText.equals(mLastFinal)) return; // 同一 final 重复帧，跳过
                 mLastFinal = finalText;
-                mPendingFinal = finalText; // 只更新 pending，不提交（见类内注释）
+                // ★ 2026-10-24：判断这个 final 属于「当前段」还是「新的一段」。
+                //   同段 = 首版/修正版/同一句的延长（互为前缀）；否则服务端已经开了新段
+                //   （上一段没经过 interim 就结束了，例如用户停顿时 VAD 直接收段）。
+                if (mCurSeg != null && !sameSegment(mCurSeg, finalText)) {
+                    mSegDone = mSegDone + mCurSeg;
+                }
+                mCurSeg = finalText;
+                mPendingFinal = mSegDone + mCurSeg; // 这一场语音到目前为止的**全部**文字
                 mGotFinal = true;
                 mLastFinalAt = System.currentTimeMillis(); // 收尾时等修正版用（只认 final）
-                // 实时预览：显示在预编辑区，用户看得到；上屏由 finishSession() 统一提交
-                final String t = finalText;
+                // 实时预览：显示在预编辑区/输入框，用户看得到；上屏由 finishSession() 统一提交
+                final String t = mPendingFinal;
                 Log.i(TAG, "result final(pending): " + t);
                 post(() -> mListener.onPartial(t));
             } else if (lastInterim != null) {
@@ -871,9 +940,17 @@ public class DoubaoRecognizer implements Recognizer {
                 mLastActivityAt = System.currentTimeMillis();
                 // 新分段开始了：清空 final 判重记忆，允许与上一段相同的文本再次提交
                 mLastFinal = null;
-                if (lastInterim.equals(mLastPartial)) return;
+                // ★ 2026-10-24：interim 与当前段无前缀关系 ⇒ 用户已经开口说新的一段，
+                //   把当前段封存进 mSegDone（否则新段的文本会覆盖掉上一段）。
+                boolean newSeg = false;
+                if (mCurSeg != null && !sameSegment(mCurSeg, lastInterim)) {
+                    mSegDone = mSegDone + mCurSeg;
+                    mCurSeg = null;
+                    newSeg = true;
+                }
+                if (!newSeg && lastInterim.equals(mLastPartial)) return;
                 mLastPartial = lastInterim;
-                final String t = lastInterim;
+                final String t = mSegDone + lastInterim;
                 if (DEBUG_FRAME_LOG) Log.i(TAG, "result partial: " + t);
                 post(() -> mListener.onPartial(t));
             }
