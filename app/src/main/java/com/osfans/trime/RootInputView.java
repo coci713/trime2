@@ -991,6 +991,39 @@ public class RootInputView extends FrameLayout {
         return mInputView;
     }
 
+    /**
+     * ★★ 2026-10-22：按「当前键盘」重算键盘区 / 内容区高度并重排。
+     *
+     * <p>主题样式的 keyboard.height 对所有键盘一律生效，但 keyboards/*.lua 可以自己声明
+     * 总高（{@link ThemeManager#setKeyboardHeightDp}）—— 26 键只有 4 行，声明 200dp，
+     * 比 5 行的 40 键（250dp）矮一行。切换键盘后必须同步这里的 LayoutParams，
+     * 否则要么键区被拉高、要么底部空出一截。
+     *
+     * <p>幂等：高度没变化时只是 requestLayout，不会重建视图。
+     */
+    public void applyKeyboardHeight() {
+        if (mInputView == null || mCenterLayout == null) return;
+        int kh = ThemeManager.getKeyboardHeight();
+        ViewGroup.LayoutParams lp = mInputView.getLayoutParams();
+        boolean changed = false;
+        if (lp != null && lp.height != kh) {
+            lp.height = kh;
+            mInputView.setLayoutParams(lp);
+            changed = true;
+        }
+        int ch = ThemeManager.getContentHeight();
+        ViewGroup.LayoutParams clp = mCenterLayout.getLayoutParams();
+        if (clp != null && clp.height != ch) {
+            clp.height = ch;
+            mCenterLayout.setLayoutParams(clp);
+            changed = true;
+        }
+        if (changed) {
+            requestLayout();
+            Log.w("RootInputView", "applyKeyboardHeight: kb=" + kh + " content=" + ch);
+        }
+    }
+
     public CandidateView getCandidateView() {
         return mCandidateView;
     }

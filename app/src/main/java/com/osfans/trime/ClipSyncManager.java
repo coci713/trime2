@@ -30,7 +30,12 @@
 package com.osfans.trime;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -102,6 +107,53 @@ public final class ClipSyncManager {
      */
     private volatile String lastRemoteContentHash = "";
     private volatile boolean polling = false;
+    /**
+     * 连续失败次数（服务器不可达 / 超时 / 传输损坏）。
+     *
+     * <p>⚠️ 2026-10-23 加：原来失败也按固定间隔重排，而连接超时是 5 秒 ——
+     * 服务器不通时等于「5 秒超时 + 立刻再撞」，键盘开着的整段时间射频一直在被唤醒，
+     * 比正常轮询耗电大一个数量级且毫无意义。现在失败按 2 的幂退避，封顶 1 分钟。
+     */
+    private int failStreak = 0;
+    /** 失败退避上限：1 分钟。 */
+    private static final long MAX_BACKOFF_MS = 60_000L;
+    /** 连续不可达超过这么久 ⇒ 判定「已经不在这个局域网了」，彻底停掉轮询。 */
+    private static final long SUSPEND_AFTER_MS = 5 * 60_000L;
+    /** 第一次失败的时刻（0 = 当前没有失败链）。 */
+    private long failSinceMs = 0;
+    /** 已进入「暂停」状态：服务器长时间不可达，轮询完全停掉，等事件唤醒。 */
+    private volatile boolean suspended = false;
+    /** 键盘是否显示中（暂停时 polling 会被置 false，所以另记一个）。 */
+    private volatile boolean keyboardVisible = false;
+    /** 网络回调（见 registerNetworkWatch）。 */
+    private ConnectivityManager.NetworkCallback netCallback;
+    /** 上次因网络变化而触发的探测时刻，用于抑制网络抖动时的连环唤醒。 */
+    private long lastNetProbeMs = 0;
+    private static final long NET_PROBE_MIN_GAP_MS = 10_000L;
+    /**
+     * 当前网络的「指纹」（{@link Network#getNetworkHandle()}）。
+     *
+     * <p>⚠️ 为什么需要它：服务器只在**单位局域网**可达，而用户在家也连着 WiFi ——
+     * 也就是说「有网络」不等于「服务器可达」。如果键盘一弹出就复位退避，
+     * 在家打一晚上字就是反复撞 5 秒超时。所以只有**网络指纹变了**（换网）才复位退避，
+     * 同一个网络下键盘反复弹出只做廉价探活（见 {@link #probeThenResume}）。
+     */
+    private volatile String lastNetId = "";
+    /** 廉价探活（TCP connect）的时刻，键盘频繁弹出时 60 秒内最多探一次。 */
+    private long lastProbeMs = 0;
+    private static final long PROBE_MIN_GAP_MS = 60_000L;
+    /** 廉价探活的连接超时：服务器不在这个网段时，800ms 就能判死，不必等满 HTTP 的 5 秒。 */
+    private static final int PROBE_TIMEOUT_MS = 800;
+    /**
+     * 最近一次成功 / 失败的时刻与原因。
+     *
+     * <p>为什么要记：部分 ROM（本机 vivo）会把第三方应用的 logcat 全部滤掉，
+     * 只靠日志根本看不到「现在是在轮询、在退避、还是已暂停」。设置页「同步状态」
+     * 就是读这三个字段（见 {@link #getStatusText()}）。
+     */
+    private volatile long lastOkMs = 0;
+    private volatile long lastFailMs = 0;
+    private volatile String lastErr = "";
 
     private ClipSyncManager(Context app) {
         this.appContext = app;
@@ -111,6 +163,129 @@ public final class ClipSyncManager {
                 .writeTimeout(8, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
                 .build();
+        registerNetworkWatch();
+    }
+
+    /**
+     * 网络状态监听 —— 这是「回到局域网」的判定依据。
+     *
+     * <p>核心思路：**不去轮询猜「我还在不在家」，让系统在网络变化时叫醒我们。**
+     * 连上 WiFi / WiFi 掉线切移动数据 / 关掉飞行模式，系统都会回调 onAvailable；
+     * 收到就把退避和暂停状态清掉、立刻探一次。
+     *
+     * <p>这样「服务器长时间不可达就停掉轮询」才是安全的：停掉之后不靠定时器复活，
+     * 而是靠事件复活，回到局域网几乎立刻恢复（延迟 = 一次探测）。
+     *
+     * <p>代价：需要 ACCESS_NETWORK_STATE（普通权限，安装即授予，无弹窗）。
+     */
+    private void registerNetworkWatch() {
+        try {
+            final ConnectivityManager cm =
+                    (ConnectivityManager) appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            netCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    onNetworkChanged(network);
+                }
+                // onLost 故意不处理：网络消失时探测必然失败，纯浪费一次唤醒。
+                // 切到别的网络时系统会再发一次 onAvailable，够用了。
+            };
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(netCallback);
+            } else {
+                // API 21~23 没有 default 回调，退化成「任何带 INTERNET 能力的网络」，
+                // 同样只在网络出现时触发，行为一致。
+                NetworkRequest req = new NetworkRequest.Builder()
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .build();
+                cm.registerNetworkCallback(req, netCallback);
+            }
+            Log.i(TAG, "network watch registered");
+        } catch (Throwable t) {
+            Log.w(TAG, "network watch 注册失败: " + t);
+        }
+    }
+
+    /**
+     * 网络变了：清退避/暂停，键盘正显示就立刻探一次。
+     *
+     * <p>⚠️ 只有**网络指纹变了**才算「换了网」。同一网络重复回调（信号抖动）不复位，
+     * 否则退避会被打回原点，等于白退避。
+     *
+     * <p>为什么指纹判定是关键：服务器只在单位局域网可达，家里也连着 WiFi。
+     * 家→单位 会换 Network ⇒ 指纹变 ⇒ 立刻试；在家反复开关键盘 ⇒ 指纹不变 ⇒ 只走廉价探活。
+     */
+    private void onNetworkChanged(Network network) {
+        if (!KeyboardPrefs.clipSyncEnabled()) return;
+        String id = netId(network);
+        String prev = lastNetId;
+        lastNetId = id;
+        if (id.equals(prev)) return;   // 同一个网，不当作「换网」
+        long now = System.currentTimeMillis();
+        if (now - lastNetProbeMs < NET_PROBE_MIN_GAP_MS) return;
+        lastNetProbeMs = now;
+        boolean wasSuspended = suspended;
+        boolean wasFailing = failStreak > 0;
+        suspended = false;
+        failStreak = 0;
+        failSinceMs = 0;
+        lastProbeMs = 0;   // 换了网，允许键盘弹出时立刻再探
+        if (!keyboardVisible) {
+            Log.i(TAG, "换网(" + id + ")，键盘未显示，等弹出再试");
+            return;
+        }
+        Log.i(TAG, "换网(" + id + ")，立即重试"
+                + (wasSuspended ? "（从暂停恢复）" : wasFailing ? "（复位退避）" : ""));
+        polling = true;
+        main.removeCallbacks(pollTask);
+        main.postDelayed(pollTask, 300);
+    }
+
+    private static String netId(Network n) {
+        if (n == null) return "";
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) return String.valueOf(n.getNetworkHandle());
+        return n.toString();
+    }
+
+    /**
+     * 廉价探活：只做 TCP connect（{@link #PROBE_TIMEOUT_MS}），不发 HTTP。
+     *
+     * <p>在家时服务器不在这个网段，HTTP 要等满 5 秒连接超时；TCP 探活 800ms 就能判死，
+     * 差 6 倍。通了才恢复轮询（通不代表 HTTP 一定成功，但足够当「可以试了」的闸门）。
+     */
+    private boolean cheapProbe(String base) {
+        java.net.Socket s = new java.net.Socket();
+        try {
+            java.net.URL u = new java.net.URL(base);
+            int port = u.getPort() > 0 ? u.getPort() : ("https".equals(u.getProtocol()) ? 443 : 80);
+            s.connect(new java.net.InetSocketAddress(u.getHost(), port), PROBE_TIMEOUT_MS);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            try { s.close(); } catch (Throwable ignore) { }
+        }
+    }
+
+    /** IO 线程：探活通了就复位并恢复轮询；不通就保持暂停（等换网 / 手动同步）。 */
+    private void probeThenResume() {
+        String base = baseUrl();
+        if (base.isEmpty()) return;
+        boolean ok = cheapProbe(base);
+        if (!ok) {
+            Log.i(TAG, "探活不通，保持暂停（" + base + "）");
+            return;
+        }
+        Log.i(TAG, "探活通了，恢复轮询（" + base + "）");
+        main.post(() -> {
+            suspended = false;
+            failStreak = 0;
+            failSinceMs = 0;
+            polling = true;
+            main.removeCallbacks(pollTask);
+            main.postDelayed(pollTask, 200);
+        });
     }
 
     /** 在 IME Service / 设置页里调用（幂等，重复调用只保留第一个）。 */
@@ -126,6 +301,16 @@ public final class ClipSyncManager {
         ClipSyncManager m = sInstance;
         if (m == null) return;
         m.stopPolling();
+        if (m.netCallback != null) {
+            try {
+                ConnectivityManager cm =
+                        (ConnectivityManager) m.appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(m.netCallback);
+            } catch (Throwable ignore) {
+                // 没注册成功/已注销，忽略
+            }
+            m.netCallback = null;
+        }
         m.io.shutdownNow();
         sInstance = null;
     }
@@ -138,26 +323,71 @@ public final class ClipSyncManager {
     public static void startPolling() {
         ClipSyncManager m = sInstance;
         if (m == null || !KeyboardPrefs.clipSyncEnabled()) return;
-        if (m.polling) return;
-        m.polling = true;
-        m.main.removeCallbacks(m.pollTask);
-        m.main.postDelayed(m.pollTask, FIRST_POLL_DELAY_MS);
-        Log.i(TAG, "polling start, interval=" + KeyboardPrefs.clipSyncInterval() + "ms");
+        m.keyboardVisible = true;
+        boolean wasBad = m.suspended || m.failStreak > 0;
+        if (!wasBad) {
+            if (m.polling) return;
+            m.polling = true;
+            m.main.removeCallbacks(m.pollTask);
+            m.main.postDelayed(m.pollTask, FIRST_POLL_DELAY_MS);
+            Log.i(TAG, "polling start, interval=" + KeyboardPrefs.clipSyncInterval() + "ms");
+            return;
+        }
+        // ⚠️ 已知不可达（最常见就是「在家」：连着家里 WiFi，但服务器只在单位局域网）：
+        //    **不复位退避**，否则在家打一晚上字，每次开键盘都白撞 5 秒 HTTP 超时；
+        //    只做一次 800ms TCP 探活（60 秒内最多一次），通了才真正恢复轮询。
+        long now = System.currentTimeMillis();
+        if (now - m.lastProbeMs < PROBE_MIN_GAP_MS) return;
+        m.lastProbeMs = now;
+        m.io.execute(m::probeThenResume);
     }
 
     /** 键盘隐藏：停轮询省电。 */
     public static void stopPolling() {
         ClipSyncManager m = sInstance;
         if (m == null) return;
+        m.keyboardVisible = false;
         m.polling = false;
         m.main.removeCallbacks(m.pollTask);
     }
 
-    /** 立刻拉一次（设置页「立即同步」按钮用；不管 polling 状态）。 */
+    /** 立刻拉一次（设置页「立即同步」按钮用；不管 polling 状态，也清掉退避/暂停）。 */
     public static void syncNow() {
         ClipSyncManager m = sInstance;
         if (m == null) return;
+        m.suspended = false;
+        m.failStreak = 0;
+        m.failSinceMs = 0;
         m.io.execute(m::poll);
+    }
+
+    /**
+     * 设置页「同步状态」用：一行话说清现在在干什么。
+     *
+     * <p>为什么要有：部分 ROM（本机 vivo）会把第三方应用的 logcat 整个滤掉，
+     * 不看界面根本分不清「在轮询」「在退避」「已暂停」——而这三者的行为差异很大。
+     */
+    public static String getStatusText() {
+        ClipSyncManager m = sInstance;
+        if (m == null) return "未启动：先弹出一次键盘，或点下面的「立即同步一次」";
+        if (!KeyboardPrefs.clipSyncEnabled()) return "未启用";
+        if (m.baseUrl().isEmpty()) return "未配置服务器地址";
+        String ok = m.lastOkMs > 0 ? "，上次成功 " + hhmmss(m.lastOkMs) : "";
+        if (m.suspended) {
+            return "已暂停：服务器不可达（" + (m.lastErr.isEmpty() ? "连接超时" : m.lastErr)
+                    + "）。换到能访问的网络、或点「立即同步一次」即恢复";
+        }
+        if (m.failStreak > 0) {
+            return "重试中：连续失败 " + m.failStreak + " 次（" + m.lastErr + "）";
+        }
+        if (m.polling) {
+            return "运行中：每 " + (KeyboardPrefs.clipSyncInterval() / 1000f) + " 秒一轮" + ok;
+        }
+        return "待机（键盘收起时不同步）" + ok;
+    }
+
+    private static String hhmmss(long ms) {
+        return new SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(new Date(ms));
     }
 
     /**
@@ -177,8 +407,9 @@ public final class ClipSyncManager {
     // ══════════════════════════════════════════════════════════════════
 
     private void poll() {
-        Log.i(TAG, "poll enter: enabled=" + KeyboardPrefs.clipSyncEnabled()
-                + " url=[" + KeyboardPrefs.clipSyncUrl() + "] user=[" + KeyboardPrefs.clipSyncUser() + "]");
+        // 2026-10-23：原来每轮打 3 条 Log.i（还要读 4 次 pref 拼字符串），
+        // 5 秒一轮 ⇒ 一小时 2000+ 条日志纯属白烧。现在静默轮询，只在
+        // 「拉到新内容 / 出错 / 恢复」时说话（见下面的 Log.i / Log.w）。
         if (!KeyboardPrefs.clipSyncEnabled()) {
             Log.w(TAG, "poll: 未启用，停");
             stopPolling();
@@ -190,7 +421,6 @@ public final class ClipSyncManager {
             schedule();
             return;
         }
-        Log.i(TAG, "poll: GET " + base + "/SyncClipboard.json");
         try {
             Request req = new Request.Builder()
                     .url(base + "/SyncClipboard.json")
@@ -198,10 +428,9 @@ public final class ClipSyncManager {
                     .get()
                     .build();
             try (Response resp = client.newCall(req).execute()) {
-                Log.i(TAG, "poll: HTTP " + resp.code());
                 if (!resp.isSuccessful()) {
                     Log.w(TAG, "poll: HTTP " + resp.code() + " " + base);
-                    schedule();
+                    scheduleAfterFailure("HTTP " + resp.code());
                     return;
                 }
                 String body = resp.body().string();
@@ -212,12 +441,12 @@ public final class ClipSyncManager {
                 // 一律要求 hash（官方客户端"应尽量提供"，实际都会给）。
                 if (hash.isEmpty()) {
                     Log.w(TAG, "poll: profile 没有 hash，跳过");
-                    schedule();
+                    scheduleAfterFailure("profile 无 hash");
                     return;
                 }
-                // 命中「我刚推上去的」或「上次拉下来的」⇒ 无变化
+                // 命中「我刚推上去的」或「上次拉下来的」⇒ 无变化（正常一轮，复位退避）
                 if (hash.equals(lastPushedHash) || hash.equals(lastRemoteHash)) {
-                    schedule();
+                    scheduleOk();
                     return;
                 }
                 String type = o.optString("type");
@@ -228,7 +457,7 @@ public final class ClipSyncManager {
                         String dataName = o.optString("dataName");
                         text = download(base, dataName);
                         if (text == null) {
-                            schedule();
+                            scheduleAfterFailure("下载正文失败");
                             return;
                         }
                     } else {
@@ -252,7 +481,7 @@ public final class ClipSyncManager {
                     String dataName = o.optString("dataName");
                     byte[] data = downloadBytes(base, dataName);
                     if (data == null) {
-                        schedule();
+                        scheduleAfterFailure("下载文件失败");
                         return;
                     }
                     // 1) 字节完整性：transferDataHash = SHA256(文件字节)（协议要求校验）
@@ -262,7 +491,7 @@ public final class ClipSyncManager {
                         if (actual == null || !tdh.equalsIgnoreCase(actual)) {
                             Log.w(TAG, "poll: transferDataHash 校验失败，丢弃（remote=" + tdh
                                     + " actual=" + actual + "）");
-                            schedule();
+                            scheduleAfterFailure("传输校验失败");
                             return;
                         }
                     }
@@ -276,7 +505,9 @@ public final class ClipSyncManager {
                         }
                     }
                     if (data.length > MAX_FILE_BYTES) {
+                        // 记下 hash：否则每 5 秒把同一个超限文件重下一遍（10MB × 720 次/小时）
                         Log.w(TAG, "poll: 文件 " + data.length + " 字节超限，跳过");
+                        lastRemoteHash = hash;
                         schedule();
                         return;
                     }
@@ -292,8 +523,10 @@ public final class ClipSyncManager {
             }
         } catch (Exception e) {
             Log.w(TAG, "poll: " + e);
+            scheduleAfterFailure(e.getClass().getSimpleName());
+            return;
         }
-        schedule();
+        scheduleOk();
     }
 
     /** hasData=true 时把正文从 /file/{dataName} 取回来（按 UTF-8 文本解码）。 */
@@ -564,11 +797,55 @@ public final class ClipSyncManager {
     // ══════════════════════════════════════════════════════════════════
 
     private void schedule() {
+        schedule(KeyboardPrefs.clipSyncInterval());
+    }
+
+    private void schedule(long interval) {
         main.removeCallbacks(pollTask);
         if (!polling) return;
-        long interval = KeyboardPrefs.clipSyncInterval();
         if (interval < 1000) interval = 1000;
         main.postDelayed(pollTask, interval);
+    }
+
+    /** 一轮正常完成（含「无变化」）：复位失败链，按用户设定间隔继续。 */
+    private void scheduleOk() {
+        if (failStreak > 0) {
+            Log.i(TAG, "同步恢复（此前连续失败 " + failStreak + " 次）");
+            failStreak = 0;
+            failSinceMs = 0;
+        }
+        lastOkMs = System.currentTimeMillis();
+        lastErr = "";
+        suspended = false;
+        schedule();
+    }
+
+    /**
+     * 一轮失败：按 2 的幂退避；连续不可达满 {@link #SUSPEND_AFTER_MS}（5 分钟）就彻底停掉轮询。
+     *
+     * <p>为什么必须停：连接超时 5 秒 + 间隔 5 秒 = 一直在唤醒射频。用户服务器只在**单位局域网**可达，
+     * 在家（也连着 WiFi）时永远连不上，不停就是整晚白耗。
+     * 停掉之后不靠定时器复活，靠 {@link #onNetworkChanged}（换网，如到家/到单位）、
+     * 键盘重新弹出时的廉价探活（{@link #probeThenResume}）、或手动「立即同步」复活 —— 所以停了也不会回不来。
+     */
+    private void scheduleAfterFailure(String why) {
+        long now = System.currentTimeMillis();
+        if (failSinceMs == 0) failSinceMs = now;
+        failStreak++;
+        lastFailMs = now;
+        lastErr = why;
+        if (now - failSinceMs >= SUSPEND_AFTER_MS) {
+            suspended = true;
+            polling = false;
+            main.removeCallbacks(pollTask);
+            Log.w(TAG, "服务器连续不可达 " + ((now - failSinceMs) / 1000) + " 秒（" + failStreak
+                    + " 次），暂停轮询；等网络变化 / 键盘重开 / 手动同步再试");
+            return;
+        }
+        long base = Math.max(KeyboardPrefs.clipSyncInterval(), 1000);
+        long delay = Math.min(base << Math.min(failStreak - 1, 5), MAX_BACKOFF_MS);
+        Log.w(TAG, "同步失败第 " + failStreak + " 次，" + delay + "ms 后重试");
+        schedule(delay);
     }
 
     /** 归一化服务器地址：去尾斜杠、补 http://（用户常常只填 ip:port）。 */

@@ -140,6 +140,7 @@ public class ThemeManager {
     public static void setTheme(String name) {
         mStyle = null;
         clearSound();
+        clearKeyboardHeights();   // ★ 换主题 ⇒ 键盘文件全换，旧的"键盘级总高"声明作废
         Config.setTheme(name);
         mGlobals = JsePlatform.standardGlobals();
         mGlobals.finder = mResourceFinder;
@@ -232,7 +233,63 @@ public class ThemeManager {
         return (int) (getStyle().getStyle("candidate").getSize("height", mCandidateHeight) * Math.min(1, Config.getKeyboardHeightScale()));
     }
 
+    // ═══════════════════════════════════════════════════════════════
+    // ★★ 2026-10-22：**键盘级总高**（keyboards/*.lua 自己声明）
+    //
+    //   问题：键盘总高一直只由样式的 keyboard.height 决定（Q40 / 小鹤都是 250dp），
+    //        对 5 行的 40 键键盘正好，但 26 键只有 4 行 —— 按 250dp 铺会把每行
+    //        拉到 62.5dp，比 40 键的行（50dp）还高，整块键盘白白多占一截屏幕。
+    //
+    //   做法：键盘 lua 在自己的文件里声明一次（单位 dp）：
+    //       luajava.bindClass("com.osfans.trime.theme.ThemeManager")
+    //               .setKeyboardHeightDp("kb26", 200)
+    //     · 用**自己的键盘 id** 显式登记，不依赖"当前激活的是谁" —— 这样设置页的
+    //       KeyboardDialog 为了读 name 而临时执行这个 lua 时也不会误改别的键盘。
+    //     · 高度按 id 存在 map 里：切到 number/editor 这些没声明的键盘时自动回到
+    //       样式值，互不干扰；重复进入时（mViewCache 命中、lua 不再执行）也还在。
+    //     · 用户改「键盘高度」时（Config.getKeyboardHeightScale）同样缩放，口径一致。
+    // ═══════════════════════════════════════════════════════════════
+    private static final java.util.HashMap<String, Integer> mKbHeightPx = new java.util.HashMap<>();
+    private static String mActiveKbId = "";
+
+    /** 当前正在使用的键盘 id（InputView.setKeyboard 里设），getKeyboardHeight 据此查覆盖值。 */
+    public static void setActiveKeyboard(String id) {
+        mActiveKbId = id == null ? "" : id;
+    }
+
+    /**
+     * 登记某个键盘自己声明的总高。
+     *
+     * @param id 键盘 id（= keyboards/ 下的文件名，不含 .lua）
+     * @param dp 总高（dp）；&lt;= 0 表示撤销声明，回到样式值
+     */
+    public static void setKeyboardHeightDp(String id, double dp) {
+        if (id == null || id.isEmpty()) return;
+        if (dp <= 0) {
+            mKbHeightPx.remove(id);
+            return;
+        }
+        float density = LuaApplication.getInstance().getResources().getDisplayMetrics().density;
+        mKbHeightPx.put(id, (int) (dp * density));
+        Log.w("theme", "setKeyboardHeightDp: " + id + " = " + (int) (dp * density) + "px");
+    }
+
+    /** 主题切换后键盘文件全换了，旧的声明要清掉。 */
+    public static void clearKeyboardHeights() {
+        mKbHeightPx.clear();
+        mActiveKbId = "";
+    }
+
+    /** 当前键盘声明的总高（px，已含用户高度缩放）；0 = 没声明。 */
+    public static int getDeclaredKeyboardHeight() {
+        Integer px = mKbHeightPx.get(mActiveKbId);
+        if (px == null || px <= 0) return 0;
+        return (int) (px * Config.getKeyboardHeightScale());
+    }
+
     public static int getKeyboardHeight() {
+        int declared = getDeclaredKeyboardHeight();
+        if (declared > 0) return declared;
         return (int) (getStyle().getStyle("keyboard").getSize("height", mKeyboardHeight) * Config.getKeyboardHeightScale());
     }
 

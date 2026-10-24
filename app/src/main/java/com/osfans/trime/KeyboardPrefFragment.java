@@ -28,6 +28,28 @@ import androidx.preference.SwitchPreference;
 public class KeyboardPrefFragment extends PreferenceFragmentCompat
         implements SharedPreferences.OnSharedPreferenceChangeListener {
 
+    /**
+     * 「同步状态」每秒刷新一次。
+     *
+     * <p>不这么做就得靠 logcat，而本机 vivo ROM 会把第三方应用日志整个滤掉 ——
+     * 界面上这一行是唯一能看见「运行中 / 重试中 / 已暂停」的地方。
+     */
+    private final android.os.Handler mStatusHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable mStatusTick = new Runnable() {
+        @Override
+        public void run() {
+            refreshSyncStatus();
+            mStatusHandler.postDelayed(this, 1000);
+        }
+    };
+
+    private void refreshSyncStatus() {
+        Preference p = findPreference("clip_sync_status");
+        if (p == null) return;
+        p.setSummary(ClipSyncManager.getStatusText());
+    }
+
     @Override
     public void onCreatePreferences(@Nullable Bundle savedInstanceState, String rootKey) {
         setPreferencesFromResource(R.xml.keyboard_prefs, rootKey);
@@ -77,8 +99,9 @@ public class KeyboardPrefFragment extends PreferenceFragmentCompat
             now.setOnPreferenceClickListener(p -> {
                 ClipSyncManager.init(requireContext());
                 ClipSyncManager.syncNow();
+                refreshSyncStatus();
                 android.widget.Toast.makeText(requireContext(),
-                        "已触发同步，结果见 logcat Tag=ClipSync",
+                        "已触发同步，看上方「同步状态」",
                         android.widget.Toast.LENGTH_SHORT).show();
                 return true;
             });
@@ -151,6 +174,7 @@ public class KeyboardPrefFragment extends PreferenceFragmentCompat
         super.onResume();
         getPreferenceManager().getSharedPreferences()
                 .registerOnSharedPreferenceChangeListener(this);
+        mStatusHandler.post(mStatusTick);
     }
 
     @Override
@@ -158,6 +182,7 @@ public class KeyboardPrefFragment extends PreferenceFragmentCompat
         super.onPause();
         getPreferenceManager().getSharedPreferences()
                 .unregisterOnSharedPreferenceChangeListener(this);
+        mStatusHandler.removeCallbacks(mStatusTick);
     }
 
     @Override

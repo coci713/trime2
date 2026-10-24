@@ -65,6 +65,38 @@ public class InputView extends FrameLayout implements ResourceFinder {
         }
     }
 
+    /**
+     * ★★ 2026-10-22：把「键盘总高」的变化同步给上层容器。
+     *
+     * <p>InputView 自己的高度是 RootInputView 建视图时按 {@link ThemeManager#getKeyboardHeight()}
+     * 写死的（LayoutParams.height），切换到一个声明了不同总高的键盘（如 4 行的 26 键 = 200dp
+     * vs 5 行的 40 键 = 250dp）后必须重设，否则键区会被拉回原高、或者下方留出一条空白。
+     */
+    private void syncRootKeyboardHeight() {
+        TrimeService svc = TrimeService.getInstance();
+        if (svc == null) return;
+        RootInputView root = svc.getRootInputView();
+        if (root == null) return;   // RootInputView 构造期间（自己还没赋值）直接跳过
+        root.applyKeyboardHeight();
+    }
+
+    /**
+     * 反查：{@code mViewCache} 里跟这个 View 实例对应的**真实**键盘 id。
+     *
+     * <p>{@code ".default"} / {@code ".last"} 这类别名在 mViewCache 里指向的是同一个 View
+     * 实例，但「键盘声明的总高」是按真实 id（"kb26" / "number" …）登记的。
+     * 所以拿别名去查高度会落空 —— 这里按值反查一次，把别名还原成真实 id。
+     */
+    private String realKeyboardId(String alias, KeyboardView view) {
+        if (view == null) return alias;
+        for (java.util.Map.Entry<String, KeyboardView> e : mViewCache.entrySet()) {
+            String k = e.getKey();
+            if (k == null || k.startsWith(".")) continue;   // 跳过别名本身
+            if (e.getValue() == view) return k;
+        }
+        return alias;
+    }
+
     private void setKeyboardView(KeyboardView keyboardView) {
         if (keyboardView.equals(mKeyboardView))
             return;
@@ -102,6 +134,8 @@ public class InputView extends FrameLayout implements ResourceFinder {
                     })
                     .start();
         }
+        // ★★ 2026-10-22：键盘自己声明了不同总高（如 26 键 200dp）时，同步上层容器高度
+        syncRootKeyboardHeight();
     }
 
     private void setKeyboardView(View keyboardView) {
@@ -128,6 +162,8 @@ public class InputView extends FrameLayout implements ResourceFinder {
                     })
                     .start();
         }
+        // ★★ 2026-10-22：键盘自己声明了不同总高（如 26 键 200dp）时，同步上层容器高度
+        syncRootKeyboardHeight();
     }
 
     /**
@@ -157,6 +193,17 @@ public class InputView extends FrameLayout implements ResourceFinder {
         mCurrentSchemaId = id;
         id = getKeyboardId(id);
         Log.w("TAG", "setKeyboard:e " + id);
+        // ★★ 2026-10-22：先登记"当前是哪个键盘"，ThemeManager.getKeyboardHeight() 才能
+        //   查到该键盘自己声明的总高（keyboards/*.lua 里的 setKeyboardHeightDp）。
+        //   必须在 loadfilex 之前 —— kb26.lua 结尾那段会在 chunk 执行期间就 new
+        //   RowKeyboardView，构造函数里立刻要读 getKeyboardHeight()。
+        //   ⚠️ getKeyboardId 可能把 id 解析成别名 ".default"（数字键盘的「返回」键就是
+        //      select = ".default"），而高度是按**真实键盘 id** 登记的 —— 别名查不到会
+        //      退回样式高度，表现为「从数字键盘回来时键盘没缩回去、底部空一截」。
+        //      所以这里反查 mViewCache，把别名换成它实际指向的那个 id。
+        KeyboardView cachedView = mViewCache.get(id);
+        ThemeManager.setActiveKeyboard(
+                cachedView != null ? realKeyboardId(id, cachedView) : id);
         // 获取或创建 KeyboardView
         KeyboardView targetView = mViewCache.get(id);
         if (targetView == null) {

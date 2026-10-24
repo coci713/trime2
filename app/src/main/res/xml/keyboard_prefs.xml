@@ -158,6 +158,12 @@
 
     <PreferenceCategory android:title="剪贴板同步（SyncClipboard）">
 
+        <Preference
+            android:key="clip_sync_status"
+            android:selectable="false"
+            android:summary="—"
+            android:title="同步状态" />
+
         <SwitchPreference
             android:defaultValue="false"
             android:key="clip_sync_enabled"
@@ -195,7 +201,7 @@
         <Preference
             android:key="clip_sync_now"
             android:title="立即同步一次"
-            android:summary="马上拉一次服务器（不用等下一轮），结果看 logcat Tag=ClipSync" />
+            android:summary="马上拉一次服务器（不用等下一轮），结果看上方「同步状态」" />
     </PreferenceCategory>
 
     <PreferenceCategory android:title="物理键盘快捷键">
