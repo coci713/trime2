@@ -103,10 +103,6 @@ public class DoubaoRecognizer implements Recognizer {
     private boolean mSessionFinished = false;
     private boolean mTaskFinished = false;
     private boolean mGotFinal = false; // 已收到最终识别文本（AsrResponse is_final / stream_asr_finish）
-    // 会话内去重：服务端按二遍/三遍识别流程会把同一句 final 重发多次（实测同句连发 4 次），
-    // 每次回调 onResult 都会 commit 上屏 → 屏幕出现多遍。同文本只回调第一次。
-    private String mLastFinal = null;
-    private String mLastPartial = null;
     // ★ 2026-10-19 重写提交策略（旧 500ms 合并方案会导致重复上屏）：
     // 服务端二遍/三遍修正版常在首版 final 之后 ~1.4s 才到（实测），旧方案先用
     // 500ms 定时器把首版提交上屏，修正版到达时已提交的文本撤不回 ⇒ 整句重复。
@@ -115,15 +111,19 @@ public class DoubaoRecognizer implements Recognizer {
     // 到齐）由 flushPendingFinal() **只提交最新版一次**，结构上不可能重复。
     private String mCommitted = null;
     private String mPendingFinal = null;
-    // ★★ 2026-10-24 分段累积（修「说两段话只留下最后一段」）：
-    //   豆包是按 **VAD 分段**返回结果的 —— 每段 final 只含该段文字，不是整场累积。
-    //   原来 mPendingFinal 直接被每段覆盖 ⇒ 长口述里前面的段落全丢。
-    //   （以前只在键盘上方浮条预览、且一次性提交最后一段，用户看不到所以没暴露；
-    //     改成实时上屏后立刻显现。）
-    //   mSegDone = 已封存的段落（拼接后的完整前缀）；mCurSeg = 当前正在识别的这一段。
-    //   mPendingFinal 恒等于 mSegDone + mCurSeg，即「这一场语音到目前为止的全部文字」。
-    private String mSegDone = "";
-    private String mCurSeg = null;
+    // ★★ 2026-10-24 分段累积（修「说两段话只留下最后一段」+「首版/修正版重复上屏」）。
+    //   豆包是按 **VAD 分段**返回结果的，而且每个 result 都带
+    //   start_time / end_time（音频秒数）—— **段边界是服务端显式标注的**。
+    //   10-24 之前那两版一直在用「文本相似度猜是不是同一段」（公共前缀 / 2-gram
+    //   Jaccard / 重叠系数），反复翻车，本质就是在猜一个本来就有答案的东西。
+    //
+    //   实测（45 帧真实数据）服务端每帧都会额外给一条「start 最早 + end 最晚」的
+    //   **整场累积文本**，它连段间的标点都处理好了（自己拼会丢掉段尾的「？」），
+    //   所以有累积结果就直接用它。mSegs 只是「万一某帧没带累积结果」时的兜底：
+    //   以「段起始毫秒」为键存每段文本，按时间顺序拼起来就是整场文字。
+    private final java.util.TreeMap<Long, String> mSegs = new java.util.TreeMap<>();
+    /** 上一次已经推给 UI 的整场文本（抑制重复帧的无谓刷新）。 */
+    private String mLastTotal = null;
     private boolean mCancelled = false; // cancel() 置位：不提交 pending 结果
     private boolean mFinishSent = false;
     // ★ 2026-10-19：会话代际。每次 startInputting() 自增；旧会话的后台线程在
@@ -218,12 +218,10 @@ public class DoubaoRecognizer implements Recognizer {
             //   mTaskStarted/mSessionStarted/mSessionFinished/mTaskFinished/mGotFinal
             //   都是实例字段且从不复位 ⇒ 第二次会话的 FinishSession 直接不发
             //   （mFinishSent=true），waitFlag 又秒过，表现就是「第二次语音没反应」。
-            mLastFinal = null; // 新会话重置去重记录（跨会话说同一句话应正常上屏）
-            mLastPartial = null;
+            mLastTotal = null; // 新会话重置去重记录（跨会话说同一句话应正常上屏）
             mCommitted = null;
             mPendingFinal = null;
-            mSegDone = "";
-            mCurSeg = null;
+            mSegs.clear();
             mCancelled = false;
             mFinishSent = false;
             mTaskStarted = false;
@@ -259,12 +257,18 @@ public class DoubaoRecognizer implements Recognizer {
             while (mRunning && !mStopped && !mSessionFinished && !mCancelled
                     && System.currentTimeMillis() < deadline) {
                 Thread.sleep(100);
-                // ★ 末次结果后静默 3s 自动收尾：用户停嘴即结束（final **或** interim
+                // ★ 末次结果后静默自动收尾：用户停嘴即结束（final **或** interim
                 //   到达都会刷新计时，中途换气不会误判），不必等到服务端 60s 上限。
                 //   结束后 onEnd → 图标回灰，再点即新会话。
-                if (mGotFinal && mLastActivityAt > 0
-                        && System.currentTimeMillis() - mLastActivityAt > FINAL_IDLE_MS) {
-                    Log.i(TAG, "idle after final result, finishing session");
+                //   ★ 2026-10-24：mGotFinal 现在只在服务端真出「定稿帧」
+                //   （is_interim=false / is_vad_finished）时才置位 —— 之前把
+                //   stream_asr_finish 也算成 final，而它几乎每帧都是 true，
+                //   于是「说到一半停 3 秒」就会被判成说完了、会话被掐断。
+                //   代价是万一服务端始终不出定稿帧就只剩 60s 兜底，
+                //   所以没拿到定稿帧时把静默阈值放宽一倍。
+                long idleMs = System.currentTimeMillis() - mLastActivityAt;
+                if (mLastActivityAt > 0 && idleMs > (mGotFinal ? FINAL_IDLE_MS : FINAL_IDLE_MS * 2)) {
+                    Log.i(TAG, "idle " + idleMs + "ms after result (final=" + mGotFinal + "), finishing session");
                     break;
                 }
             }
@@ -837,126 +841,107 @@ public class DoubaoRecognizer implements Recognizer {
     }
 
     /**
-     * 两段识别文本是否属于同一个 VAD 分段（同段 = 首版/修正版，应当替换；否则是新的一段，应当追加）。
+     * 解析一帧 ASR 结果，更新「这一场语音到目前为止的全部文字」。
      * <p>
-     * 踩过的坑：一开始用「公共前缀」判断，结果实测翻车 —— 服务端首版是
-     * {@code "号码现在搞一下他是不是…"}（无标点），修正版是
-     * {@code "好嘛，现在搞一下它是不是…"}（加标点 + 开头两个字都改了），
-     * 公共前缀是 **0** ⇒ 被判成两段 ⇒ 整段话在输入框里上屏了两遍。
-     * <p>
-     * 现在改成：去标点后先看前缀关系（最省事也最准），不行再算 2-gram Jaccard 相似度。
-     * 阈值 0.6 是拿实测数据标定的：
+     * 关键点：豆包服务端在每个 result 里都给了 {@code start_time}/{@code end_time}
+     * （音频秒数），<b>段边界是显式标注的</b>，根本不需要靠文本相似度去猜
+     * （10-24 之前那两版一直用公共前缀 / 2-gram Jaccard 猜「是不是同一段」，反复翻车）。
+     * 实测一帧长这样：
      * <pre>
-     *   首版 vs 修正版（同一段，实测重复上屏的那句）  0.667 → 同段 ✓
-     *   「我想买一个手机。」vs「我想买一个电脑。」     0.500 → 新段 ✓（阈值低于 0.5 就会把这段吞掉）
-     *   「今天天气不错。」vs「我们出去走走吧。」       0.000 → 新段 ✓
+     *   (st=0.000, et=6.722) "好，我现在说一句，我看。看一下它识别…"   ← 整场累积（跨段）
+     *   (st=0.000, et=2.422) "好，我现在说一句，我看。"                 ← 第 1 段
+     *   (st=2.422, et=6.722) "看一下它识别…"                            ← 第 2 段
      * </pre>
+     * 判据：某条 result 的 end_time 越过了「本帧里比它更晚的段起点」⇒ 它是整场累积。
+     * 累积结果直接当整场文本用（段与段之间的标点它自己已经处理好了，自己拼会丢掉
+     * 段尾那个「？」）；其余 result 落到 mSegs 里，只作「某帧没带累积结果」时的兜底。
      */
-    private static boolean sameSegment(String a, String b) {
-        if (a == null || b == null) return true;
-        String x = onlyWordChars(a), y = onlyWordChars(b);
-        int lx = x.length(), ly = y.length();
-        if (lx == 0 || ly == 0) return true;
-        if (x.startsWith(y) || y.startsWith(x)) return true;
-        // 太短（"好。""嗯。"）时 2-gram 只有一两个，相似度没意义 ⇒ 只有前缀关系才算同段
-        if (Math.min(lx, ly) < 6) return false;
-        return bigramSimilarity(x, y) >= 0.6;
-    }
-
-    /** 只保留文字/数字，去掉中英文标点与空格（标点是首版和修正版之间最大的噪声）。 */
-    private static String onlyWordChars(String s) {
-        StringBuilder sb = new StringBuilder(s.length());
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (Character.isLetterOrDigit(c)) sb.append(c);
-        }
-        return sb.toString();
-    }
-
-    private static double bigramSimilarity(String a, String b) {
-        java.util.HashSet<String> sa = bigrams(a), sb = bigrams(b);
-        if (sa.isEmpty() || sb.isEmpty()) return 0;
-        int inter = 0;
-        for (String s : sa) if (sb.contains(s)) inter++;
-        return (double) inter / (sa.size() + sb.size() - inter);
-    }
-
-    private static java.util.HashSet<String> bigrams(String s) {
-        java.util.HashSet<String> set = new java.util.HashSet<>();
-        for (int i = 0; i + 1 < s.length(); i++) set.add(s.substring(i, i + 2));
-        return set;
-    }
-
     private void parseResult(String payloadJson) {
         try {
             JSONObject jo = new JSONObject(payloadJson);
             org.json.JSONArray results = jo.optJSONArray("results");
             if (results == null || results.length() == 0) return;
-            // 一帧可能带多个 result（如中间/最终版本并存）：遍历全部，
-            // 优先取 final（is_interim=false 或 vad/stream 标记），否则取最后一个 interim。
-            String lastInterim = null;
-            String finalText = null;
-            for (int k = 0; k < results.length(); k++) {
-                JSONObject r0 = results.getJSONObject(k);
+
+            final int n = results.length();
+            final long[] st = new long[n];
+            final long[] et = new long[n];
+            final String[] txt = new String[n];
+            final boolean[] ok = new boolean[n];
+            boolean anyFinal = false;
+            long minStart = Long.MAX_VALUE, maxEnd = Long.MIN_VALUE;
+            for (int k = 0; k < n; k++) {
+                JSONObject r0 = results.optJSONObject(k);
+                if (r0 == null) continue;
                 String text = r0.optString("text", "");
                 if (text.isEmpty()) continue;
-                boolean isInterim = r0.optBoolean("is_interim", true);
-                boolean vadFinished = r0.optBoolean("is_vad_finished", false);
-                boolean streamFinish = r0.optBoolean("stream_asr_finish", false);
-                boolean isFinal = !isInterim || vadFinished || streamFinish;
-                if (isFinal) {
-                    finalText = text;
-                } else {
-                    lastInterim = text;
+                if (!r0.has("start_time") || !r0.has("end_time")) continue; // 空帧/无时间戳
+                st[k] = Math.round(r0.optDouble("start_time", 0d) * 1000d);
+                et[k] = Math.round(r0.optDouble("end_time", 0d) * 1000d);
+                txt[k] = text;
+                ok[k] = true;
+                if (st[k] < minStart) minStart = st[k];
+                if (et[k] > maxEnd) maxEnd = et[k];
+                // ⚠️ 只认 is_interim / is_vad_finished 判「这条是最终版」。
+                //    实测 stream_asr_finish 在**绝大多数 interim 帧上也是 true**
+                //    （那是流级标志，不是单条结果的定稿标记），拿它判 final
+                //    会把每一帧都当成 final。
+                if (!r0.optBoolean("is_interim", true) || r0.optBoolean("is_vad_finished", false)) {
+                    anyFinal = true;
                 }
             }
-            if (finalText != null) {
-                // 任何结果帧都算「还在说」（重复 final 帧也要刷新，否则修正版连发期间
-                // 计时不前进，容易在服务端仍在出结果时被本地判成静默）
-                mLastActivityAt = System.currentTimeMillis();
-                // 同一 final 的重复帧（服务端二遍/三遍重发，实测同句连发 4 次）跳过。
-                // 但用户在一场会话里故意重复同一句话（"你好。你好。"）应正常上屏：
-                // 只要过程中有过 interim（= 新分段开始了）就清空记忆，
-                // 只在「连续相同 final 帧」时才判重（见下面 interim 分支）。
-                if (finalText.equals(mLastFinal)) return; // 同一 final 重复帧，跳过
-                mLastFinal = finalText;
-                // ★ 2026-10-24：判断这个 final 属于「当前段」还是「新的一段」。
-                //   同段 = 首版/修正版/同一句的延长（互为前缀）；否则服务端已经开了新段
-                //   （上一段没经过 interim 就结束了，例如用户停顿时 VAD 直接收段）。
-                if (mCurSeg != null && !sameSegment(mCurSeg, finalText)) {
-                    mSegDone = mSegDone + mCurSeg;
+            if (minStart == Long.MAX_VALUE) return; // 本帧没有任何可用结果
+
+            // 1) 整场累积文本 = 「起点最早 + 终点最晚」的那条（可能有多条，取最长的）
+            String cumulative = null;
+            for (int k = 0; k < n; k++) {
+                if (!ok[k] || st[k] != minStart || et[k] != maxEnd) continue;
+                if (cumulative == null || txt[k].length() > cumulative.length()) cumulative = txt[k];
+            }
+            // 2) 其余结果按「段起始毫秒」入库，作为兜底。
+            //    跨段的那条（end 越过下一个段起点）不能当某一段写进去，
+            //    否则兜底拼接会把后面的段重复拼一遍。
+            for (int k = 0; k < n; k++) {
+                if (!ok[k]) continue;
+                if (st[k] == minStart && et[k] == maxEnd) continue;
+                long next = Long.MAX_VALUE;
+                for (int j = 0; j < n; j++) {
+                    if (ok[j] && st[j] > st[k] && st[j] < next) next = st[j];
                 }
-                mCurSeg = finalText;
-                mPendingFinal = mSegDone + mCurSeg; // 这一场语音到目前为止的**全部**文字
+                if (next != Long.MAX_VALUE && et[k] > next) continue; // 还是累积结果
+                String old = mSegs.get(st[k]);
+                if (old == null || txt[k].length() >= old.length()) mSegs.put(st[k], txt[k]);
+            }
+
+            // 3) 整场文本：优先用服务端累积结果
+            String total = cumulative != null ? cumulative : buildSegs();
+            if (total == null || total.isEmpty()) return;
+
+            mLastActivityAt = System.currentTimeMillis(); // 任何结果帧都算「还在说」
+            if (anyFinal) {
                 mGotFinal = true;
-                mLastFinalAt = System.currentTimeMillis(); // 收尾时等修正版用（只认 final）
-                // 实时预览：显示在预编辑区/输入框，用户看得到；上屏由 finishSession() 统一提交
-                final String t = mPendingFinal;
-                Log.i(TAG, "result final(pending): " + t);
-                post(() -> mListener.onPartial(t));
-            } else if (lastInterim != null) {
-                // ★ 继续说话（interim）也刷新收尾计时：停顿后重新开口，计时立刻顺延，
-                //   不会因为「旧 final 的时间」到点被掐断。
-                mLastActivityAt = System.currentTimeMillis();
-                // 新分段开始了：清空 final 判重记忆，允许与上一段相同的文本再次提交
-                mLastFinal = null;
-                // ★ 2026-10-24：interim 与当前段无前缀关系 ⇒ 用户已经开口说新的一段，
-                //   把当前段封存进 mSegDone（否则新段的文本会覆盖掉上一段）。
-                boolean newSeg = false;
-                if (mCurSeg != null && !sameSegment(mCurSeg, lastInterim)) {
-                    mSegDone = mSegDone + mCurSeg;
-                    mCurSeg = null;
-                    newSeg = true;
-                }
-                if (!newSeg && lastInterim.equals(mLastPartial)) return;
-                mLastPartial = lastInterim;
-                final String t = mSegDone + lastInterim;
-                if (DEBUG_FRAME_LOG) Log.i(TAG, "result partial: " + t);
-                post(() -> mListener.onPartial(t));
+                mLastFinalAt = System.currentTimeMillis(); // 收尾时等修正版用
             }
+            mPendingFinal = total; // 会话中只做预览，上屏由 finishSession() 统一提交一次
+            // 同一份文本的重复帧（服务端二遍/三遍重发，实测同句连发 4 次）不刷 UI
+            if (!anyFinal && total.equals(mLastTotal)) return;
+            mLastTotal = total;
+            if (anyFinal) {
+                Log.i(TAG, "result final(pending): " + total);
+            } else if (DEBUG_FRAME_LOG) {
+                Log.i(TAG, "result partial: " + total);
+            }
+            post(() -> mListener.onPartial(total));
         } catch (Throwable e) {
             Log.w(TAG, "parse result fail: " + payloadJson);
         }
+    }
+
+    /** 把 mSegs 里各段文本按「段起始时间」拼成整场文字；没有内容时返回 null。 */
+    private String buildSegs() {
+        if (mSegs.isEmpty()) return null;
+        StringBuilder sb = new StringBuilder();
+        for (String s : mSegs.values()) sb.append(s);
+        return sb.toString();
     }
 
     /**

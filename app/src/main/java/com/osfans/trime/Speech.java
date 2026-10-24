@@ -103,7 +103,12 @@ class Speech implements RecognitionListener, RecognizerListener {
 
     public Speech(TrimeService context) {
         this.context = context;
-        // ★ 2026-10-24：语音文字直接写进输入框（而不是键盘上方的浮条）。默认开，可关。
+        // ★ 2026-10-24 恢复默认开启。
+        //   之前回退是因为「重复上屏」——但根因不在 composing 本身，而在**分段判错**：
+        //   当时靠文本相似度猜「这条是同一段的修正版还是新的一段」，猜错就整段重复。
+        //   现在 DoubaoRecognizer 改用服务端给的 start_time/end_time 显式分段，
+        //   整场文本恒为一条单调更新的字符串（见 parseResult），composing 只是被整体覆盖，
+        //   结构上不可能重复。豆包输入法本身就是边说边写进输入框，用户要的也是这个。
         mInline = Function.getPref(context).getBoolean("voice_inline_composing", true);
         // ★ 2026-10-19：语音引擎选项已从设置里移除（只剩豆包），默认值同步改 doubao。
         //   vivo/system 分支代码保留作后路：手工把 pref 写成对应值仍可用。
