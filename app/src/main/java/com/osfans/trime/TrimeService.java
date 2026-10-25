@@ -927,7 +927,9 @@ public class TrimeService extends InputMethodService {
         if (event[0] == RimeKey_VoidSymbol)
             return false;
         boolean ret = mRime.processKey(event[0], event[1]);
-        Log.w(TAG, "onRimeKey: " + ret);
+        // ★ 2026-10-25：这条日志以前是无条件的，release 包也执行 —— 每次按键一次 Log.w
+        //   （字符串拼接 + logd socket 写入），而且是**主线程同步路径**上的开销。
+        if (BuildConfig.DEBUG) Log.w(TAG, "onRimeKey: " + ret);
         //commitText();
         return ret;
     }
@@ -1043,7 +1045,13 @@ public class TrimeService extends InputMethodService {
     private int idx = 0;
 
     private void handleRimeMessage(RimeMessage<?> message) {
-        Log.w("rime", "handleRimeMessage:1 " + message.getClass() + ":" + message.getData());
+        // ★ 2026-10-25：这条以前也是无条件的，而且比上面那条更贵 ——
+        //   ① 每次按键会走 5 条消息（commit / composition / candidate / status），全部打一遍；
+        //   ② message.getData() 里是候选数组 / Context 对象，toString() 要拼一长串；
+        //   ③ 它跑在 Rime 线程，而**主线程正在 RimeDispatcher.submit().get() 上同步等它**
+        //      ⇒ 日志开销 100% 计进按键延迟。实测这是「按下去出字慢」的可观组成部分。
+        if (BuildConfig.DEBUG)
+            Log.w("rime", "handleRimeMessage:1 " + message.getClass() + ":" + message.getData());
         if (message instanceof RimeMessage.CommitTextMessage) {
             commitText(((RimeMessage.CommitTextMessage) message).data.getText(),
                     true, mRime.getLastRawInput());

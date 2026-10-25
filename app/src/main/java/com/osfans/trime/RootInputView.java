@@ -692,9 +692,14 @@ public class RootInputView extends FrameLayout {
     };
 
     public void updateCandidate() {
-        // 必须有延迟（如 10-20ms），才能在 Handler 队列中起到去重效果
+        // ★ 2026-10-25：原来是 postDelayed(..., 10)。
+        //   去重靠的是「removeCallbacks + 只留一个 Runnable」，**不依赖那 10ms 延迟** ——
+        //   post(0) 一样会把同一帧内的多次调用合并成一次（旧的被 remove 掉），
+        //   但那 10ms 是实打实加在每一次候选刷新上的固定延迟：
+        //   按一个键 → 引擎算完 → 再等 10ms 才 show ⇒ 60fps 下接近一整帧，肉眼就是「候选出得慢」。
+        //   去掉后语义完全不变，只是早 10ms 出字。
         mHandler.removeCallbacks(mUpdateCandidateRunnable);
-        mHandler.postDelayed(mUpdateCandidateRunnable, 10);
+        mHandler.post(mUpdateCandidateRunnable);
     }
 
     private final Runnable mFilterCandidateRunnable = () -> {

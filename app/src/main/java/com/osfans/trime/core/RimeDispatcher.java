@@ -30,13 +30,89 @@ public final class RimeDispatcher {
     private final ExecutorService executor = Executors.newFixedThreadPool(1);
 
     public <T> T submit(Callable<T> block) {
+        // release 包走这条干净路径（R8 会把下面的埋点当死代码删掉）
+        if (!com.osfans.trime.BuildConfig.DEBUG) {
+            try {
+                return executor.submit(block).get(2, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                e.printStackTrace();
+                return null;
+            }
+        }
+        // ★ 仅 debug：统计「调用线程同步等待 Rime」的耗时，用于分析按键跟手性。
+        //   结论（2026-10-25 实测）：主线程调用占 83%，平均 2.16ms / 峰值 14.95ms。
+        final long t0 = System.nanoTime();
+        final boolean onMain = isMainThread();
+        T result = null;
         try {
             //return block.call();
-            return executor.submit(block).get(2,TimeUnit.SECONDS);
+            result = executor.submit(block).get(2,TimeUnit.SECONDS);
         } catch (Exception e) {
             e.printStackTrace();
-           return null;
         }
+        perfRecord(System.nanoTime() - t0, onMain);
+        return result;
+    }
+
+    // ===== 临时埋点（分析用，测完删除） =====
+    private static final java.util.concurrent.atomic.AtomicLong sN = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong sSumNs = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong sMaxNs = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong sMainN = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong sMainSumNs = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong sMainMaxNs = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong sOver4 = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong sOver16 = new java.util.concurrent.atomic.AtomicLong();
+
+    private static boolean isMainThread() {
+        try {
+            return android.os.Looper.myLooper() == android.os.Looper.getMainLooper();
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private static void perfRecord(long ns, boolean onMain) {
+        try {
+            long n = sN.incrementAndGet();
+            sSumNs.addAndGet(ns);
+            bumpMax(sMaxNs, ns);
+            if (onMain) {
+                sMainN.incrementAndGet();
+                sMainSumNs.addAndGet(ns);
+                bumpMax(sMainMaxNs, ns);
+            }
+            if (ns >= 4_000_000L) sOver4.incrementAndGet();
+            if (ns >= 16_000_000L) sOver16.incrementAndGet();
+            if (n % 30 == 0) perfDump(n);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void bumpMax(java.util.concurrent.atomic.AtomicLong ref, long v) {
+        long prev;
+        do {
+            prev = ref.get();
+        } while (v > prev && !ref.compareAndSet(prev, v));
+    }
+
+    private static void perfDump(long n) {
+        long mn = sMainN.get();
+        long ms = sMainSumNs.get();
+        long all = sSumNs.get();
+        String line = String.format(java.util.Locale.US,
+                "RimePerf n=%d main=%d(%.0f%%) mainAvg=%.2fms mainMax=%.2fms | allAvg=%.2fms allMax=%.2fms | >=4ms:%d >=16ms:%d",
+                n, mn, n == 0 ? 0 : mn * 100.0 / n,
+                mn == 0 ? 0 : ms / 1e6 / mn, sMainMaxNs.get() / 1e6,
+                all / 1e6 / n, sMaxNs.get() / 1e6,
+                sOver4.get(), sOver16.get());
+        android.util.Log.w("RimePerf", line);
+        try {
+            java.io.File f = new java.io.File(
+                    com.androlua.LuaApplication.getInstance().getFilesDir(), "rimeperf.log");
+            java.io.FileWriter w = new java.io.FileWriter(f, true);
+            w.write(line + "\n");
+            w.close();
+        } catch (Throwable ignored) {}
     }
 
     // --- Interfaces ---
