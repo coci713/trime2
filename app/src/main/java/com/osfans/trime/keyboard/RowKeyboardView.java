@@ -66,7 +66,7 @@ public class RowKeyboardView extends KeyboardView implements View.OnClickListene
     private String mOneHand = "";          // "" / "left" / "right"
     private double mEffWidth;              // 键区有效宽度（px）
     private double mOffsetX;               // 键区左偏移（右手模式 > 0）
-    private final Drawable mKbBg;          // 主题键盘面板背景（退出单手时恢复）
+    private Drawable mKbBg;                // 主题键盘面板背景（退出单手时恢复）
     private final List<double[]> mGeoms = new ArrayList<>(); // 每键基准几何 {left,width,top,height}（未缩放 px）
     private OneHandHandle mOhSwitch;       // 空侧浮动把手：换手
 
@@ -79,6 +79,26 @@ public class RowKeyboardView extends KeyboardView implements View.OnClickListene
         applyPanelBg();
         loadRows();
         updateHandle();
+    }
+
+    /**
+     * ★★ 2026-10-25 本地定制：切换配色时重刷键盘面板背景 + 所有键。
+     * 面板背景是构造时按样式取的，不刷会留下上一套配色的底色。
+     */
+    @Override
+    public void refreshStyle() {
+        try {
+            String style = globals.get("style").optjstring("keyboard");
+            mKbBg = ThemeManager.getStyle().getStyle(style).getBackground(0xffdddddd);
+            applyPanelBg();
+        } catch (Throwable ignore) {
+        }
+        super.refreshStyle();
+    }
+
+    /** 构建这个键盘时用的键盘总高（px）。切换配色后若新样式的总高不同，缓存视图就不能复用。 */
+    public int getBuiltHeight() {
+        return (int) mHeight;
     }
 
     private void loadRows() {

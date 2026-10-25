@@ -174,7 +174,11 @@ public class ThemeManager {
             trime.sendMsg(s);
     }
 
+    /** 上一次 {@link #setStyle(String)} 里「执行样式 lua」单独花掉的毫秒数（诊断用）。 */
+    public static long lastStyleLuaCost = 0;
+
     public static void setStyle(String name) {
+        long tLua = System.currentTimeMillis();
         mStyle = null;
         mInlineModeType = null;
         clearSound();
@@ -188,6 +192,7 @@ public class ThemeManager {
             LuaValue func = mGlobals.loadfilex(path, mColor);
             if (func.isfunction()) {
                 func.call();
+                lastStyleLuaCost = System.currentTimeMillis() - tLua;
                 return;
             } else {
                 sendMsg("setStyle " + func.tojstring());
@@ -203,6 +208,7 @@ public class ThemeManager {
         } catch (Exception e) {
             Log.e("theme", "setStyle: " + e);
         }
+        lastStyleLuaCost = System.currentTimeMillis() - tLua;
     }
 
     public static Style getStyle() {

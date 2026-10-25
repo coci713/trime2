@@ -45,6 +45,19 @@ public class StyleDialog {
         }
     }
 
+    /**
+     * ★★ 2026-10-25 本地定制：样式显示名缓存。
+     *
+     * <p>原来 {@link #getStyleNameFromLua} 会给**每个**样式文件夹跑一遍它自己的
+     * {@code styles/<id>/main.lua} 只为了取一个 {@code name} 变量。Q40 主题的样式脚本
+     * 有 1300+ 行，20 多个样式 ⇒ 打开「颜色样式」对话框前要串行执行 20 多次 lua，
+     * 明显卡一下。
+     *
+     * <p>样式名几乎不变，所以：进程内用静态 Map，跨进程落到 SharedPreferences，
+     * 只有第一次（或换了主题）才真正执行 lua。
+     */
+    private static final java.util.Map<String, String> sNameCache = new java.util.HashMap<>();
+
     public StyleDialog(Context context) {
         AlertDialog.Builder builder =
                 new AlertDialog.Builder(context, ThemeManager.getDialogTheme())
@@ -123,9 +136,24 @@ public class StyleDialog {
     }
 
     /**
-     * 私有工具方法：从 main.lua 中提取 name 变量
+     * 私有工具方法：从 main.lua 中提取 name 变量（带两级缓存，见 {@link #sNameCache}）。
      */
     private String getStyleNameFromLua(Globals globals, String styleId) {
+        final String cacheKey = Config.getTheme() + "/" + styleId;
+        String cached = sNameCache.get(cacheKey);
+        if (cached != null) return cached;
+        // 跨进程缓存：主题名 + 样式目录名 唯一确定一个显示名
+        String prefKey = "style_display_name:" + cacheKey;
+        try {
+            String stored = com.osfans.trime.util.Function.loadString(
+                    com.androlua.LuaApplication.getInstance(), prefKey, null);
+            if (stored != null && !stored.isEmpty()) {
+                sNameCache.put(cacheKey, stored);
+                return stored;
+            }
+        } catch (Throwable ignore) {
+        }
+
         LuaTable env = new LuaTable();
         LuaTable mt = new LuaTable();
         mt.set("__index", globals);
@@ -138,7 +166,14 @@ public class StyleDialog {
                 chunk.call();
                 LuaValue nameValue = env.get("name");
                 if (nameValue.isstring()) {
-                    return nameValue.tojstring();
+                    String name = nameValue.tojstring();
+                    sNameCache.put(cacheKey, name);
+                    try {
+                        com.osfans.trime.util.Function.saveString(
+                                com.androlua.LuaApplication.getInstance(), prefKey, name);
+                    } catch (Throwable ignore) {
+                    }
+                    return name;
                 }
             }
         } catch (Exception e) {

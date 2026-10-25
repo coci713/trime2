@@ -78,8 +78,19 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
 
     // --- 2. 成员变量 ---
     private final TrimeService mTrime;
-    private final KeyStyle mKeyStyle;
-    private final KeyStyle mPressedStyle;
+    // ★★ 2026-10-25 本地定制：不再是 final —— 切换配色时要能原地换肤（refreshStyle）。
+    //   原来颜色/字号/背景全在构造时按 ThemeManager 当前样式固化，换配色只能把整个
+    //   RootInputView 拆了重建（几十个键 lua 重新解析 + 几百个 View 重造 ⇒ 明显卡一下）。
+    private KeyStyle mKeyStyle;
+    private KeyStyle mPressedStyle;
+    /**
+     * 样式来源①：{@code Key.getStyle()} 返回的样式名（null = 用默认 "key"）。
+     * 与 {@link #mStyleBase} 一起记录"这个 KeyView 当初是怎么取到样式的"，
+     * refreshStyle() 才能按同样的方式重新解析一遍。
+     */
+    private String mStyleName;
+    /** 样式来源②：构造时显式传入的 KeyStyle 基线（ToolbarView / 符号面板这类）。 */
+    private KeyStyle mStyleBase;
     private final Key mAsciiKey;
     private final Key mDefKey;
     private Key mKey;
@@ -88,6 +99,8 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     private TextView mLongClick;
     private FrameLayout keyRoot;
     private String mClickText;
+    /** 键面文字的原始 CharSequence（setTextSpan 传进来的，可能带 Span），换肤时用来重新渲染。 */
+    private CharSequence mClickRawText;
     private TransitionDrawable transition;
     private boolean mPressed;
     private boolean mRectInvalidated;
@@ -115,6 +128,8 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         mDefKey = null;
         mAsciiKey = null;
         mTrime = TrimeService.getInstance();
+        mStyleName = null;
+        mStyleBase = null;
         mKeyStyle = ThemeManager.getStyle().getKeyStyle("key");
         mPressedStyle = mKeyStyle.getKeyStyle("pressed", mKeyStyle);
         initView();
@@ -126,6 +141,8 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         mKey = v;
         mDefKey = v;
         mAsciiKey = mKey.getAsciiKey();
+        mStyleName = v.getStyle();
+        mStyleBase = null;
         mKeyStyle = ThemeManager.getStyle().getKeyStyle(v.getStyle(), ThemeManager.getStyle().getKeyStyle("key"));
         mPressedStyle = mKeyStyle.getKeyStyle("pressed", mKeyStyle);
         initView();
@@ -137,6 +154,8 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         mDefKey = null;
         mAsciiKey = null;
         mTrime = TrimeService.getInstance();
+        mStyleName = null;
+        mStyleBase = v;
         mKeyStyle = v;
         mPressedStyle = mKeyStyle.getKeyStyle("pressed", mKeyStyle);
         initView();
@@ -148,10 +167,244 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         mKey = v;
         mDefKey = v;
         mAsciiKey = mKey.getAsciiKey();
+        mStyleName = v.getStyle();
+        mStyleBase = s;
         mKeyStyle = ThemeManager.getStyle().getKeyStyle(v.getStyle(), s);
         mPressedStyle = mKeyStyle.getKeyStyle("pressed", mKeyStyle);
         initView();
         initKey();
+    }
+
+    // --- 3.5 切换配色后原地换肤 ---------------------------------------------
+
+    /**
+     * 按当前 {@link ThemeManager} 的样式重新解析本键的 KeyStyle 并重刷外观。
+     *
+     * <p><b>不重建 KeyView 实例、不动外部布局参数</b> —— 这样切换配色时键盘不用重跑
+     * lua、不用重新 measure 整个键区，只重建每个键内部那几个 TextView。
+     *
+     * <p>覆盖范围：Key / Key+KeyStyle 构造的键（主键盘、数字键盘、符号面板里的条目键）
+     * 全部生效。仅用 KeyStyle 直接构造的键（工具栏「中/En」这类，样式由调用方传死）
+     * 重新解析后仍是同一个对象，等于不变 —— 那些按钮随 RootInputView 重建一起刷新。
+     */
+    public void refreshStyle() {
+        long t0 = System.currentTimeMillis();
+        KeyStyle ns = resolveStyle();
+        long t1 = System.currentTimeMillis();
+        sResolveCost += t1 - t0;
+        if (ns == null || ns == mKeyStyle) return;
+        mKeyStyle = ns;
+        mPressedStyle = ns.getKeyStyle("pressed", ns);
+        long t2 = System.currentTimeMillis();
+        sPressedCost += t2 - t1;
+        // 优先走快路径：只把新颜色「涂」到已有 View 上，一个 View 都不新建。
+        // 只有结构变了（比如新样式新增/去掉了 preview 或 mask）才退回重建。
+        // 实测重建 40 个键要 ~480ms（vivo 的 TextView 构造 + setTypeface 很贵），
+        // 快路径基本只剩几次属性赋值。
+        if (!applyStyleToExisting()) {
+            rebuildChildren();
+        }
+        sRebuildCost += System.currentTimeMillis() - t2;
+    }
+
+    // 换肤耗时诊断（切一次配色后由 InputView 读取并清零）
+    public static long sResolveCost = 0;
+    public static long sPressedCost = 0;
+    public static long sRebuildCost = 0;
+
+    /**
+     * 快路径：把当前 {@link #mKeyStyle}/{@link #mPressedStyle} 的视觉属性全部写回已有子 View。
+     *
+     * <p>返回 false 表示「结构对不上」（新样式要 preview / mask，而当前实例没有，或反之），
+     * 此时调用方改用 {@link #rebuildChildren()} 重建 —— 宁可慢一次也不显示错。
+     *
+     * <p>这里刻意与 {@link #initView()} 保持相同的赋值顺序和默认值，只是不新建 View。
+     */
+    private boolean applyStyleToExisting() {
+        if (keyRoot == null || mClick == null) return false;
+
+        final boolean needPreview = mKeyStyle.hasKey("preview");
+        if (needPreview != (keyPreview != null)) return false;
+        KeyStyle maskStyle = mPressedStyle.getKeyStyle("mask");
+        final boolean needMask = maskStyle != null && maskStyle.isShow();
+        if (needMask != (mMaskView != null)) return false;
+
+        // ---- keyRoot：阴影 / 背景 / elevation / 外边距 / 内边距 ----
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            int sc = mKeyStyle.getShadowColor();
+            keyRoot.setOutlineAmbientShadowColor(sc);
+            keyRoot.setOutlineSpotShadowColor(sc);
+        }
+        Drawable[] layers = new Drawable[2];
+        layers[0] = mKeyStyle.getBackground();
+        layers[1] = mPressedStyle.getBackground();
+        if (layers[0] instanceof LuaBitmapDrawable && layers[1] instanceof GradientDrawable) {
+            PorterDuffColorFilter cf = new PorterDuffColorFilter(
+                    mPressedStyle.getBackgroundColor(), PorterDuff.Mode.MULTIPLY);
+            LuaBitmapDrawable bg = (LuaBitmapDrawable) layers[0];
+            bg.setColorFilter(cf);
+            layers[1] = bg;
+        }
+        transition = new TransitionDrawable(layers);
+        keyRoot.setBackground(transition);
+
+        int elevation = mKeyStyle.getElevation();
+        keyRoot.setElevation(elevation);
+        ViewGroup.LayoutParams klp = keyRoot.getLayoutParams();
+        if (klp instanceof MarginLayoutParams) {
+            Style margins = mKeyStyle.getStyle("margins");
+            ((MarginLayoutParams) klp).setMargins(
+                    margins.getSize("left", elevation / 3),
+                    margins.getSize("top", elevation / 3),
+                    margins.getSize("right", elevation / 3),
+                    margins.getSize("bottom", elevation / 3 * 2));
+            keyRoot.setLayoutParams(klp);
+        }
+        Style padding = mKeyStyle.getStyle("padding");
+        keyRoot.setPadding(padding.getSize("left", 0), padding.getSize("top", 0),
+                padding.getSize("right", 0), padding.getSize("bottom", 0));
+
+        // ---- 主文字 ----
+        mClick.setTextSize(TypedValue.COMPLEX_UNIT_DIP, mKeyStyle.getTextSize());
+        mClick.setTextColor(mKeyStyle.getTextColor());
+        mClick.setTypeface(mKeyStyle.getFont());
+        mClick.setTranslationX(mKeyStyle.getSize("offset_x", 0));
+        mClick.setTranslationY(mKeyStyle.getSize("offset_y", 0));
+        ViewGroup.LayoutParams clp = mClick.getLayoutParams();
+        if (clp instanceof FrameLayout.LayoutParams) {
+            ((FrameLayout.LayoutParams) clp).gravity = mKeyStyle.getGravity(Gravity.CENTER);
+            mClick.setLayoutParams(clp);
+        }
+        // 文字要重新渲染一遍：getSpan() 会把字色/字体/图片按新样式重新编码进 Span
+        if (mClickText != null) {
+            mClick.setText(mKeyStyle.getSpan(mClickText));
+            if (mClickText != null) mClick.setSingleLine(!mClickText.contains("/n"));
+        } else if (mClickRawText != null) {
+            mClick.setText(mClickRawText);
+        }
+
+        // ---- 按键预览 ----
+        if (keyPreview != null) {
+            KeyStyle ps = mKeyStyle.getKeyStyle("preview", mKeyStyle);
+            keyPreview.setBackground(ps.getBackground());
+            keyPreview.setElevation(ps.getElevation());
+            keyPreview.setTextSize(TypedValue.COMPLEX_UNIT_DIP, ps.getTextSize());
+            keyPreview.setTextColor(ps.getTextColor());
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                int sc = ps.getShadowColor();
+                if (sc != 0) {
+                    keyPreview.setOutlineAmbientShadowColor(sc);
+                    keyPreview.setOutlineSpotShadowColor(sc);
+                }
+            }
+            ViewGroup.LayoutParams plp = keyPreview.getLayoutParams();
+            if (plp instanceof FrameLayout.LayoutParams) {
+                plp.width = ps.getWidth(ViewGroup.LayoutParams.MATCH_PARENT);
+                plp.height = ps.getHeight(ViewGroup.LayoutParams.MATCH_PARENT);
+                keyPreview.setLayoutParams(plp);
+            }
+        }
+
+        // ---- 按下遮罩 ----
+        if (mMaskView != null && maskStyle != null) {
+            mMaskStyle = maskStyle;
+            Drawable maskBg = maskStyle.getBackground(0);
+            if (maskBg != null) mMaskView.setBackground(maskBg);
+            else mMaskView.setBackgroundColor(0x33000000);
+        }
+
+        // ---- 提示符（长按符 / 上标 / 四方向滑动符）----
+        applyHintStyle(mLongClick, HINT_LONG,
+                mKey != null ? mKey.getLongClickLabel() : null, true);
+        applyHintStyle(mHint, HINT,
+                mKey != null ? mKey.getHint() : null, false);
+        if (mKey != null) {
+            applyHintStyle(mHints[SWIPE_UP], SWIPE_UP, mKey.getHint(SWIPE_UP), false);
+            applyHintStyle(mHints[SWIPE_DOWN], SWIPE_DOWN, mKey.getHint(SWIPE_DOWN), false);
+            applyHintStyle(mHints[SWIPE_LEFT], SWIPE_LEFT, mKey.getHint(SWIPE_LEFT), false);
+            applyHintStyle(mHints[SWIPE_RIGHT], SWIPE_RIGHT, mKey.getHint(SWIPE_RIGHT), false);
+        }
+
+        invalidate();
+        return true;
+    }
+
+    /**
+     * 更新一个提示符 TextView 的样式与文字。
+     *
+     * @param isLongClick true = 长按符（走 long_click 样式），false = hint / 方向符
+     */
+    private void applyHintStyle(TextView v, int slot, String text, boolean isLongClick) {
+        if (v == null) return;
+        KeyStyle hs;
+        if (isLongClick) {
+            hs = mKeyStyle.getLongClickKeyStyle();
+            mHintStyles[slot] = hs;
+            v.setText(hs.getSpan(text));
+        } else if (slot == HINT) {
+            hs = mKeyStyle.getHintKeyStyle();
+            mHintStyles[slot] = hs;
+            v.setText(hs.getSpan(text));
+        } else {
+            KeyStyle base = mKeyStyle.getHintKeyStyle();
+            String dir = slot == SWIPE_UP ? "up" : slot == SWIPE_DOWN ? "down"
+                    : slot == SWIPE_LEFT ? "left" : "right";
+            hs = base.hasKey(dir) ? base.getKeyStyle(dir, base) : base;
+            mHintStyles[slot] = hs;
+            v.setText(hs.getSpan(text));
+        }
+        v.setTextSize(TypedValue.COMPLEX_UNIT_DIP, hs.getTextSize(8));
+        v.setTextColor(hs.getTextColor());
+        v.setTypeface(hs.getFont());
+        v.setTranslationX(hs.getSize("offset_x", 0));
+        v.setTranslationY(hs.getSize("offset_y", 0));
+    }
+
+    /** 按构造时的来源重新取一次 KeyStyle；取不到（或来源不可解析）返回 null。 */
+    private KeyStyle resolveStyle() {
+        try {
+            Style all = ThemeManager.getStyle();
+            KeyStyle def = all.getKeyStyle("key");
+            if (mStyleBase != null) {
+                return mStyleName != null ? all.getKeyStyle(mStyleName, mStyleBase) : mStyleBase;
+            }
+            return mStyleName != null ? all.getKeyStyle(mStyleName, def) : def;
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /**
+     * 重建 keyRoot 及其内部子 View（mClick / keyPreview / 遮罩 / hint / long_click）。
+     *
+     * <p>之所以整体重建而不是逐个 setTextColor：{@link #initView()} 里创建与赋值是混在
+     * 一起的（preview、mask 是否创建取决于样式），逐个改容易漏；而这里只有 2~5 个
+     * 小 View，比整块键盘重建便宜两个数量级。
+     */
+    private void rebuildChildren() {
+        final int vis = getVisibility();
+        removeAllViews();
+        keyRoot = null;
+        mClick = null;
+        mHint = null;
+        mLongClick = null;
+        keyPreview = null;
+        mMaskView = null;
+        mRippleView = null;
+        mMaskStyle = null;
+        transition = null;
+        // 旧 hint 已随 keyRoot 一起移除，必须清空引用，否则 initKey 会往已移除的
+        // TextView 上 setText，新样式反而显示不出来。
+        java.util.Arrays.fill(mHints, null);
+        java.util.Arrays.fill(mHintStyles, null);
+        initView();
+        if (mKey != null) {
+            initKey();
+        } else if (mClickText != null) {
+            setClickText(mClickText);
+        }
+        setVisibility(vis);
+        invalidate();
     }
 
     // --- 4. 生命周期与重写方法 (Overrides) ---
@@ -646,6 +899,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
      */
     public void setTextSpan(CharSequence text) {
         setVisibility(text != null ? VISIBLE : INVISIBLE);
+        mClickRawText = text;
         mClick.setText(text);
         mClick.setSingleLine(false);
         mClick.setMaxLines(4);

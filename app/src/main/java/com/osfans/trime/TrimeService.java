@@ -250,6 +250,9 @@ public class TrimeService extends InputMethodService {
         ClipSyncManager.destroy();
         mHandler.removeCallbacksAndMessages(null);
         sInstance = null;
+        // ★ 键盘视图缓存现在是静态的（切配色复用），Service 销毁时一并释放，
+        //   否则静态 Map 会一直拖住这些 View 和它们的 Context。
+        InputView.clearCache();
         Rime.unregisterRimeMessageHandler(mMessageHandler);
         mRime.finalize();
         ThemeManager.callFunction("onDestroy");
@@ -1251,6 +1254,9 @@ public class TrimeService extends InputMethodService {
             onKey(KeyEvent.KEYCODE_ESCAPE, 0);
             mRime.clearComposition();
         }
+        // ★★ 2026-10-25：换主题 = 键盘 lua 文件全换，缓存里的 KeyboardView 结构已经不适用
+        //   （配色切换只改颜色才复用；主题切换必须整块重建）。符号面板同理。
+        InputView.clearCache();
         ThemeManager.setTheme(theme);
         mRootInputView.setTheme(theme);
         //setInputView(onCreateInputView());
@@ -1258,13 +1264,44 @@ public class TrimeService extends InputMethodService {
     }
 
     public void setStyle(String theme) {
+        long t0 = System.currentTimeMillis();
         if (Rime.isComposing()) {
             onKey(KeyEvent.KEYCODE_ESCAPE, 0);
             mRime.clearComposition();
         }
         ThemeManager.setStyle(theme);
+        long t1 = System.currentTimeMillis();
+        // ★★ 2026-10-25：先让缓存中的键盘视图原地换肤（不重建），
+        //   接着 RootInputView 重建时会命中缓存直接 attach ⇒ 省掉 lua 解析和
+        //   KeyView 重造（原来切配色卡一下的主因）。
+        InputView.refreshCachedStyles();
+        long t2 = System.currentTimeMillis();
         mRootInputView.setStyle(theme);
+        long t3 = System.currentTimeMillis();
+        logTiming("setStyle '" + theme + "': lua " + ThemeManager.lastStyleLuaCost
+                + "ms, rekey " + (t2 - t1) + "ms [resolve " + InputView.lastResolveCost
+                + ", pressed " + InputView.lastPressedCost + ", rebuild " + InputView.lastRebuildCost
+                + "], rebuild " + (t3 - t2) + "ms, total " + (t3 - t0) + "ms");
         //setInputView(onCreateInputView());
+    }
+
+    /**
+     * 计时落盘：vivo ROM 会过滤第三方 logcat，切配色这类一次性操作抓不到日志，
+     * 所以 debug 包同时写一份到 files/setstyle.log
+     * （读法：`adb exec-out run-as com.nirenr.trime cat files/setstyle.log`）。
+     */
+    private void logTiming(String msg) {
+        android.util.Log.w(TAG, msg);
+        if (!BuildConfig.DEBUG) return;   // release 包不落盘
+        try {
+            java.io.File f = new java.io.File(getFilesDir(), "setstyle.log");
+            // 防止无限增长
+            if (f.exists() && f.length() > 256 * 1024) f.delete();
+            java.io.FileWriter w = new java.io.FileWriter(f, true);
+            w.write(System.currentTimeMillis() + "\t" + msg + "\n");
+            w.close();
+        } catch (Throwable ignore) {
+        }
     }
 
     public void showExtractedCandidatesView(boolean b) {

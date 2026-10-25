@@ -250,7 +250,21 @@ public class RootInputView extends FrameLayout {
         mInputView = new InputView(context);
         // ★★ 2026-10-10 本地定制：每次主题切换重建 InputView 后，自动预建符号面板，
         //   保证首次打开「更多/☻」时直接走 cache-hit，不闪卡顿。
-        try { mInputView.prewarmSymbolsView(); } catch (Exception ignore) { /* 忽略预建失败 */ }
+        //   ★★ 2026-10-25：改成 **post 到主线程空闲** 再建。实测符号面板的首次
+        //   measure/layout 要 ~1.4s（20 个 tab 的 ViewPager2 + 首屏/相邻页几十个符号键），
+        //   同步执行等于把这段时间直接压在「键盘首次弹出」上 —— 用户看到的就是卡一下。
+        //   放到 post 之后，键盘先正常显示，预建在后续帧里完成。
+        {
+            final InputView iv = mInputView;
+            // 再延 400ms：键盘弹出的头几帧优先保证「秒出」，预建放到之后。
+            postDelayed(() -> {
+                try {
+                    iv.prewarmSymbolsView();
+                } catch (Exception ignore) {
+                    /* 忽略预建失败 */
+                }
+            }, 400);
+        }
         mInputViewRoot.addView(mCandidateView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getCandidateHeight()));
         mInputViewRoot.addView(mInputView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getKeyboardHeight()));
         if (mSymbolsKeyboardView != null) {
@@ -607,11 +621,18 @@ public class RootInputView extends FrameLayout {
     }
 
     public void setTheme(String theme) {
+        // 换主题 ⇒ 符号面板的样式（key_maps / symbol 段）可能完全不同，只能重建
+        mSymbolsKeyboardView = null;
         removeAllViews();
         initView(getContext());
     }
 
     public void setStyle(String theme) {
+        // ★★ 2026-10-25：符号面板的样式字段是构造时固化的（final），换配色只能重建。
+        //   置空后 removeAllViews() 会把它从 mCenterLayout 摘掉，随后 initView() 里的
+        //   prewarmSymbolsView() 按新样式重新预热一份。
+        //   （键盘区不重建：InputView 的视图缓存是静态的，重建时会命中缓存原地换肤。）
+        mSymbolsKeyboardView = null;
         removeAllViews();
         initView(getContext());
     }

@@ -82,6 +82,24 @@ public class SymbolsKeyboardView extends LinearLayout implements ResourceFinder 
         Log.w("SymbolsKeyboardView", "init time: " + (System.currentTimeMillis() - time));
     }
 
+    /**
+     * ★ 2026-10-25 诊断：记录 measure 耗时（只在明显慢时打点，平时不刷日志）。
+     *
+     * <p>背景：符号面板原来用 FlexboxLayoutManager，它在 measure 阶段就要把整页
+     * 条目（表情页 99 个）全部创建出来，实测单次 700~1400ms，而且每次把面板
+     * 加回视图树都会重测一次 ⇒ 用户感知「点符号卡一下」。
+     * 换成 GridLayoutManager 后降到 ~60~100ms（只建可见行），这个埋点留作回归监测。
+     */
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        long t0 = System.currentTimeMillis();
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        long d = System.currentTimeMillis() - t0;
+        if (d > 200) {
+            Log.w("SymbolsKeyboardView", "onMeasure took " + d + "ms (slow)");
+        }
+    }
+
     private void initView() {
         // 导入 android.view.ContextThemeWrapper
         // ★★ 2026-10-10 本地定制：用 SymbolsTabTheme 包裹上下文，

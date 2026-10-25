@@ -13,10 +13,10 @@ import android.view.ViewGroup;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
+import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.androlua.LuaApplication;
-import com.google.android.flexbox.FlexboxLayoutManager;
 import com.osfans.trime.TrimeService;
 import com.osfans.trime.keyboard.SymbolKeyView;
 import com.osfans.trime.theme.KeyStyle;
@@ -39,34 +39,17 @@ public class LuaValueListAdapter extends RecyclerView.Adapter<LuaValueListAdapte
     // 所以背景也只需解析一次，之后所有键复用同一对 Drawable。
     private final Drawable mNormalBg;
     private final Drawable mPressedBg;
-    private final boolean mLandscape;
 
-    /*
-     * ★★ 2026-10-09 本地定制（中文2 自编译版）★★
-     * 以下四项原本在代码里写死，现改为从主题 `symbol.text` 段读取：
+    /**
+     * 固定键高（{@code symbol.text.height}，dp→px）；0 = 跟着字号走（WRAP_CONTENT）。
      *
-     *   flex_grow            原写死 1.0f。它把「一行里剩下的宽度」均分给该行的格子，
-     *                        于是最后一行不足 5 个时，这几个键会被拉宽填满整行
-     *                         —— 即用户说的「最后不足5个的时候会拉升」。
-     *                        默认改成 0f：格子按基准宽排，不足一行就左对齐、不拉伸。
-     *   flex_basis           原写死 0.199f（竖屏）/ 0.099f（横屏），即每行 5 格 / 10 格。
-     *                        改小 ⇒ 每行放更多格、每格更窄。
-     *   flex_basis_landscape 横屏用的比例。
-     *   height               原写死 WRAP_CONTENT ⇒ 键高跟着字号走
-     *                        （用户说的「颜文字键盘随文字的大小改变」）。
-     *                        给一个 > 0 的 dp 值 ⇒ 键高固定。
-     *
-     * 不配也能跑：全部回落到与原版一致的行为（flex_grow 除外，默认已改为 0）。
+     * <p>★ 2026-10-25：原来还有 {@code flex_grow} / {@code flex_basis} /
+     * {@code flex_basis_landscape} 三个字段，用来喂 FlexboxLayoutManager。
+     * 布局换成 GridLayoutManager 后，列数由 {@link ListPagerAdapter#spanCount(boolean)}
+     * 统一换算、格子宽度由 span 均分，这三个参数已无用（默认 flex_grow=0 即「不拉伸」，
+     * 与 Grid 左对齐一致），故删除。
      */
-    private final float mFlexGrow;
-    private final float mBasisPortrait;
-    private final float mBasisLandscape;
     private final int mItemHeight;
-    // ★★ 2026-10-10 本地定制：颜文字页用更少的列（更宽的格子、更大的字）。
-    //   默认 5 列（竖屏 flex_basis 0.199）；颜文字页改 4 列（0.249）。
-    private final boolean mIsKaomoji;
-    private static final float KAOMOJI_BASIS_PORTRAIT = 0.249f; // 4 列
-    private static final float KAOMOJI_BASIS_LANDSCAPE = 0.124f; // 8 列
 
     public LuaValueListAdapter(LuaValue data, String pageName) {
         mData = data;
@@ -77,20 +60,7 @@ public class LuaValueListAdapter extends RecyclerView.Adapter<LuaValueListAdapte
         mTextPressedStyle = mTextStyle.getKeyStyle("pressed", mTextStyle);
         mNormalBg = mTextStyle.getBackground();
         mPressedBg = mTextPressedStyle.getBackground();
-        mFlexGrow = mTextStyle.getFloat("flex_grow", 0.0f);
-        mBasisPortrait = mTextStyle.getFloat("flex_basis", 0.199f);
-        mBasisLandscape = mTextStyle.getFloat("flex_basis_landscape", 0.099f);
         mItemHeight = mTextStyle.getHeight(0);
-        mIsKaomoji = "颜文字".equals(pageName);
-        int orientation = LuaApplication.getInstance().getResources().getConfiguration().orientation;
-
-        if (orientation == Configuration.ORIENTATION_LANDSCAPE) {
-            // 横屏 (Landscape)
-            mLandscape = true;
-        } else {
-            // 竖屏 (Portrait)
-            mLandscape = false;
-        }
     }
 
     @NonNull
@@ -101,11 +71,13 @@ public class LuaValueListAdapter extends RecyclerView.Adapter<LuaValueListAdapte
         // （多层 FrameLayout + 上/下/长按符 + mask + preview + 2 张背景），
         // 一页 99 个 ⇒ 主线程 >5s ⇒ ANR。改用符号面板专用轻量键 SymbolKeyView。
         SymbolKeyView tv = new SymbolKeyView(parent.getContext(), mTextStyle, mNormalBg, mPressedBg);
-        FlexboxLayoutManager.LayoutParams params = new FlexboxLayoutManager.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
+        // ★★ 2026-10-25 本地定制：Flexbox → Grid（见 ListPagerAdapter 类注释）。
+        //   宽度由 Grid 的 span 均分，所以这里用 MATCH_PARENT 填满格子；
+        //   原来的 flex_grow / flex_basis_percent 已不再需要（mFlexGrow 默认就是 0，
+        //   即「最后一行不拉伸」，与 Grid 左对齐的行为一致）。
+        GridLayoutManager.LayoutParams params = new GridLayoutManager.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        // ★ 本地定制：原为 setFlexGrow(1.0f)
-        params.setFlexGrow(mFlexGrow);
         tv.setLayoutParams(params);
         ListViewHolder holder = new ListViewHolder(tv, tv);
         // 在这里只设置一次监听器
@@ -127,25 +99,13 @@ public class LuaValueListAdapter extends RecyclerView.Adapter<LuaValueListAdapte
         holder.itemView.setContentDescription(text);
         // ★★ 2026-10-09 本地定制（性能）★★
         // 原代码每次绑定都无条件写回 LayoutParams：setLayoutParams() 会 requestLayout()，
-        // 而 FlexboxLayoutManager 每收到一次 requestLayout 就要把**整行**重新折行测量
+        // 而换行布局每收到一次 requestLayout 就要把**整行**重新折行测量
         // ⇒ 符号面板翻页/滚动时明显掉帧（用户反馈「调出符号键盘开始卡」）。
-        // 这些属性在一次会话里几乎不变（只跟文字长度和屏幕方向有关），
-        // 所以先比一遍，只有真的变了才写回。
-        FlexboxLayoutManager.LayoutParams params = (FlexboxLayoutManager.LayoutParams) holder.tv.getLayoutParams();
+        // 这里只保留「固定键高」（symbol.text.height）这一项，且变了才写回。
+        GridLayoutManager.LayoutParams params = (GridLayoutManager.LayoutParams) holder.tv.getLayoutParams();
         int wantHeight = mItemHeight > 0 ? mItemHeight : ViewGroup.LayoutParams.WRAP_CONTENT;
-        // ★★ 2026-10-09 本地定制（颜文字页修复）★★
-        // 所有条目统一用主题 symbol.text.flex_basis 的宽度（与短键同宽），
-        // 长文本（颜文字）由 SymbolKeyView 的自动缩放字号适配；
-        // 原先 >3 字走 WRAP_CONTENT 撑开宽度 ⇒ 键宽参差，现已取消该特例。
-        float wantBasis = mIsKaomoji
-                ? (mLandscape ? KAOMOJI_BASIS_LANDSCAPE : KAOMOJI_BASIS_PORTRAIT)
-                : (mLandscape ? mBasisLandscape : mBasisPortrait);
-        if (params.width != ViewGroup.LayoutParams.WRAP_CONTENT
-                || params.height != wantHeight
-                || params.getFlexBasisPercent() != wantBasis) {
-            params.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+        if (params.height != wantHeight) {
             params.height = wantHeight;
-            params.setFlexBasisPercent(wantBasis);
             holder.tv.setLayoutParams(params);
         }
     }
