@@ -27,6 +27,8 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.media.SoundPool;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Vibrator;
 import android.speech.RecognitionListener;
 import android.speech.RecognitionService;
@@ -93,6 +95,32 @@ class Speech implements RecognitionListener, RecognizerListener {
     private final boolean mInline;
     /** inline 模式下输入框里当前 composing 的内容（用于取消/出错时判断要不要清）。 */
     private String mLastVoiceText = "";
+    // ★ 2026-10-25 用户接管保护：
+    //   实时上屏时文字是输入框里的 composing。用户在识别过程中点「发送」，App 会把输入框
+    //   清空，而我们的会话还在跑 ⇒ 下一帧 onPartial 又把「整场累积文本」写回去，
+    //   表现就是「已发送的文字 + 新收的音」全部再上屏一次。
+    //   这里连续两次发现 composing 不在输入框里（一次可能是 App 刷新延迟，不轻信），
+    //   就判定用户已经接管，立刻结束会话且**不再回写任何文字**。
+    private int mComposingMiss = 0;
+    /** 已被用户接管而中止的会话：后续迟到的 onPartial/onResult 一律丢弃。 */
+    private boolean mAborted = false;
+    /**
+     * 「用户接管」巡查间隔。
+     * <p>
+     * ★ 2026-10-25 第二版：只靠 onPartial 触发检测是不够的 —— 用户往往是**说完了**
+     * 才点发送，此时服务端不再推新帧，就没人去检查输入框，只能等 idle 阈值(1.2s)
+     * 到点、收尾流程走完才变灰，表现就是「按了发送，麦克风还红 1~2 秒」。
+     * 现在改成定时巡查：会话中每 150ms 看一次输入框，连续两次发现 composing 没了
+     * 就判定被接管 ⇒ 最坏 ~300ms 收手。
+     */
+    private static final long TAKEOVER_CHECK_MS = 150;
+    private final Handler mUi = new Handler(Looper.getMainLooper());
+    private final Runnable mTakeoverCheck = new Runnable() {
+        @Override
+        public void run() {
+            checkTakeover();
+        }
+    };
     public static final int STATE_DONE = -1;
     public static final int STATE_ERROR = -2;
     public static final int STATE_READY = 0;
@@ -245,11 +273,19 @@ class Speech implements RecognitionListener, RecognizerListener {
     }
 
     private void startListening() {
+        // ★ 2026-10-25：每次开新会话都清掉「用户接管」标记，否则上一轮点了发送之后
+        //   所有后续语音都会被 onPartial/onResult 直接丢弃（看着像语音失灵）。
+        mAborted = false;
+        stopTakeoverCheck();
         if (mInline) {
-            // 语音的 composing 与 Rime 的预编辑是两套状态：用户刚打了拼音没选字就点语音时，
-            // 先把拼音提交上屏，否则两边会互相覆盖。
             TrimeService t = TrimeService.getInstance();
-            if (t != null) t.flushRimeComposition();
+            if (t != null) {
+                // 新会话：忘掉上一轮「写了什么」，否则会拿旧记录比对、误判成被接管
+                t.resetVoiceComposing();
+                // 语音的 composing 与 Rime 的预编辑是两套状态：用户刚打了拼音没选字就点语音时，
+                // 先把拼音提交上屏，否则两边会互相覆盖。
+                t.flushRimeComposition();
+            }
         }
         if (mAudioRecorderHelper != null) {
             mAudioRecorderHelper.startRecord();
@@ -271,6 +307,7 @@ class Speech implements RecognitionListener, RecognizerListener {
     }
 
     public void cancel() {
+        stopTakeoverCheck();
         playSound(mSoundCancel);
         setState(STATE_CANCEL);
         vibrate();
@@ -535,11 +572,28 @@ class Speech implements RecognitionListener, RecognizerListener {
         if (trime == null) return;
         String t = text == null ? "" : text;
         if (mInline) {
-            mLastVoiceText = t;
-            if (t.isEmpty())
+            if (t.isEmpty()) {
+                mComposingMiss = 0;
+                mLastVoiceText = t;
                 trime.clearVoiceComposing();   // 空 = 清掉输入框里的 composing
-            else
+            } else {
+                // ★ 2026-10-25：写之前先确认「上次写的还在不在输入框里」。
+                //   用户点了发送 ⇒ 输入框被清空 ⇒ 不能再按整场累积文本写回去，
+                //   否则已发送的那段会跟着新内容一起又出现一遍。
+                //   连续两次判否才动手（一次可能只是 App 的刷新延迟）。
+                if (!trime.isVoiceComposingIntact()) {
+                    if (++mComposingMiss >= 2) {
+                        abortByUserTakeover();
+                        return;
+                    }
+                    return; // 本帧先不写，下一帧再确认
+                }
+                mComposingMiss = 0;
+                mLastVoiceText = t;
                 trime.setVoiceComposingText(t);
+                // 开始/续期定时巡查：用户可能说完才点发送，那时不会再有新帧来触发检测
+                startTakeoverCheck();
+            }
             // 输入框里已经有字了，浮条再显示一份只会重复 ⇒ 顺手清掉
             trime.setComposingText("");
         } else {
@@ -547,9 +601,62 @@ class Speech implements RecognitionListener, RecognizerListener {
         }
     }
 
+    /**
+     * 用户在识别过程中接管了输入框（最典型的就是点了「发送」）。
+     * <p>
+     * 此时必须做到两件事：<b>立刻结束会话</b>（不再继续收音），
+     * 并且<b>绝不把已识别文本再回写一次</b> —— 用户已经把文字发出去了，
+     * 再写一遍就是重复上屏。
+     * <p>
+     * 注意不能走 {@link #cancel()}：那个会 showPartial("") 把输入框清空，
+     * 而此刻输入框里的内容是用户自己的（发送后可能已经开始打新字），不能动。
+     */
+    private void abortByUserTakeover() {
+        Log.i(TAG, "input box taken over by user (sent/cleared), aborting voice session");
+        mAborted = true;
+        stopTakeoverCheck();
+        mLastVoiceText = "";
+        if (vSpeech != null) vSpeech.cancel();
+        if (speech != null) speech.cancel();
+        setState(STATE_DONE); // 立刻回灰：别等 idle 阈值到点、收尾流程走完
+    }
+
+    /** 启动（或续期）「输入框被接管」定时巡查。 */
+    private void startTakeoverCheck() {
+        if (!mInline) return;
+        mUi.removeCallbacks(mTakeoverCheck);
+        mUi.postDelayed(mTakeoverCheck, TAKEOVER_CHECK_MS);
+    }
+
+    private void stopTakeoverCheck() {
+        mUi.removeCallbacks(mTakeoverCheck);
+        mComposingMiss = 0;
+    }
+
+    /**
+     * 定时巡查一次：输入框里我们写的 composing 还在不在。
+     * 连续两次判否才收手（一次可能只是目标 App 的刷新延迟）。
+     */
+    private void checkTakeover() {
+        if (!mInline || mAborted) return;
+        TrimeService trime = TrimeService.getInstance();
+        if (trime == null) return;
+        if (mLastVoiceText == null || mLastVoiceText.isEmpty()) return; // 还没写过字
+        if (trime.isVoiceComposingIntact()) {
+            mComposingMiss = 0;
+            mUi.postDelayed(mTakeoverCheck, TAKEOVER_CHECK_MS);
+            return;
+        }
+        if (++mComposingMiss >= 2) {
+            abortByUserTakeover();
+            return;
+        }
+        mUi.postDelayed(mTakeoverCheck, TAKEOVER_CHECK_MS);
+    }
+
     @Override
     public void onPartial(String text) {
-        if (TextUtils.isEmpty(text))
+        if (mAborted || TextUtils.isEmpty(text))
             return;
         showPartial(text);
     }
@@ -571,6 +678,7 @@ class Speech implements RecognitionListener, RecognizerListener {
 
     @Override
     public void onEnd() {
+        stopTakeoverCheck(); // 会话结束，巡查停掉（否则 Handler 会一直空转）
         // 自定义 recognizer（豆包/vivo）的会话**彻底结束**（cleanup 之后才调）⇒ 直接回灰。
         // 不要再走 onEndOfSpeech() 的 STATE_END（橙「正在识别」）—— 那是系统
         // SpeechRecognizer 路径 onEndOfSpeech 的语义（话音停了、结果未出）。
@@ -581,6 +689,12 @@ class Speech implements RecognitionListener, RecognizerListener {
     public void onResult(String result) {
         if (vSpeech == null && speech == null)
             return;
+        // ★ 2026-10-25：用户已接管输入框（点了发送）⇒ 这段文字已经交付过了，不能再写一遍
+        if (mAborted) {
+            Log.i(TAG, "onResult ignored: session aborted by user takeover");
+            return;
+        }
+        stopTakeoverCheck(); // 定稿了，不用再巡查输入框
         //stop();
         playSound(mSoundSuccess);
         // 会话仍活跃（豆包长会话：用户按住不放连续说，VAD 分段逐段出字）⇒ 保持「正在听」红，
@@ -618,6 +732,17 @@ class Speech implements RecognitionListener, RecognizerListener {
                 // 输入框里已经有这次识别的 composing 文本（含服务端修正版）。
                 // 这里再写一次是为了覆盖「简繁转换 / 主题 onSpeechResults 改写」后的结果，
                 // 然后定稿（下划线消失）——**不能再 commitText**，否则同一段文字会上屏两遍。
+                //
+                // ★ 2026-10-25：如果输入框里的 composing 已经不在了（用户点了发送、
+                //   App 把内容发出去并清空），这里**一个字都不能写** —— 否则整段
+                //   已发送的文字会被重新写进空的输入框。只把状态收干净。
+                if (!trime.isVoiceComposingIntact()) {
+                    Log.i(TAG, "onResult: composing gone (already sent by user), skip writing");
+                    trime.finishVoiceComposing();
+                    mLastVoiceText = "";
+                    setState(STATE_DONE);
+                    return;
+                }
                 String finalText = result;
                 // 兜底：DoubaoRecognizer 的收尾是按「已提交过的前缀」算增量的，
                 // 极端情况下（restart 复用实例且新会话文本以旧文本开头）只会回增量。
@@ -639,6 +764,7 @@ class Speech implements RecognitionListener, RecognizerListener {
 
     @Override
     public void onError(String msg) {
+        stopTakeoverCheck();
         setState(STATE_ERROR);
         if (mInline) {
             // 已经识别出来的字留在输入框里（用户已经看见了，突然消失更困惑）；

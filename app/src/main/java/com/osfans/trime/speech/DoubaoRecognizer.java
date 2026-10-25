@@ -138,10 +138,33 @@ public class DoubaoRecognizer implements Recognizer {
      *  （is_interim=true），它不刷新 final 计时 ⇒ 用户停 1s 再接着说，仍在旧计时到点时
      *  被掐断。现在 interim 也刷新，才算真正「停嘴」。 */
     private long mLastActivityAt = 0;
-    /** 末次结果后静默多久自动收尾会话（用户停嘴不再说）⇒ 图标回灰、下次点击即新会话。
+    /** 识别文本**最后一次变化**的时间。收尾主判据（见 FINAL_IDLE_MS 的注释）：
+     *  「多久文本没变」比「多久没收到帧」可靠 —— 服务端说完后会重发同样结果。 */
+    private long mTextChangedAt = 0;
+    /** 文本稳定多久就判定「说完了」并自动收尾 ⇒ 图标回灰、下次点击即新会话。
+     *  <p>
      *  ★ 2026-10-21：1.5s → 3.0s。豆包服务端 VAD 在停顿约 1s 就会吐 final，1.5s 判定
-     *  等于「中途换一口气就被结束」；3s 给自然停顿留余量（代价：真说完后上屏多等 ~1.5s）。 */
-    private static final long FINAL_IDLE_MS = 3000;
+     *  等于「中途换一口气就被结束」；3s 给自然停顿留余量。
+     *  <p>
+     *  ★ 2026-10-25：3.0s → 1.2s，**并且判据从「多久没收到帧」换成「多久文本没变化」**。
+     *  两个原因：
+     *  <ol>
+     *    <li>10-24 之前把 stream_asr_finish 当成 final（它几乎每帧都是 true），
+     *        mGotFinal 一开口就置位，3s 是拿来兜「用户是不是还在说」的。现在 mGotFinal
+     *        只在服务端真正判完（is_interim=false / is_vad_finished）时置位。</li>
+     *    <li>更关键：服务端在用户说完之后**还会持续重发同样的结果**（实测同句连发 4 次），
+     *        所以「多久没收到帧」永远不成立，只能等到兜底阈值 —— 用户实测说完到回灰 3 秒。
+     *        改成看「文本多久没变化」，重发的帧不影响计时。</li>
+     *  </ol>
+     *  1.2s 也够等「定稿帧之后的二遍/三遍修正版」（实测间隔 < 1s）。
+     *  <p>
+     *  ⚠️ 这个值**只在拿到定稿帧之后才用**（见 run() 里的 stableLimit）。
+     *  统一拿 1.2s 当所有情况的阈值会出事：用户中途想一下、文本暂时不变，
+     *  就被判成说完了 ⇒ 会话被切断，再开口时前一句只收到半截（2026-10-25 实测）。 */
+    private static final long FINAL_IDLE_MS = 1200;
+    /** 没拿到定稿帧时的阈值：可能只是中途停顿，得给足思考的余量。
+     *  同时兼作「连一帧都收不到」（服务端卡住/网络半断）时的强制收尾阈值。 */
+    private static final long IDLE_NO_FINAL_MS = 3000;
     /** 单场会话时长上限 = **服务端**的硬限制（60s），不是本地随意定的。
      *  ⚠️ 别想着「还在出结果就本地顺延」：豆包服务端到 60s 就不再回任何结果，
      *  本地顺延只会让图标一直红着空等。到点必须收尾，用户再点一次就是新会话。 */
@@ -231,6 +254,7 @@ public class DoubaoRecognizer implements Recognizer {
             mGotFinal = false;
             mLastFinalAt = 0;
             mLastActivityAt = 0;
+            mTextChangedAt = 0;
             mOpusFrames = 0;
             mAudioFrames = 0;
             mAudioBytes = 0;
@@ -264,11 +288,21 @@ public class DoubaoRecognizer implements Recognizer {
                 //   （is_interim=false / is_vad_finished）时才置位 —— 之前把
                 //   stream_asr_finish 也算成 final，而它几乎每帧都是 true，
                 //   于是「说到一半停 3 秒」就会被判成说完了、会话被掐断。
-                //   代价是万一服务端始终不出定稿帧就只剩 60s 兜底，
-                //   所以没拿到定稿帧时把静默阈值放宽一倍。
-                long idleMs = System.currentTimeMillis() - mLastActivityAt;
-                if (mLastActivityAt > 0 && idleMs > (mGotFinal ? FINAL_IDLE_MS : FINAL_IDLE_MS * 2)) {
-                    Log.i(TAG, "idle " + idleMs + "ms after result (final=" + mGotFinal + "), finishing session");
+                //   ★ 2026-10-25：主判据改成「文本多久没变化」。
+                //   服务端说完后还会重发同样的结果，「多久没收到帧」永远不成立，
+                //   只能吃 3s 兜底 —— 那就是用户感觉到的「说完了还红 3 秒」。
+                //   ★ 2026-10-25 再调：两条阈值按「服务端有没有判定说完」分开用。
+                //   统一压到 1.2s 会出事：用户中途想一下（文本暂时不变）就被切断，
+                //   再开口时前一句只收到半截。所以——
+                //     · 拿到定稿帧（is_vad_finished）= 服务端确认这句说完了 ⇒ 1.2s 收
+                //     · 没拿到 = 可能只是中途停顿 ⇒ 老老实实等 3s
+                long now = System.currentTimeMillis();
+                long stableMs = mTextChangedAt > 0 ? now - mTextChangedAt : -1;
+                long idleMs = mLastActivityAt > 0 ? now - mLastActivityAt : -1;
+                long stableLimit = mGotFinal ? FINAL_IDLE_MS : IDLE_NO_FINAL_MS;
+                if (stableMs > stableLimit || idleMs > IDLE_NO_FINAL_MS) {
+                    Log.i(TAG, "finish session: text stable " + stableMs + "ms/limit " + stableLimit
+                            + "ms, no frame " + idleMs + "ms (final=" + mGotFinal + ")");
                     break;
                 }
             }
@@ -325,13 +359,16 @@ public class DoubaoRecognizer implements Recognizer {
                     Thread.sleep(50);
                 }
             }
-            // 等最后的修正版（二遍/三遍）到齐再提交：实测修正版常在首版 final
-            // 之后 ~1.4s 才到。这里等到「距最后一帧 final 静默 800ms」为止
-            // （新帧到达会刷新 mLastFinalAt，计时自然顺延），最多再等 2.5s。
-            if (mPendingFinal != null) {
+            // 等最后的修正版（二遍/三遍）到齐再提交。
+            // ★ 2026-10-25：800ms/2500ms → 400ms/1200ms。走到这里之前 run() 已经
+            //   静默等过 FINAL_IDLE_MS(1.2s)，那段时间里该到的帧全到了；这里只剩
+            //   「刚好卡在边界」的尾巴，再等 800ms 纯属加延迟（用户实测回灰要 5 秒）。
+            //   另外 cancel 路径（用户点发送/取消）不该再白等，加 !mCancelled。
+            if (mPendingFinal != null && !mCancelled) {
                 long t2 = System.currentTimeMillis();
-                while (System.currentTimeMillis() - mLastFinalAt < 800
-                        && System.currentTimeMillis() - t2 < 2500) {
+                while (System.currentTimeMillis() - mLastFinalAt < 400
+                        && System.currentTimeMillis() - t2 < 1200
+                        && !mCancelled) {
                     Thread.sleep(50);
                 }
             }
@@ -922,9 +959,17 @@ public class DoubaoRecognizer implements Recognizer {
                 mLastFinalAt = System.currentTimeMillis(); // 收尾时等修正版用
             }
             mPendingFinal = total; // 会话中只做预览，上屏由 finishSession() 统一提交一次
-            // 同一份文本的重复帧（服务端二遍/三遍重发，实测同句连发 4 次）不刷 UI
-            if (!anyFinal && total.equals(mLastTotal)) return;
-            mLastTotal = total;
+            // ★ 2026-10-25：记录「文本最后一次**变化**的时间」。
+            //   收尾判据从「多久没收到帧」改成「多久文本没变化」—— 服务端在用户说完后
+            //   可能还在持续重发同样的结果（实测同句连发 4 次），那时「没有新帧」永远
+            //   不成立，只能等 60s 上限或兜底阈值，表现就是「说完了还红着 3 秒」。
+            boolean changed = !total.equals(mLastTotal);
+            if (changed) {
+                mTextChangedAt = System.currentTimeMillis();
+                mLastTotal = total;
+            }
+            // 同一份文本的重复帧（服务端二遍/三遍重发）不刷 UI，但上面两个计时已经刷新
+            if (!anyFinal && !changed) return;
             if (anyFinal) {
                 Log.i(TAG, "result final(pending): " + total);
             } else if (DEBUG_FRAME_LOG) {

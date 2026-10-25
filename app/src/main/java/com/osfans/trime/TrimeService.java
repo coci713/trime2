@@ -1327,27 +1327,74 @@ public class TrimeService extends InputMethodService {
     //   会话收尾时 finishVoiceComposing() 定稿（下划线消失）。
     // ═══════════════════════════════════════════════════════════════
 
+    /**
+     * 上一次写进输入框的语音 composing 文本。
+     * ★ 2026-10-25：用来发现「用户已经点了发送」—— App 发送后会清空输入框，
+     * 我们再按整场累积文本写一遍就会把已发出去的内容重复写出来。
+     * 详见 {@link #isVoiceComposingIntact()}。
+     */
+    private String mVoiceComposing = "";
+
     /** 语音实时上屏：把识别中的文本作为 composing 写进输入框（带下划线，可被后续修正版整体替换）。 */
     public void setVoiceComposingText(CharSequence text) {
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return;
+        mVoiceComposing = text == null ? "" : text.toString();
         ic.setComposingText(text == null ? "" : text, 1);
     }
 
     /** 语音定稿：把输入框里的 composing 转成正式文本（去掉下划线）。 */
     public void finishVoiceComposing() {
         InputConnection ic = getCurrentInputConnection();
+        mVoiceComposing = "";
         if (ic != null) ic.finishComposingText();
     }
 
     /** 语音取消：把输入框里的 composing 整个删掉（连同已显示的字）。 */
     public void clearVoiceComposing() {
         InputConnection ic = getCurrentInputConnection();
+        mVoiceComposing = "";
         if (ic == null) return;
         // setComposingText("") 在标准实现里会清空 composing 区；个别输入框不会，
         // 再补一次 finishComposingText 收尾（此时 composing 已空，等于无操作）。
         ic.setComposingText("", 1);
         ic.finishComposingText();
+    }
+
+    /**
+     * 开新语音会话前清掉「上次写了什么」的记录。
+     * 新会话时输入框里是什么状态完全未知（可能用户已经发走了、也可能手动改过），
+     * 拿旧记录去比对会误判成「被接管」，把新会话的头一帧显示吞掉。
+     */
+    public void resetVoiceComposing() {
+        mVoiceComposing = "";
+    }
+
+    /**
+     * 我们上次写进输入框的语音 composing 现在还在不在（没被 App 或用户动过）。
+     * <p>
+     * 用来发现「用户点了发送」：聊天类 App 在发送后会清空输入框（并把 composing 提交掉），
+     * 此时如果还按「整场累积文本」继续 setComposingText，就会把**已经发出去的那段**
+     * 又写一遍 —— 用户看到的就是「发送后麦克风还在收，然后已发送的文字 + 新文字全再来一次」。
+     * <p>
+     * 判据故意宽松：只比对尾部 12 个字（长文本整段比容易被 App 的行内样式/富文本改写干扰），
+     * 拿不到文本时一律返回 true（宁可漏判，也不要误判成「被接管」把正常语音掐断）。
+     */
+    public boolean isVoiceComposingIntact() {
+        String expect = mVoiceComposing == null ? "" : mVoiceComposing;
+        if (expect.isEmpty()) return true; // 还没写过东西，无从判断
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return true;
+        int probe = Math.min(12, expect.length());
+        String tail = expect.substring(expect.length() - probe);
+        CharSequence before;
+        try {
+            before = ic.getTextBeforeCursor(Math.min(expect.length(), 200), 0);
+        } catch (Throwable e) {
+            return true; // 个别输入框不支持读光标前文本
+        }
+        if (before == null) return true;
+        return before.toString().endsWith(tail);
     }
 
     /**
