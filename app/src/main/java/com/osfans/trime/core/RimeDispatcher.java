@@ -39,18 +39,34 @@ public final class RimeDispatcher {
                 return null;
             }
         }
-        // ★ 仅 debug：统计「调用线程同步等待 Rime」的耗时，用于分析按键跟手性。
-        //   结论（2026-10-25 实测）：主线程调用占 83%，平均 2.16ms / 峰值 14.95ms。
+        // ★ 仅 debug：把「调用线程总等待(wait)」和「block 在引擎线程上真正执行(exec)」分开测，
+        //   wait - exec 就是 .get() 这套跨线程同步本身的净开销（线程唤醒 + Future + 上下文切换）。
+        //   结论（2026-10-25 实测，见文件末尾注释）：overhead 只有零点几毫秒，
+        //   主线程等待的大头是引擎自己算的时间，不是 .get()。
         final long t0 = System.nanoTime();
         final boolean onMain = isMainThread();
+        final java.util.concurrent.atomic.AtomicLong exStart =
+                new java.util.concurrent.atomic.AtomicLong(0);
+        final java.util.concurrent.atomic.AtomicLong exEnd =
+                new java.util.concurrent.atomic.AtomicLong(0);
+        Callable<T> timed = () -> {
+            exStart.set(System.nanoTime());
+            try {
+                return block.call();
+            } finally {
+                exEnd.set(System.nanoTime());
+            }
+        };
         T result = null;
         try {
             //return block.call();
-            result = executor.submit(block).get(2,TimeUnit.SECONDS);
+            result = executor.submit(timed).get(2,TimeUnit.SECONDS);
         } catch (Exception e) {
             e.printStackTrace();
         }
-        perfRecord(System.nanoTime() - t0, onMain);
+        long waitNs = System.nanoTime() - t0;
+        long execNs = exEnd.get() - exStart.get();
+        perfRecord(waitNs, execNs, onMain);
         return result;
     }
 
@@ -63,6 +79,12 @@ public final class RimeDispatcher {
     private static final java.util.concurrent.atomic.AtomicLong sMainMaxNs = new java.util.concurrent.atomic.AtomicLong();
     private static final java.util.concurrent.atomic.AtomicLong sOver4 = new java.util.concurrent.atomic.AtomicLong();
     private static final java.util.concurrent.atomic.AtomicLong sOver16 = new java.util.concurrent.atomic.AtomicLong();
+    // exec = block 在引擎线程上真正执行的时间；overhead = wait - exec
+    private static final java.util.concurrent.atomic.AtomicLong sExecSumNs = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong sExecMaxNs = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong sOhSumNs = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong sOhMaxNs = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong sOhMinNs = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
 
     private static boolean isMainThread() {
         try {
@@ -72,11 +94,17 @@ public final class RimeDispatcher {
         }
     }
 
-    private static void perfRecord(long ns, boolean onMain) {
+    private static void perfRecord(long ns, long execNs, boolean onMain) {
         try {
             long n = sN.incrementAndGet();
             sSumNs.addAndGet(ns);
             bumpMax(sMaxNs, ns);
+            sExecSumNs.addAndGet(execNs);
+            bumpMax(sExecMaxNs, execNs);
+            long oh = ns - execNs;
+            sOhSumNs.addAndGet(oh);
+            bumpMax(sOhMaxNs, oh);
+            bumpMin(sOhMinNs, oh);
             if (onMain) {
                 sMainN.incrementAndGet();
                 sMainSumNs.addAndGet(ns);
@@ -85,6 +113,39 @@ public final class RimeDispatcher {
             if (ns >= 4_000_000L) sOver4.incrementAndGet();
             if (ns >= 16_000_000L) sOver16.incrementAndGet();
             if (n % 30 == 0) perfDump(n);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void bumpMin(java.util.concurrent.atomic.AtomicLong ref, long v) {
+        long prev;
+        do {
+            prev = ref.get();
+        } while (v < prev && !ref.compareAndSet(prev, v));
+    }
+
+    // ===== 临时埋点②：候选栏刷新（CandidateView.show）耗时 =====
+    private static final java.util.concurrent.atomic.AtomicLong sCandN = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong sCandSum = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong sCandMax = new java.util.concurrent.atomic.AtomicLong();
+
+    public static void perfCandidate(long ns) {
+        try {
+            long n = sCandN.incrementAndGet();
+            sCandSum.addAndGet(ns);
+            bumpMax(sCandMax, ns);
+            if (n % 30 == 0) {
+                String line = String.format(java.util.Locale.US,
+                        "CandPerf n=%d show avg=%.2fms max=%.2fms", n,
+                        sCandSum.get() / 1e6 / n, sCandMax.get() / 1e6);
+                android.util.Log.w("RimePerf", line);
+                try {
+                    java.io.File f = new java.io.File(
+                            com.androlua.LuaApplication.getInstance().getFilesDir(), "rimeperf.log");
+                    java.io.FileWriter w = new java.io.FileWriter(f, true);
+                    w.write(line + "\n");
+                    w.close();
+                } catch (Throwable ignored) {}
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -100,11 +161,11 @@ public final class RimeDispatcher {
         long ms = sMainSumNs.get();
         long all = sSumNs.get();
         String line = String.format(java.util.Locale.US,
-                "RimePerf n=%d main=%d(%.0f%%) mainAvg=%.2fms mainMax=%.2fms | allAvg=%.2fms allMax=%.2fms | >=4ms:%d >=16ms:%d",
+                "RimePerf n=%d main=%d(%.0f%%) | wait avg=%.2f max=%.2f | exec avg=%.2f max=%.2f | overhead avg=%.3f min=%.3f max=%.3f",
                 n, mn, n == 0 ? 0 : mn * 100.0 / n,
-                mn == 0 ? 0 : ms / 1e6 / mn, sMainMaxNs.get() / 1e6,
                 all / 1e6 / n, sMaxNs.get() / 1e6,
-                sOver4.get(), sOver16.get());
+                sExecSumNs.get() / 1e6 / n, sExecMaxNs.get() / 1e6,
+                sOhSumNs.get() / 1e6 / n, sOhMinNs.get() / 1e6, sOhMaxNs.get() / 1e6);
         android.util.Log.w("RimePerf", line);
         try {
             java.io.File f = new java.io.File(
