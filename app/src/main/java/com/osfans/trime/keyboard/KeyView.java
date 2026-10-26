@@ -1415,6 +1415,41 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     }
 
     // --- 7. 内部类与 Runnables ---
+
+    /**
+     * 按键振动统一入口（★ 2026-10-26）。
+     *
+     * <p>以前每个调用点自己写 {@code KeyboardPrefs.vibrateOnKeyPress() || style.isVibrationEnabled()}，
+     * 于是「设置里关掉」只是不再**强制**开启，主题样式里配的那一份照样执行 —— 用户把
+     * 「按键振动」关掉后键盘依旧振，开关形同失效。现在全部过 {@link KeyboardPrefs} 的三态总闸
+     * （follow / always / never），never 就是真的一个都不振。
+     *
+     * @param repeat 长按重复 / 滑动重复时为 true（重复振动有独立开关）
+     */
+    private void doVibrate(KeyStyle style, int haptic, boolean repeat) {
+        boolean on = repeat
+                ? KeyboardPrefs.shouldVibrateOnRepeat(style)
+                : KeyboardPrefs.shouldVibrate(style);
+        if (!on) return;
+        VibrationEffect ve = style == null ? null : style.getVibrationEffect();
+        if (ve != null) {
+            ThemeManager.vibrate(ve);
+        } else {
+            performHapticFeedback(haptic, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+        }
+    }
+
+    /** 按键声音统一入口，语义同 {@link #doVibrate}。 */
+    private void doSound(KeyStyle style) {
+        if (!KeyboardPrefs.shouldSound(style)) return;
+        int sound = style == null ? -1 : style.getSoundEffect();
+        if (sound > 0) {
+            ThemeManager.play(sound);
+        } else {
+            playSoundEffect(SoundEffectConstants.CLICK);
+        }
+    }
+
     private final Runnable mLongClickRunnable = new Runnable() {
         @Override
         public void run() {
@@ -1466,29 +1501,8 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
                 setPressed(false);
                 return;
             }
-            if (mKeyStyle.getLongClickKeyStyle().isVibrationEnabled()) {
-                VibrationEffect ve = mKeyStyle.getLongClickKeyStyle().getVibrationEffect();
-                if (ve != null) {
-                    ThemeManager.vibrate(ve);
-                } else {
-                    boolean ret = performHapticFeedback(
-                            HapticFeedbackConstants.LONG_PRESS,
-                            HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
-                    );
-                }
-            }
-            if (mKeyStyle.getLongClickKeyStyle().isSoundEnabled()) {
-                int sound = mKeyStyle.getLongClickKeyStyle().getSoundEffect();
-                if (sound > 0) {
-                    ThemeManager.play(sound);
-                } else {
-                    playSoundEffect(SoundEffectConstants.CLICK);
-                }
-            }
-            //performHapticFeedback(
-            //        HapticFeedbackConstants.LONG_PRESS,
-            //        HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
-            //);
+            doVibrate(mKeyStyle.getLongClickKeyStyle(), HapticFeedbackConstants.LONG_PRESS, false);
+            doSound(mKeyStyle.getLongClickKeyStyle());
             mLongClicked = true;
             if (mKey.isShift()) {
                 ModifierState.setShiftLock(true);
@@ -1577,30 +1591,9 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         @Override
         public void run() {
             if (!isPressed()) return;
-            // ★ 2026-10-15：vibrate_on_key_repeat 全局开关（开=强制启用）
-            boolean vib = KeyboardPrefs.vibrateOnKeyRepeat()
-                    || mKeyStyle.getLongClickKeyStyle().isVibrationEnabled();
-            boolean snd = KeyboardPrefs.soundOnKeyPress()
-                    || mKeyStyle.getLongClickKeyStyle().isSoundEnabled();
-            if (vib) {
-                VibrationEffect ve = mKeyStyle.getLongClickKeyStyle().getVibrationEffect();
-                if (ve != null) {
-                    ThemeManager.vibrate(ve);
-                } else {
-                    boolean ret = performHapticFeedback(
-                            HapticFeedbackConstants.LONG_PRESS,
-                            HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
-                    );
-                }
-            }
-            if (snd) {
-                int sound = mKeyStyle.getLongClickKeyStyle().getSoundEffect();
-                if (sound > 0) {
-                    ThemeManager.play(sound);
-                } else {
-                    playSoundEffect(SoundEffectConstants.CLICK);
-                }
-            }
+            // ★ 2026-10-26：重复时振动走独立开关，但同样受三态总闸约束（选「关闭」就一律不振）
+            doVibrate(mKeyStyle.getLongClickKeyStyle(), HapticFeedbackConstants.LONG_PRESS, true);
+            doSound(mKeyStyle.getLongClickKeyStyle());
             //performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
             onClick(KeyView.this);
             postDelayed(this, mKeyStyle.getRepeatClickTime());
@@ -1611,25 +1604,8 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         @Override
         public void run() {
             removeCallbacks(this);
-            if (mKeyStyle.getLongClickKeyStyle().isVibrationEnabled()) {
-                VibrationEffect ve = mKeyStyle.getLongClickKeyStyle().getVibrationEffect();
-                if (ve != null) {
-                    ThemeManager.vibrate(ve);
-                } else {
-                    boolean ret = performHapticFeedback(
-                            HapticFeedbackConstants.LONG_PRESS,
-                            HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
-                    );
-                }
-            }
-            if (mKeyStyle.getLongClickKeyStyle().isSoundEnabled()) {
-                int sound = mKeyStyle.getLongClickKeyStyle().getSoundEffect();
-                if (sound > 0) {
-                    ThemeManager.play(sound);
-                } else {
-                    playSoundEffect(SoundEffectConstants.CLICK);
-                }
-            }
+            doVibrate(mKeyStyle.getLongClickKeyStyle(), HapticFeedbackConstants.LONG_PRESS, true);
+            doSound(mKeyStyle.getLongClickKeyStyle());
             //performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
             if (direction != SWIPE_NONE) {
                 Event ev = mKey.getEvent(direction);
@@ -1687,27 +1663,9 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             // 记录触点，供按下水波涟漪用（涟漪从手指点的地方炸开）
             mDownX = event.getX();
             mDownY = event.getY();
-            // ★ 2026-10-15：sound_on_keypress / vibrate_on_key_press 全局开关 = 强制启用（开=无视样式强制有）
-            if (KeyboardPrefs.soundOnKeyPress() || mKeyStyle.isSoundEnabled()) {
-                int sound = mKeyStyle.getSoundEffect();
-                if (sound > 0) {
-                    ThemeManager.play(sound);
-                } else {
-                    playSoundEffect(SoundEffectConstants.CLICK);
-                }
-            }
-            boolean vibrate = KeyboardPrefs.vibrateOnKeyPress() || mKeyStyle.isVibrationEnabled();
-            if (vibrate) {
-                VibrationEffect ve = mKeyStyle.getVibrationEffect();
-                if (ve != null) {
-                    ThemeManager.vibrate(ve);
-                } else {
-                    boolean ret = performHapticFeedback(
-                            HapticFeedbackConstants.KEYBOARD_TAP,
-                            HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
-                    );
-                }
-            }
+            // ★ 2026-10-26：振动 / 声音全部走三态总闸（follow=看主题 / always=全有 / never=全关）
+            doSound(mKeyStyle);
+            doVibrate(mKeyStyle, HapticFeedbackConstants.KEYBOARD_TAP, false);
         }
 
         // A. 异形按键检测 (ACTION_DOWN)

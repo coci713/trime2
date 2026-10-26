@@ -10,6 +10,7 @@ import android.os.Bundle;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.preference.EditTextPreference;
+import androidx.preference.ListPreference;
 import androidx.preference.Preference;
 import androidx.preference.PreferenceFragmentCompat;
 import androidx.preference.SeekBarPreference;
@@ -52,6 +53,8 @@ public class KeyboardPrefFragment extends PreferenceFragmentCompat
 
     @Override
     public void onCreatePreferences(@Nullable Bundle savedInstanceState, String rootKey) {
+        // 先迁移旧布尔开关（振动/声音 → 三态），必须在 setPreferencesFromResource 之前
+        KeyboardPrefs.migrateFeedbackModes();
         setPreferencesFromResource(R.xml.keyboard_prefs, rootKey);
 
         // 滑杆的 0 值映射为「跟随」，其余显示实际值
@@ -61,6 +64,12 @@ public class KeyboardPrefFragment extends PreferenceFragmentCompat
         // 长按延时 / 重复间隔：跟随主题开关 + 读主题值的滑杆
         mapThemeSeek(KeyboardPrefs.KEY_LONG_PRESS_TIMEOUT, KeyboardPrefs.FOLLOW_LONG_PRESS_TIMEOUT);
         mapThemeSeek(KeyboardPrefs.KEY_REPEAT_INTERVAL, KeyboardPrefs.FOLLOW_REPEAT_INTERVAL);
+
+        // ★ 2026-10-26 按键振动 / 声音：三态，摘要里直接写出「主题到底配没配」
+        bindFeedbackMode(KeyboardPrefs.VIBRATE_MODE, KeyboardPrefs::vibrateMode,
+                "振动", KeyboardPrefs::themeVibrateEnabled);
+        bindFeedbackMode(KeyboardPrefs.SOUND_MODE, KeyboardPrefs::soundMode,
+                "声音", KeyboardPrefs::themeSoundEnabled);
 
         // ★ 2026-10-22 剪贴板同步：轮询间隔摘要 + 配置回显 + 「立即同步」按钮
         setupClipSync();
@@ -106,6 +115,40 @@ public class KeyboardPrefFragment extends PreferenceFragmentCompat
                 return true;
             });
         }
+    }
+
+    /**
+     * 按键振动 / 声音的三态摘要。
+     *
+     * <p>关键是「跟随主题」这一档要把主题的真实状态写出来 —— 以前用户根本没法判断
+     * 主题到底配没配声音（主题没配 sound_effect 时会回落到系统点击音，系统「触摸音效」
+     * 关着就彻底没声，看起来像开关坏了）。
+     *
+     * @param modeKey    三态存值 key
+     * @param modeGetter 读当前有效三态（含旧布尔开关的迁移推断）
+     * @param what       「振动」/「声音」，拼句子用
+     * @param themeHas   主题 key 样式里有没有开这项
+     */
+    private void bindFeedbackMode(String modeKey,
+                                  java.util.function.Supplier<String> modeGetter,
+                                  String what,
+                                  java.util.function.BooleanSupplier themeHas) {
+        ListPreference p = findPreference(modeKey);
+        if (p == null) return;
+        p.setSummaryProvider(pref -> {
+            String m = modeGetter.get();
+            if (KeyboardPrefs.FB_NEVER.equals(m)) {
+                return "已关闭：任何按键都不" + (what.equals("振动") ? "振动" : "出声");
+            }
+            if (KeyboardPrefs.FB_ALWAYS.equals(m)) {
+                return "所有按键都" + (what.equals("振动") ? "振动" : "出声") + "（无视主题样式）";
+            }
+            boolean has = themeHas.getAsBoolean();
+            return has
+                    ? "跟随主题：当前主题的 key 样式已开启" + what
+                    : "跟随主题：当前主题的 key 样式没有配置" + what + "，按键不会"
+                            + (what.equals("振动") ? "振动" : "出声");
+        });
     }
 
     private void bindTextSummary(String key, String emptyText) {

@@ -42,6 +42,19 @@ public class KeyboardPrefs {
     public static final String VIBRATE_ON_KEY_PRESS = "vibrate_on_key_press";
     public static final String VIBRATE_ON_KEY_RELEASE = "vibrate_on_key_release";
     public static final String VIBRATE_ON_KEY_REPEAT = "vibrate_on_key_repeat";
+
+    // ---- ★ 2026-10-26 按键反馈三态 ----
+    // 旧版只有一个布尔开关，语义是「开=无视主题强制有，关=跟随主题」。
+    // 结果就是用户把「按键振动」关掉之后，只要主题样式里写了 vibration_enabled=true 照样振，
+    // 看起来像开关失效。现在改成显式三态，让「关闭」真的能关死：
+    //   follow = 主题样式说了算（默认，保持既有手感）
+    //   always = 所有按键都振 / 都有声（无视主题）
+    //   never  = 彻底关掉（连主题配置的也不执行）
+    public static final String VIBRATE_MODE = "vibrate_mode";
+    public static final String SOUND_MODE = "sound_mode";
+    public static final String FB_FOLLOW = "follow";
+    public static final String FB_ALWAYS = "always";
+    public static final String FB_NEVER = "never";
     public static final String VIBRATION_DURATION = "vibrate_duration";
     public static final String VIBRATION_AMPLITUDE = "vibrate_amplitude";
 
@@ -114,6 +127,8 @@ public class KeyboardPrefs {
         VIBRATE_ON_KEY_PRESS,
         VIBRATE_ON_KEY_RELEASE,
         VIBRATE_ON_KEY_REPEAT,
+        SOUND_MODE,
+        VIBRATE_MODE,
         SPEAK_ON_KEYPRESS,
         SPEAK_ON_COMMIT,
         POPUP_ON_KEY_PRESS,
@@ -245,6 +260,81 @@ public class KeyboardPrefs {
 
     public static void soundOnKeyPress(boolean v) {
         putBool(SOUND_ON_KEYPRESS, v);
+    }
+
+    // ---- ★ 2026-10-26 按键反馈三态（替代上面那两个布尔的判断语义）----
+
+    /**
+     * 读三态；老版本只有布尔开关时做一次迁移。
+     *
+     * <p>迁移规则：用户**显式**关掉过（key 存在且为 false）⇒ never，
+     * 这样「我明明关了还在振」的老问题不会在升级后继续存在；
+     * 没动过（key 不存在）⇒ follow，保持主题原有的手感。
+     */
+    private static String readMode(String modeKey, String legacyBoolKey) {
+        SharedPreferences p = pref();
+        String v = p.getString(modeKey, null);
+        if (v != null) return v;
+        String migrated = (p.contains(legacyBoolKey) && !p.getBoolean(legacyBoolKey, false))
+                ? FB_NEVER : FB_FOLLOW;
+        // 顺手落库：否则设置页的 ListPreference 会显示自己的 defaultValue，
+        // 和摘要里算出来的有效值对不上（一个显示「跟随主题」，一个说「已关闭」）。
+        p.edit().putString(modeKey, migrated).apply();
+        return migrated;
+    }
+
+    /**
+     * 把旧布尔开关一次性迁移成三态。
+     *
+     * <p>必须在 {@code setPreferencesFromResource} **之前**调用：ListPreference 在 bind 时
+     * 就把当前值缓存进 {@code mValue} 了，迁移晚了会让单选项和摘要各说一套。
+     */
+    public static void migrateFeedbackModes() {
+        readMode(VIBRATE_MODE, VIBRATE_ON_KEY_PRESS);
+        readMode(SOUND_MODE, SOUND_ON_KEYPRESS);
+    }
+
+    public static String vibrateMode() {
+        return readMode(VIBRATE_MODE, VIBRATE_ON_KEY_PRESS);
+    }
+
+    public static void vibrateMode(String v) {
+        putString(VIBRATE_MODE, v);
+    }
+
+    public static String soundMode() {
+        return readMode(SOUND_MODE, SOUND_ON_KEYPRESS);
+    }
+
+    public static void soundMode(String v) {
+        putString(SOUND_MODE, v);
+    }
+
+    /**
+     * 振动总闸。{@code style} 传当前按键的 KeyStyle（可为 null ⇒ 只按三态判断）。
+     *
+     * <p>所有会振动的路径（按下 / 长按 / 重复 / 滑动重复）都必须过这一道，
+     * 否则「关闭振动」又会漏出主题样式里配的那一份。
+     */
+    public static boolean shouldVibrate(com.osfans.trime.theme.KeyStyle style) {
+        String m = vibrateMode();
+        if (FB_NEVER.equals(m)) return false;
+        if (FB_ALWAYS.equals(m)) return true;
+        return style != null && style.isVibrationEnabled();
+    }
+
+    /** 长按重复时是否振动：主闸通过，或「没被彻底关掉 且 勾了重复振动」。 */
+    public static boolean shouldVibrateOnRepeat(com.osfans.trime.theme.KeyStyle style) {
+        if (shouldVibrate(style)) return true;
+        return !FB_NEVER.equals(vibrateMode()) && vibrateOnKeyRepeat();
+    }
+
+    /** 声音总闸，语义同 {@link #shouldVibrate}。重复时也走这一个（声音没有单独的重复开关）。 */
+    public static boolean shouldSound(com.osfans.trime.theme.KeyStyle style) {
+        String m = soundMode();
+        if (FB_NEVER.equals(m)) return false;
+        if (FB_ALWAYS.equals(m)) return true;
+        return style != null && style.isSoundEnabled();
     }
 
     public static int soundVolume() {
@@ -381,6 +471,29 @@ public class KeyboardPrefs {
             return ThemeManager.getStyle().getStyle("key").getInt("repeat_click_time", 200);
         } catch (Throwable t) {
             return 200;
+        }
+    }
+
+    /**
+     * 主题 key 样式里到底有没有开振动 / 声音。
+     *
+     * <p>设置页把它写进摘要里 —— 「声音」以前最大的问题就是看不出到底生效没有：
+     * 主题没配 sound_effect 时回落到系统点击音，而系统「触摸音效」关着就完全没声，
+     * 用户无从判断。现在摘要直接告诉他是「主题配了」还是「主题没配」。
+     */
+    public static boolean themeVibrateEnabled() {
+        try {
+            return ThemeManager.getStyle().getStyle("key").get("vibration_enabled").toboolean();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public static boolean themeSoundEnabled() {
+        try {
+            return ThemeManager.getStyle().getStyle("key").get("sound_enabled").toboolean();
+        } catch (Throwable t) {
+            return false;
         }
     }
 

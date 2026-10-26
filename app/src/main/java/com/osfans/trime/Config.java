@@ -72,12 +72,27 @@ public class Config {
         return new File(getScriptsDir(), name).getAbsolutePath();
     }
 
+    /**
+     * 方案组列表 = {@code <数据目录>/schemas/} 下的子目录名。
+     *
+     * <p>★ 2026-10-26：原来直接 {@code dir.list()}，会把误放进来的普通文件也当成方案组
+     * 列进对话框（用户点进去只会得到一个不存在的目录）。现在只收目录，并跳过隐藏项。
+     */
     public static String[] getGroups() {
         File dir = new File(getDataDir(), "schemas");
-        String[] list = dir.list();
+        File[] list = dir.listFiles(new FilenameFilter() {
+            @Override
+            public boolean accept(File d, String name) {
+                return !name.startsWith(".") && new File(d, name).isDirectory();
+            }
+        });
         if (list == null)
-            list = new String[0];
-        return list;
+            return new String[0];
+        String[] names = new String[list.length];
+        for (int i = 0; i < list.length; i++) {
+            names[i] = list[i].getName();
+        }
+        return names;
     }
 
     public static void setGroup(String s) {

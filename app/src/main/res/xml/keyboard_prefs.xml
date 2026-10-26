@@ -15,11 +15,12 @@
 
     <PreferenceCategory android:title="按键反馈">
 
-        <SwitchPreference
-            android:defaultValue="false"
-            android:key="sound_on_keypress"
-            android:title="按键声音"
-            android:summary="开启后无视主题样式，所有按键都有声音" />
+        <ListPreference
+            android:defaultValue="follow"
+            android:entries="@array/sound_mode_entries"
+            android:entryValues="@array/sound_mode_values"
+            android:key="sound_mode"
+            android:title="按键声音" />
 
         <SeekBarPreference
             android:defaultValue="-1"
@@ -29,16 +30,18 @@
             app:showSeekBarValue="false"
             android:summary="系统默认；拖动即按百分比覆盖" />
 
-        <SwitchPreference
-            android:defaultValue="false"
-            android:key="vibrate_on_key_press"
-            android:title="按键振动"
-            android:summary="开启后无视主题样式，所有按键都振动" />
+        <ListPreference
+            android:defaultValue="follow"
+            android:entries="@array/vibrate_mode_entries"
+            android:entryValues="@array/vibrate_mode_values"
+            android:key="vibrate_mode"
+            android:title="按键振动" />
 
         <SwitchPreference
             android:defaultValue="false"
             android:key="vibrate_on_key_repeat"
-            android:title="长按重复时振动" />
+            android:title="长按重复时振动"
+            android:summary="仅在「按键振动」为「跟随主题」时额外生效；选「关闭振动」则一律不振" />
     </PreferenceCategory>
 
     <PreferenceCategory android:title="手势与延时">
