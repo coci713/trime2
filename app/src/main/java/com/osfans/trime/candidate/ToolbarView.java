@@ -187,7 +187,7 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         mDictHintHandler.removeCallbacks(mDictHintTimeout);
         mDictHintShowing = false;
         try {
-            if (mToolbarStyle.get("schema_switches").optboolean(false) && !Rime.getCurrentRimeSchema().equals(".default")) {
+            if (Rime.isEngineAvailable() && mToolbarStyle.get("schema_switches").optboolean(false) && !Rime.getCurrentRimeSchema().equals(".default")) {
                 RimeSchema currentRimeSchema = new RimeSchema(Rime.getCurrentRimeSchema());
                 List<RimeSchema.Switch> switches = currentRimeSchema.getSwitches();
                 for (RimeSchema.Switch aSwitch : switches) {

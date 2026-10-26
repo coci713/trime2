@@ -292,12 +292,36 @@ public class Config {
         Function.getPref(LuaApplication.getInstance()).edit().putInt("small_mode_gravity", g).commit();
     }
 
+    // ===== small_mode / float_mode 的本地缓存（2026-10-26）=====
+    // 这两个是 rime option，但调用点极其频繁：onComputeInsets（每次布局）、
+    // RootInputView 各处尺寸计算都会读。原来每次都直调 Rime.getRimeOption()（JNI，主线程），
+    // 部署期间（exitRime→startRime 窗口）就会在引擎重建途中创建 session 而崩溃
+    // （2026-10-25 22:12 marisa::StringTable SIGSEGV）。
+    // 现在改成读缓存：启动/部署结束后在引擎线程上刷新一次，之后由 OptionMessage 增量更新。
+    private static volatile boolean sSmallModeCached = false;
+    private static volatile boolean sFloatModeCached = false;
+
+    /** 部署/重建 session 后，运行时 option 回到默认值 false。 */
+    public static void resetCachedOptions() {
+        sSmallModeCached = false;
+        sFloatModeCached = false;
+    }
+
+    /** 收到 OptionMessage 时增量更新缓存（不需要 JNI）。 */
+    public static void setCachedOption(String name, boolean value) {
+        if ("small_mode".equals(name)) {
+            sSmallModeCached = value;
+        } else if ("float_mode".equals(name)) {
+            sFloatModeCached = value;
+        }
+    }
+
     public static boolean isSmallMode() {
-        return Rime.getRimeOption("small_mode");
-        //return Function.getPref(LuaApplication.getInstance()).getBoolean("small_mode", false)|| isFloatMode();
+        return sSmallModeCached;
     }
 
     public static void setSmallMode(boolean b) {
+        sSmallModeCached = b;
         Function.getPref(LuaApplication.getInstance()).edit().putBoolean("small_mode", b).commit();
     }
 
@@ -311,12 +335,12 @@ public class Config {
     }
 
     public static void setFloatMode(boolean b) {
+        sFloatModeCached = b;
         Function.getPref(LuaApplication.getInstance()).edit().putBoolean("float_mode", b).commit();
     }
 
     public static boolean isFloatMode() {
-        return Rime.getRimeOption("float_mode");
-        //return Function.getPref(LuaApplication.getInstance()).getBoolean("float_mode", false);
+        return sFloatModeCached;
     }
 
     public static void setFloatModeX(float x) {

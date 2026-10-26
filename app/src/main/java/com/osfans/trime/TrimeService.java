@@ -1091,8 +1091,11 @@ public class TrimeService extends InputMethodService {
                 mRootInputView.setAsciiMode(msg.getData().isValue());
                 updateRimeOption();
             } else if ("small_mode".equals(msg.getData().getOption())) {
+                // 同步本地缓存：之后 isSmallMode() 不再打 JNI（见 Config.refreshRimeOptions 注释）
+                Config.setCachedOption("small_mode", msg.getData().isValue());
                 mRootInputView.setSmallMode(msg.getData().isValue());
             } else if ("float_mode".equals(msg.getData().getOption())) {
+                Config.setCachedOption("float_mode", msg.getData().isValue());
                 mRootInputView.setFloatMode(msg.getData().isValue());
             } else {
                 updateRimeOption();

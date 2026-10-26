@@ -7,6 +7,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -26,47 +27,79 @@ public final class RimeDispatcher {
 
     private static final long JOB_WAITING_LIMIT = 2000L; // ms
 
-    // 使用固定大小的线程池
-    private final ExecutorService executor = Executors.newFixedThreadPool(1);
-
+    /**
+     * 同步执行一段 JNI 代码，并返回结果。
+     *
+     * <p>⚠️ 2026-10-26 改：**必须投递到 rime-main 那一条队列上执行**，不能再走独立线程池。
+     * 之前用 {@code Executors.newFixedThreadPool(1)}，任务跑在 pool-N 线程，
+     * 而 {@code nativeStartup()} / {@code nativeFinalize()} 跑在 rime-main 线程，
+     * 两者对同一份 librime 引擎**没有任何互斥**。部署（exitRime + startRime）期间
+     * 另一条线程进来做 JNI，就会在引擎重建途中创建 session / 读半写好的 .table.bin，
+     * 表现为 marisa::StringTable 里的 SIGSEGV（2026-10-25 22:12 真机崩溃即此）。
+     *
+     * <p>现在改成与上游 fcitx5-android 相同的模型：唯一 rime-main 线程消费队列，
+     * startup / finalize / 所有 JNI 全部串行，天然互斥。
+     */
     public <T> T submit(Callable<T> block) {
-        // release 包走这条干净路径（R8 会把下面的埋点当死代码删掉）
-        if (!com.osfans.trime.BuildConfig.DEBUG) {
+        return submit(block, JOB_WAITING_LIMIT);
+    }
+
+    public <T> T submit(Callable<T> block, long timeoutMs) {
+        // 0) 已经在 rime-main 上（例如部署任务里又调了 Rime 的方法）：
+        //    直接执行，绝不能入队再 get()，否则就是自己等自己，必定死等到超时。
+        if (Thread.currentThread() == rimeMainThread) {
             try {
-                return executor.submit(block).get(2, TimeUnit.SECONDS);
-            } catch (Exception e) {
+                return block.call();
+            } catch (Throwable e) {
                 e.printStackTrace();
                 return null;
             }
         }
+
+        // 1) 引擎没起来 / 已停止：不执行。此时 native 未初始化或已销毁，跑 JNI 必崩。
+        if (!isRunning.get()) {
+            return null;
+        }
+
+        // release 包走这条干净路径（R8 会把下面的埋点当死代码删掉）
+        final boolean debug = com.osfans.trime.BuildConfig.DEBUG;
+        final long t0 = debug ? System.nanoTime() : 0L;
+        final boolean onMain = debug && isMainThread();
         // ★ 仅 debug：把「调用线程总等待(wait)」和「block 在引擎线程上真正执行(exec)」分开测，
-        //   wait - exec 就是 .get() 这套跨线程同步本身的净开销（线程唤醒 + Future + 上下文切换）。
-        //   结论（2026-10-25 实测，见文件末尾注释）：overhead 只有零点几毫秒，
-        //   主线程等待的大头是引擎自己算的时间，不是 .get()。
-        final long t0 = System.nanoTime();
-        final boolean onMain = isMainThread();
+        //   wait - exec 就是跨线程同步本身的净开销。
+        //   结论（2026-10-25 实测）：overhead 只有 0.29ms，不是瓶颈。
         final java.util.concurrent.atomic.AtomicLong exStart =
-                new java.util.concurrent.atomic.AtomicLong(0);
+                debug ? new java.util.concurrent.atomic.AtomicLong(0) : null;
         final java.util.concurrent.atomic.AtomicLong exEnd =
-                new java.util.concurrent.atomic.AtomicLong(0);
-        Callable<T> timed = () -> {
-            exStart.set(System.nanoTime());
-            try {
-                return block.call();
-            } finally {
-                exEnd.set(System.nanoTime());
-            }
-        };
+                debug ? new java.util.concurrent.atomic.AtomicLong(0) : null;
+
+        Callable<T> job = block;
+        if (debug) {
+            job = () -> {
+                exStart.set(System.nanoTime());
+                try {
+                    return block.call();
+                } finally {
+                    exEnd.set(System.nanoTime());
+                }
+            };
+        }
+
+        FutureTask<T> task = new FutureTask<>(job);
+        queue.offer(new WrappedRunnable(task));
+
         T result = null;
         try {
-            //return block.call();
-            result = executor.submit(timed).get(2,TimeUnit.SECONDS);
+            result = task.get(timeoutMs, TimeUnit.MILLISECONDS);
         } catch (Exception e) {
             e.printStackTrace();
         }
-        long waitNs = System.nanoTime() - t0;
-        long execNs = exEnd.get() - exStart.get();
-        perfRecord(waitNs, execNs, onMain);
+
+        if (debug) {
+            long waitNs = System.nanoTime() - t0;
+            long execNs = exEnd.get() - exStart.get();
+            perfRecord(waitNs, execNs, onMain);
+        }
         return result;
     }
 
@@ -242,6 +275,8 @@ public final class RimeDispatcher {
     private final LinkedBlockingQueue<WrappedRunnable> queue = new LinkedBlockingQueue<>();
     private final AtomicBoolean isRunning = new AtomicBoolean(false);
     private final Object lifecycleLock = new Object(); // Replaces Kotlin's Mutex
+    /** 唯一消费队列的引擎线程；用于识别「已经在引擎线程上」以避免自己等自己。 */
+    private volatile Thread rimeMainThread;
 
     // --- Constructor ---
 
@@ -268,6 +303,7 @@ public final class RimeDispatcher {
         internalExecutor.execute(() -> {
             synchronized (lifecycleLock) {
                 if (isRunning.compareAndSet(false, true)) {
+                    rimeMainThread = Thread.currentThread();
                     try {
                         controller.nativeStartup();
 
@@ -286,6 +322,7 @@ public final class RimeDispatcher {
                         Thread.currentThread().interrupt(); // Restore interrupt status
                     } finally {
                         controller.nativeFinalize();
+                        rimeMainThread = null;
                         // Executor is not shut down here, just the loop breaks.
                     }
                 }
@@ -339,6 +376,19 @@ public final class RimeDispatcher {
         } else {
             return new ArrayList<>();
         }
+    }
+
+    /**
+     * 异步投递一段任务到引擎队列（不等待结果）。用于部署这种「耗时几十秒、调用方不该阻塞」的活。
+     *
+     * @return false 表示 dispatcher 未运行，任务没有投递。
+     */
+    public boolean post(Runnable block) {
+        if (!isRunning.get()) {
+            return false;
+        }
+        queue.offer(new WrappedRunnable(block));
+        return true;
     }
 
     /**

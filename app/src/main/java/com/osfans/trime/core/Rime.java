@@ -169,6 +169,57 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
     // Executor for Rime context operations (simulating CoroutineDispatcher)
     private final RimeDispatcher dispatcher;
 
+    /**
+     * 引擎「不可用窗口」的截止时间（{@link SystemClock#elapsedRealtime()}），0 表示当前可用。
+     *
+     * <p>⚠️ 为什么需要它（2026-10-25 22:12 / 10-26 13:39 两次真机崩溃的根因）：
+     * {@code startupRime()} 里最后一步是 {@code rime->start_maintenance(fullCheck)}，
+     * 而 librime 的 {@code Deployer::StartMaintenance()} 是**起一条后台线程**去重写
+     * build/*.table.bin / *.prism.bin 的，函数立刻返回（见 librime src/rime/deployer.cc）。
+     * 也就是说 <b>startRime() 返回 ≠ 部署完成</b>。
+     *
+     * <p>部署（{@code deploy()}）的实现是 {@code exitRime() → startRime()}：session 被销毁后，
+     * 这条后台线程还在重写词库文件。此时任何 JNI 调用都会走到
+     * {@code Rime::session()} 去懒创建 session，进而 {@code Dictionary::Load()} 读到半写好的
+     * 词库文件，表现为 marisa::StringTable / __strncmp 的 SIGSEGV。
+     *
+     * <p>所以：窗口期内 {@link #withRimeContext} 直接短路，UI 侧的直调 JNI 统一用
+     * {@link #isEngineAvailable()} 挡住；窗口由 librime 的 deploy success/failure 消息关闭
+     * （{@code Deployer::Run()} 必定成对发出 start 与 success/failure），另加看门狗兜底。
+     */
+    private static volatile long sEngineDownUntil = 0L;
+
+    /** 引擎当前是否可安全调用 JNI（不在部署/销毁窗口里）。 */
+    public static boolean isEngineAvailable() {
+        long until = sEngineDownUntil;
+        return until == 0L || SystemClock.elapsedRealtime() > until;
+    }
+
+    private static void enterEngineDownWindow(long timeoutMs) {
+        sEngineDownUntil = SystemClock.elapsedRealtime() + timeoutMs;
+    }
+
+    private static void exitEngineDownWindow() {
+        sEngineDownUntil = 0L;
+    }
+
+    // 部署消息的「安静期」释放。
+    // librime 的 Deployer::Run() 是 do-while：一个批次跑完就发一次 success，之后可能还有后续批次
+    // （见 librime src/rime/deployer.cc）。所以收到 success/failure 不能立刻放开窗口，
+    // 要等一段时间内没有新消息、确认维护线程真的收工了再放开。
+    private static final android.os.Handler sGateHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private static final Runnable sEngineRelease = Rime::exitEngineDownWindow;
+
+    private static void scheduleEngineRelease(long delayMs) {
+        sGateHandler.removeCallbacks(sEngineRelease);
+        sGateHandler.postDelayed(sEngineRelease, delayMs);
+    }
+
+    private static void cancelEngineRelease() {
+        sGateHandler.removeCallbacks(sEngineRelease);
+    }
+
     public Rime(Runnable runnable) {
         if (lifecycleImpl.getCurrentState() != RimeLifecycle.State.STOPPED) {
             throw new IllegalStateException("Rime has already been created!");
@@ -178,6 +229,8 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
             @Override
             public void nativeStartup() {
                 Log.w("rime", "nativeStartup: " );
+                // ⚠️ 这里千万别调任何 JNI：startRime() 内部的 start_maintenance 是异步的，
+                //    首次安装/配置变更时它正在重写词库，此时创建 session 会崩（10-26 13:39 实测）。
                 startRime(false);
                 runnable.run();
                 lifecycleImpl.emitState(RimeLifecycle.State.READY);
@@ -186,6 +239,8 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
             @Override
             public void nativeFinalize() {
                 Log.w("rime", "nativeFinalize: " );
+                // 引擎即将销毁：此后一律不允许再碰 JNI（进程通常也快死了）
+                enterEngineDownWindow(24L * 3600 * 1000);
                 exitRime();
             }
         });
@@ -193,11 +248,21 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
 
     // Helper method to run code on the Rime dispatcher (Simulating withContext)
     private <T> T withRimeContext(Callable<T> block) {
-        // In a real Android Java environment, you would use an Executor or a specific Handler/Thread
-        // here to synchronize access to Rime JNI calls. For this conversion, we assume
-        // RimeDispatcher handles execution.
+        // 引擎正在维护/重建：不排队（排队的活会被一个几十秒的部署堵住，UI 直接卡死），
+        // 直接放弃这次调用，等部署结束后 UI 自然会再刷新一次。
+        if (!isEngineAvailable()) {
+            return null;
+        }
         try {
-            return dispatcher.submit(block);
+            return dispatcher.submit(() -> {
+                // 二次检查：任务可能在「入队」到「轮到它执行」之间碰上部署开始
+                // （2026-10-26 13:45 实测：部署任务跑完后，队列里先前排下的任务立刻执行，
+                //   而此时 librime 的维护线程还在重写 userdb，LevelDb::Open 里空指针崩）
+                if (!isEngineAvailable()) {
+                    return null;
+                }
+                return block.call();
+            });
         } catch (Exception e) {
             //Timber.e(e, "Rime context execution failed.");
             return null; // Handle error appropriately
@@ -218,18 +283,41 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
 
     @Override
     public void deploy() {
-        withRimeContext((Callable<String>) () -> {
-            Rime.exitRime();
-            Rime.startRime(true);
-            return null;
-        });
+        restartEngine(true);
     }
+
     public void restart() {
-        withRimeContext((Callable<String>) () -> {
-            Rime.exitRime();
-            Rime.startRime(false);
-            return null;
+        restartEngine(false);
+    }
+
+    /**
+     * 异步重建引擎（exitRime → startRime）。
+     *
+     * <p>⚠️ 必须异步：全量部署要几十秒，而 submit 的等待上限只有 2 秒。
+     * 原来是 {@code withRimeContext{...}}，2 秒后调用方（UI 线程）就往下走了，
+     * 部署却还在后台继续跑，于是 UI 每次布局都去直调 JNI，和部署撞车崩溃。
+     *
+     * <p>进度仍然由 librime 自己抛的 DeployMessage 通知（DeployDialog 一直在监听）。
+     */
+    private void restartEngine(final boolean fullCheck) {
+        // 先只关 10 秒：正常情况下 librime 会立刻发 deploy start，收到后延长到 180 秒；
+        // 万一它连消息都不发（start_maintenance 早退），最多也只卡 10 秒，不会让键盘永久失联。
+        enterEngineDownWindow(10_000L);
+        boolean posted = dispatcher.post(() -> {
+            try {
+                exitRime();
+                // 注意：startRime() 返回时维护线程还在跑（start_maintenance 是异步的），
+                // 所以不能在这里放开窗口，必须等 deploy 消息。
+                startRime(fullCheck);
+            } catch (Throwable e) {
+                Log.w("rime", "restartEngine failed: " + e);
+                exitEngineDownWindow();
+            }
         });
+        if (!posted) {
+            Log.w("rime", "restartEngine skipped: dispatcher not running");
+            exitEngineDownWindow();
+        }
     }
 
     @Override
@@ -557,6 +645,16 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
 
         } else if (message instanceof RimeMessage.DeployMessage) {
             RimeMessage.DeployMessage msg = (RimeMessage.DeployMessage) message;
+            // 部署开始/结束的消息。start ⇒ 维护线程确实起来了，把窗口延长到足够跑完全量部署；
+            // success/failure ⇒ 一个批次结束，安静 1.5s 后才真正放开（可能还有后续批次）。
+            if (msg.getData() == RimeMessage.DeployMessage.State.Start) {
+                cancelEngineRelease();
+                enterEngineDownWindow(180_000L);
+            } else {
+                scheduleEngineRelease(1500);
+                // 部署会重建 session，small_mode / float_mode 这类运行时 option 回到默认 false
+                com.osfans.trime.Config.resetCachedOptions();
+            }
             Context context = LuaApplication.getInstance();
             NotificationManager notificationManager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
             int notificationId = 1001; // 固定 ID 以便更新同一条通知
