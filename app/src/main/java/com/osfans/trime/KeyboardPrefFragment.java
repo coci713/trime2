@@ -103,6 +103,21 @@ public class KeyboardPrefFragment extends PreferenceFragmentCompat
             });
             refreshSmsPermissionSummary();
         }
+        // ★ 2026-10-27：通知使用权 —— vivo 在 provider 层隐藏验证码短信，必须靠通知兜底
+        Preference notif = findPreference("sms_notification_access");
+        if (notif != null) {
+            notif.setOnPreferenceClickListener(p -> {
+                try {
+                    startActivity(new android.content.Intent(
+                            android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+                } catch (Throwable t) {
+                    android.widget.Toast.makeText(requireContext(),
+                            "无法打开通知使用权页面：" + t, android.widget.Toast.LENGTH_SHORT).show();
+                }
+                return true;
+            });
+            refreshSmsNotifSummary();
+        }
         SwitchPreference sw = findPreference(KeyboardPrefs.SMS_CODE_FILL);
         if (sw != null) {
             sw.setOnPreferenceChangeListener((preference, newValue) -> {
@@ -259,6 +274,18 @@ public class KeyboardPrefFragment extends PreferenceFragmentCompat
         mStatusHandler.post(mStatusTick);
         // ★ 2026-10-27：从系统权限框回来时刷新「授权读取短信」那一行的摘要
         refreshSmsPermissionSummary();
+        refreshSmsNotifSummary();
+    }
+
+    /** 通知使用权状态。 */
+    private void refreshSmsNotifSummary() {
+        Preference p = findPreference("sms_notification_access");
+        if (p == null) return;
+        android.content.Context c = getContext();
+        if (c == null) return;
+        p.setSummary(SmsNotificationListener.isEnabled(c)
+                ? "已开启。读库拿不到验证码时（vivo 等机型），改从短信通知里取"
+                : "未开启 —— 点这里去系统设置里勾选「中文2」。vivo 等机型不开这个功能不工作");
     }
 
     /** 权限状态直接写进 summary（Preference.notifyChanged 是 protected，用不了 provider 那条路）。 */

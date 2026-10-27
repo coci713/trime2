@@ -100,6 +100,32 @@ public class SmsCodeReader {
     private long mLastSeenDate = 0;
     private String mLastSeenCode = "";
 
+    /**
+     * 最近一次拿到的验证码（进程内缓存）。
+     *
+     * <p>为什么需要：vivo 上读库读不到验证码短信，只能靠通知通道；而通知到达时用户
+     * 往往**还没点到验证码输入框**（甚至输入法都没起来）。不缓存的话，等用户点输入框
+     * 时这条码已经错过了 —— 而这恰恰是最常见的时序。
+     */
+    private static volatile String sCachedCode;
+    private static volatile long sCachedAt;
+
+    /** 缓存一条验证码（两条通道都会调）。 */
+    public static void cacheCode(String code) {
+        if (TextUtils.isEmpty(code)) return;
+        sCachedCode = code;
+        sCachedAt = System.currentTimeMillis();
+    }
+
+    /** 取缓存；超过 {@code maxAgeMs} 视为过期。 */
+    public static Sms getCached(long maxAgeMs) {
+        String c = sCachedCode;
+        long at = sCachedAt;
+        if (TextUtils.isEmpty(c)) return null;
+        if (System.currentTimeMillis() - at > maxAgeMs) return null;
+        return new Sms(c, "", at);
+    }
+
     private SmsCodeReader() {
     }
 
@@ -119,6 +145,26 @@ public class SmsCodeReader {
     }
 
     /**
+     * 调试日志：同时走 logcat 和写文件。
+     *
+     * <p>为什么要写文件：本机 vivo ROM 的 logcat 缓冲极小（一次 `-d` 往往只剩 20~30 行），
+     * 排查「到底扫到了什么」时根本捞不到。只在 debug 包生效，release 只走 logcat。
+     */
+    static void dlog(String msg) {
+        Log.i(TAG, msg);
+        if (!com.osfans.trime.BuildConfig.DEBUG) return;
+        try {
+            java.io.File f = new java.io.File("/sdcard/Download/sms_debug.log");
+            if (f.length() > 200_000) f.delete();
+            java.io.FileWriter w = new java.io.FileWriter(f, true);
+            w.write(new java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+                    .format(new java.util.Date()) + " " + msg + "\n");
+            w.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
      * 开始监听。重复调用只更新 listener，不会重复注册。
      *
      * @param ctx 任意 Context（内部取 applicationContext）
@@ -130,7 +176,7 @@ public class SmsCodeReader {
         mListener = l;
         if (mObserver != null) return;
         if (!isPermitted(mApp)) {
-            Log.i(TAG, "start: 无 READ_SMS 权限，跳过");
+            dlog( "start: 无 READ_SMS 权限，跳过");
             return;
         }
         mObserver = new ContentObserver(mHandler) {
@@ -148,7 +194,7 @@ public class SmsCodeReader {
         try {
             mApp.getContentResolver().registerContentObserver(
                     Uri.parse("content://sms/"), true, mObserver);
-            Log.i(TAG, "start: observer registered");
+            dlog( "start: observer registered");
         } catch (Throwable t) {
             Log.w(TAG, "start: register failed: " + t);
             mObserver = null;
@@ -160,7 +206,7 @@ public class SmsCodeReader {
         if (mObserver == null || mApp == null) return;
         try {
             mApp.getContentResolver().unregisterContentObserver(mObserver);
-            Log.i(TAG, "stop: observer unregistered");
+            dlog( "stop: observer unregistered");
         } catch (Throwable ignored) {
         }
         mObserver = null;
@@ -190,7 +236,7 @@ public class SmsCodeReader {
         if (dup) return s;
         mLastSeenDate = s.date;
         mLastSeenCode = s.code;
-        Log.i(TAG, "hit: code=" + s.code + " date=" + s.date + " notify=" + notify);
+        dlog( "hit: code=" + s.code + " date=" + s.date + " notify=" + notify);
         if (notify && mListener != null) {
             mListener.onCode(s);
         }
@@ -203,16 +249,28 @@ public class SmsCodeReader {
         Cursor c = null;
         try {
             c = mApp.getContentResolver().query(INBOX, PROJ, null, null, "date DESC");
-            if (c == null) return null;
+            if (c == null) {
+                Log.w(TAG, "query returned null cursor");
+                return null;
+            }
+            dlog( "query: count=" + c.getCount() + " cols=" + c.getColumnCount());
             int n = 0;
             while (c.moveToNext() && n++ < SCAN_LIMIT) {
                 String body = c.getString(0);
                 long date = c.getLong(1);
                 // 结果按时间倒序，一旦超出有效期，后面的只会更老，直接停
-                if (now - date > MAX_AGE_MS) break;
+                if (now - date > MAX_AGE_MS) {
+                    dlog( "row " + n + " 超过有效期，停止");
+                    break;
+                }
                 String code = extractCode(body);
-                if (code != null) return new Sms(code, body, date);
+                if (code != null) {
+                    dlog( "row " + n + " age=" + ((now - date) / 1000) + "s code=" + code
+                            + " body=" + body.substring(0, Math.min(60, body.length())));
+                    return new Sms(code, body, date);
+                }
             }
+            dlog( "扫了 " + Math.min(n, SCAN_LIMIT) + " 条，没有验证码短信");
         } catch (Throwable t) {
             // 没权限 / ROM 拦截 / provider 不存在都会抛，静默即可
             Log.w(TAG, "query failed: " + t);

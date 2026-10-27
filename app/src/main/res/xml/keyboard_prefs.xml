@@ -138,6 +138,11 @@
             android:key="sms_code_permission"
             android:summary="用于读取最近 10 分钟内的验证码短信；纯本地解析，不联网、不保存"
             android:title="授权读取短信" />
+
+        <Preference
+            android:key="sms_notification_access"
+            android:title="通知使用权（vivo 等机型必开）"
+            android:summary="部分系统会向第三方隐藏验证码短信，读库读不到，改从短信通知里取" />
     </PreferenceCategory>
 
     <PreferenceCategory android:title="AI 接口（自定义）">

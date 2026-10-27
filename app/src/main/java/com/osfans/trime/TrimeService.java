@@ -119,6 +119,8 @@ public class TrimeService extends InputMethodService {
     private boolean mTempAsciiMode;
     // ★ 2026-10-27：当前输入框是不是「验证码框」——决定要不要挂短信监听、要不要提示。
     private boolean mIsCodeField;
+    /** 上一次弹过的验证码，用于两条通道去重（读库 + 通知监听）。 */
+    private String mLastShownCode = "";
     private final SmsCodeReader.Listener mSmsListener = this::onSmsCode;
     private boolean canCompose;
     private boolean reset_ascii_mode;
@@ -565,6 +567,12 @@ public class TrimeService extends InputMethodService {
         mLastInputClass = keyboard;
         canCompose = canCompose && !Rime.getCurrentRimeSchema().isEmpty();
         //if (!onEvaluateInputViewShown()) setCandidatesViewShown(canCompose); //實體鍵盤進入文本框時顯示候選欄
+        // ★ 2026-10-27：切输入框时重算验证码状态。
+        //   必须**同时**在 onStartInput 和 onStartInputView 各调一次：
+        //   · 键盘已经显示时在同一页面里换输入框，只会走 onStartInput，不走 onStartInputView；
+        //   · 第一次弹键盘时 onStartInput 又早于 onCreateInputView（mRootInputView 还是 null）。
+        //   两处都调才覆盖得全；重复调用是幂等的（poll 有 (date,code) 去重）。
+        updateSmsCodeState(attribute);
         ThemeManager.callFunction("onStartInput", attribute, restarting);
     }
 
@@ -898,9 +906,13 @@ public class TrimeService extends InputMethodService {
         return numeric;
     }
 
-    /** 每次 {@code onStartInput} 调一次：决定要不要挂监听 / 要不要引导授权。 */
+    /** 每次 {@code onStartInput} / {@code onStartInputView} 各调一次：决定要不要挂监听 / 要不要引导授权。 */
     private void updateSmsCodeState(EditorInfo ei) {
         boolean want = KeyboardPrefs.smsCodeFill() && isCodeField(ei);
+        android.util.Log.i("SmsCode", "updateSmsCodeState: want=" + want
+                + " inputType=0x" + Integer.toHexString(ei == null ? -1 : ei.inputType)
+                + " hint=" + (ei == null || ei.hintText == null ? "null" : ei.hintText)
+                + " rootView=" + (mRootInputView == null ? "null" : "ok"));
         mIsCodeField = want;
         if (!want) {
             dismissSmsCodeBar();
@@ -920,6 +932,10 @@ public class TrimeService extends InputMethodService {
         // 最常见的时序是「短信先到、用户之后才点验证码框」——那时 ContentObserver 还没注册，
         // 光靠它永远收不到，所以这里必须主动查一次。
         SmsCodeReader.Sms hit = SmsCodeReader.get().poll();
+        if (hit == null) {
+            // 读库拿不到（vivo 会在 provider 层过滤掉验证码短信）⇒ 用通知通道缓存的那条
+            hit = SmsCodeReader.getCached(SmsCodeReader.MAX_AGE_MS);
+        }
         if (hit != null) {
             postShowSmsCode(hit.code);
         } else {
@@ -929,15 +945,31 @@ public class TrimeService extends InputMethodService {
 
     /** {@link SmsCodeReader} 的回调（主线程）。 */
     void onSmsCode(SmsCodeReader.Sms sms) {
-        if (sms == null || !mIsCodeField) return;
+        if (sms == null) return;
+        // 先缓存 —— 通知通道常常在「用户还没点到验证码框」时就到了
+        SmsCodeReader.cacheCode(sms.code);
+        if (!mIsCodeField) return;
         if (!KeyboardPrefs.smsCodeFill()) return;
+        // 两条通道（读库 / 通知监听）可能同时命中同一条短信，同一个码只弹一次
+        if (sms.code.equals(mLastShownCode)) return;
+        mLastShownCode = sms.code;
         postShowSmsCode(sms.code);
     }
 
     private void postShowSmsCode(final String code) {
         final Handler h = getHandler();
-        if (h == null || mRootInputView == null) return;
-        h.post(() -> mRootInputView.showSmsCode(code));
+        if (h == null) return;
+        h.post(() -> {
+            if (mRootInputView != null) {
+                mRootInputView.showSmsCode(code);
+                return;
+            }
+            // 第一次弹键盘时 onStartInput 早于 onCreateInputView，view 还是 null ——
+            // 别把这次显示丢掉，隔 300ms 再试一次（view 建好就有地方挂了）。
+            h.postDelayed(() -> {
+                if (mRootInputView != null) mRootInputView.showSmsCode(code);
+            }, 300);
+        });
     }
 
     private void dismissSmsCodeBar() {
