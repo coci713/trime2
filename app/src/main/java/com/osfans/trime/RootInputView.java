@@ -933,6 +933,12 @@ public class RootInputView extends FrameLayout {
         mCandidateView.getToolbar().showSmsCode(code);
     }
 
+    /** 通知监听被系统杀掉时的恢复引导（转发到 ToolbarView）。 */
+    public void showListenerGuide() {
+        if (mCandidateView == null || mCandidateView.getToolbar() == null) return;
+        mCandidateView.getToolbar().showListenerGuide();
+    }
+
     public void dismissSmsCode() {
         if (mCandidateView == null || mCandidateView.getToolbar() == null) return;
         mCandidateView.getToolbar().dismissSmsCode();

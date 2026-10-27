@@ -251,6 +251,17 @@ public class KeyboardPrefs {
         putBool(SMS_GUIDE_SHOWN, true);
     }
 
+    /** 通知监听被 vivo 静默杀掉后，会顺带申请一次电池白名单（降低再被杀概率）。只问一次。 */
+    public static final String BATTERY_EXEMPT_REQUESTED = "sms_battery_exempt_requested";
+
+    public static boolean batteryExemptRequested() {
+        return getBool(BATTERY_EXEMPT_REQUESTED, false);
+    }
+
+    public static void markBatteryExemptRequested() {
+        putBool(BATTERY_EXEMPT_REQUESTED, true);
+    }
+
     public static void useSoftCursor(boolean v) {
         putBool(USE_SOFT_CURSOR, v);
     }

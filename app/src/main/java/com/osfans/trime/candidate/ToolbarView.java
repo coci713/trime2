@@ -8,6 +8,7 @@ package com.osfans.trime.candidate;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Canvas;
+import android.provider.Settings;
 import android.graphics.Paint;
 import android.graphics.PorterDuff;
 import android.graphics.drawable.Drawable;
@@ -132,6 +133,12 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
     private final Runnable mCodeTimeout = () -> dismissSmsCode();
     /** 验证码提示最多挂 60 秒（短信本身 10 分钟内有效，但条不能一直占着候选栏）。 */
     private static final long CODE_TIMEOUT_MS = 60_000L;
+
+    /** 引导态类型：普通有码 / 去授权(READ_SMS) / 监听被系统杀掉需恢复。 */
+    private static final int CODE_GUIDE_NONE = 0;
+    private static final int CODE_GUIDE_PERM = 1;
+    private static final int CODE_GUIDE_LISTENER = 2;
+    private int mCodeGuideMode = CODE_GUIDE_NONE;
 
     public ToolbarView(Context context) {
         super(context);
@@ -715,9 +722,11 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         if (mCodeValue != null) {
             mCodeText.setText("验证码 " + mCodeValue);
             mCodeAction.setText("填入");
+            mCodeGuideMode = CODE_GUIDE_NONE;
         } else {
             mCodeText.setText("开启验证码一键填入");
             mCodeAction.setText("去开启");
+            mCodeGuideMode = CODE_GUIDE_PERM;
         }
         mCodeShowing = true;
         applyDictHintState();
@@ -727,9 +736,30 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                 + " vis=" + mCodeBar.getVisibility());
     }
 
+    /**
+     * 显示「监听被系统杀掉」的恢复引导。点击胶囊跳到系统「通知使用权」设置页，
+     * 让用户手动关→开一次即可复活（vivo 不会自动重连）。
+     */
+    public void showListenerGuide() {
+        if (mCodeBar == null || mCodeText == null) {
+            android.util.Log.w("SmsCodeUi", "showListenerGuide: bar not built");
+            return;
+        }
+        mCodeValue = null;
+        mCodeGuideMode = CODE_GUIDE_LISTENER;
+        mCodeText.setText("验证码监听已断开");
+        mCodeAction.setText("恢复");
+        mCodeShowing = true;
+        applyDictHintState();
+        mCodeHandler.removeCallbacks(mCodeTimeout);
+        mCodeHandler.postDelayed(mCodeTimeout, CODE_TIMEOUT_MS);
+        android.util.Log.i("SmsCodeUi", "showListenerGuide vis=" + mCodeBar.getVisibility());
+    }
+
     public void dismissSmsCode() {
         mCodeHandler.removeCallbacks(mCodeTimeout);
         mCodeValue = null;
+        mCodeGuideMode = CODE_GUIDE_NONE;
         if (!mCodeShowing) return;
         mCodeShowing = false;
         applyDictHintState();
@@ -745,6 +775,16 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
             dismissSmsCode();
             TrimeService svc = TrimeService.getInstance();
             if (svc != null) svc.fillSmsCode(code);
+        } else if (mCodeGuideMode == CODE_GUIDE_LISTENER) {
+            // 监听被系统杀掉：跳通知使用权设置页，用户手动关→开一次即可复活（vivo 不会自动重连）
+            dismissSmsCode();
+            try {
+                Intent it = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(it);
+            } catch (Throwable t) {
+                android.util.Log.w("SmsCodeUi", "open listener settings failed: " + t);
+            }
         } else {
             // 引导态：弹系统权限框（输入法是 Service，需要走透明 Activity 中转）
             dismissSmsCode();

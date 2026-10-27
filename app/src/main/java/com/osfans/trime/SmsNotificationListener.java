@@ -5,7 +5,9 @@
 package com.osfans.trime;
 
 import android.app.Notification;
+import android.content.ComponentName;
 import android.content.Context;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.service.notification.NotificationListenerService;
@@ -35,6 +37,12 @@ import java.util.Locale;
  */
 public class SmsNotificationListener extends NotificationListenerService {
 
+    /**
+     * 监听是否真的连上了系统。设置里「已授权」≠ 实际活着 —— vivo 会静默杀掉监听且不重连，
+     * 所以必须单独记一个「真连上」的标志，供 {@link TrimeService} 自检。
+     */
+    public static volatile boolean sConnected = false;
+
     /** 常见的短信应用包名（vivo 是 com.android.mms，AOSP 是 com.android.messaging）。 */
     private static boolean isSmsPackage(String pkg) {
         if (pkg == null) return false;
@@ -62,6 +70,7 @@ public class SmsNotificationListener extends NotificationListenerService {
     @Override
     public void onListenerConnected() {
         super.onListenerConnected();
+        sConnected = true;
         // 有了这行日志就能确定「通知使用权到底有没有真的生效」——
         // 本机实测 adb 直接写 settings 改 enabled_notification_listeners 是**无效**的
         //（dumpsys 的 "Has user set" 里不会出现本应用），必须让用户在系统 UI 里手动勾选。
@@ -71,7 +80,29 @@ public class SmsNotificationListener extends NotificationListenerService {
     @Override
     public void onListenerDisconnected() {
         super.onListenerDisconnected();
+        sConnected = false;
         SmsCodeReader.dlog("listener: disconnected");
+        // ★ vivo 会在不影响「已授权」状态的情况下静默断开监听。断开瞬间就请求系统重绑，
+        // 多数情况下能自愈，避免用户下次收验证码时功能悄悄失效。
+        reconnect(this);
+    }
+
+    /** 监听当前是否真的连着系统（区别于「设置里授权了」）。 */
+    public static boolean isConnected() {
+        return sConnected;
+    }
+
+    /**
+     * best-effort 自愈：请求系统把本监听重新绑回来。被 vivo 静默断开后调用最合适。
+     * （{@link NotificationListenerService#requestRebind} 从 API 24 起可用。）
+     */
+    public static void reconnect(Context ctx) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && ctx != null) {
+                requestRebind(new ComponentName(ctx, SmsNotificationListener.class));
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override

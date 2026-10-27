@@ -121,7 +121,15 @@ public class TrimeService extends InputMethodService {
     private boolean mIsCodeField;
     /** 上一次弹过的验证码，用于两条通道去重（读库 + 通知监听）。 */
     private String mLastShownCode = "";
-    private final SmsCodeReader.Listener mSmsListener = this::onSmsCode;
+    // 这里刻意不用方法引用 `this::onSmsCode`：R8 处理包级可见方法的方法引用时会生成
+    // LambdaMetafactory.altMetafactory 调用，而本机 R8 在 JDK 21 上找不到该方法，
+    // 直接 `NoSuchMethodError` 把 release 打挂。匿名内部类没有这个问题。
+    private final SmsCodeReader.Listener mSmsListener = new SmsCodeReader.Listener() {
+        @Override
+        public void onCode(SmsCodeReader.Sms sms) {
+            onSmsCode(sms);
+        }
+    };
     private boolean canCompose;
     private boolean reset_ascii_mode;
     private boolean mAsciiMode;
@@ -928,6 +936,24 @@ public class TrimeService extends InputMethodService {
             }
             return;
         }
+        // ★ vivo 上通知监听会被系统静默杀掉且不重连，而它是唯一能拿到验证码的通道
+        // （READ_SMS 在 provider 层被屏蔽）。这里自检：授权了却没连上 ⇒ 先尝试自动重绑，
+        // 再给一条「恢复」引导，避免功能在用户毫无察觉的情况下静默失效。
+        if (SmsNotificationListener.isEnabled(this) && !SmsNotificationListener.isConnected()) {
+            SmsNotificationListener.reconnect(this);
+            postShowListenerGuide();
+            // 顺带申请电池白名单（每只问一次），从源头降低被 vivo 后台管理杀掉的概率
+            if (!KeyboardPrefs.batteryExemptRequested()) {
+                KeyboardPrefs.markBatteryExemptRequested();
+                try {
+                    Intent it = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                    it.setData(Uri.parse("package:" + getPackageName()));
+                    it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(it);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
         SmsCodeReader.get().start(this, mSmsListener);
         // 最常见的时序是「短信先到、用户之后才点验证码框」——那时 ContentObserver 还没注册，
         // 光靠它永远收不到，所以这里必须主动查一次。
@@ -968,6 +994,21 @@ public class TrimeService extends InputMethodService {
             // 别把这次显示丢掉，隔 300ms 再试一次（view 建好就有地方挂了）。
             h.postDelayed(() -> {
                 if (mRootInputView != null) mRootInputView.showSmsCode(code);
+            }, 300);
+        });
+    }
+
+    /** 监听被系统杀掉时的恢复引导（点击胶囊跳通知使用权设置页）。 */
+    private void postShowListenerGuide() {
+        final Handler h = getHandler();
+        if (h == null) return;
+        h.post(() -> {
+            if (mRootInputView != null) {
+                mRootInputView.showListenerGuide();
+                return;
+            }
+            h.postDelayed(() -> {
+                if (mRootInputView != null) mRootInputView.showListenerGuide();
             }, 300);
         });
     }
