@@ -73,6 +73,45 @@ public class KeyboardPrefFragment extends PreferenceFragmentCompat
 
         // ★ 2026-10-22 剪贴板同步：轮询间隔摘要 + 配置回显 + 「立即同步」按钮
         setupClipSync();
+
+        // ★ 2026-10-27 短信验证码：授权入口 + 关掉时立刻停监听
+        setupSmsCode();
+    }
+
+    /**
+     * ★ 2026-10-27 短信验证码设置项。
+     *
+     * <p>两件事：
+     * <ol>
+     *   <li>「授权读取短信」这一行点击 → 走 {@link SmsPermissionActivity} 弹系统权限框
+     *       （输入法是 Service，没法自己 requestPermissions）；</li>
+     *   <li>开关关掉时立刻停掉正在跑的 ContentObserver，不用等下次切输入框。</li>
+     * </ol>
+     */
+    private void setupSmsCode() {
+        Preference perm = findPreference("sms_code_permission");
+        if (perm != null) {
+            perm.setOnPreferenceClickListener(p -> {
+                try {
+                    startActivity(new android.content.Intent(requireContext(),
+                            SmsPermissionActivity.class));
+                } catch (Throwable t) {
+                    android.widget.Toast.makeText(requireContext(),
+                            "无法打开权限页：" + t, android.widget.Toast.LENGTH_SHORT).show();
+                }
+                return true;
+            });
+            refreshSmsPermissionSummary();
+        }
+        SwitchPreference sw = findPreference(KeyboardPrefs.SMS_CODE_FILL);
+        if (sw != null) {
+            sw.setOnPreferenceChangeListener((preference, newValue) -> {
+                if (!Boolean.TRUE.equals(newValue)) {
+                    SmsCodeReader.get().stop();
+                }
+                return true;
+            });
+        }
     }
 
     /**
@@ -218,6 +257,19 @@ public class KeyboardPrefFragment extends PreferenceFragmentCompat
         getPreferenceManager().getSharedPreferences()
                 .registerOnSharedPreferenceChangeListener(this);
         mStatusHandler.post(mStatusTick);
+        // ★ 2026-10-27：从系统权限框回来时刷新「授权读取短信」那一行的摘要
+        refreshSmsPermissionSummary();
+    }
+
+    /** 权限状态直接写进 summary（Preference.notifyChanged 是 protected，用不了 provider 那条路）。 */
+    private void refreshSmsPermissionSummary() {
+        Preference perm = findPreference("sms_code_permission");
+        if (perm == null) return;
+        android.content.Context c = getContext();
+        if (c == null) return;
+        perm.setSummary(SmsCodeReader.isPermitted(c)
+                ? "已授权。只读最近 10 分钟内的验证码短信，纯本地解析，不联网、不保存"
+                : "未授权 —— 点这里授予「读取短信」权限，否则本功能不会工作");
     }
 
     @Override

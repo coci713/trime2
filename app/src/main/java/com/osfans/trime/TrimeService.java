@@ -117,6 +117,9 @@ public class TrimeService extends InputMethodService {
     private boolean enterAsLineBreak;
     private String mActionLabel;
     private boolean mTempAsciiMode;
+    // ★ 2026-10-27：当前输入框是不是「验证码框」——决定要不要挂短信监听、要不要提示。
+    private boolean mIsCodeField;
+    private final SmsCodeReader.Listener mSmsListener = this::onSmsCode;
     private boolean canCompose;
     private boolean reset_ascii_mode;
     private boolean mAsciiMode;
@@ -282,6 +285,10 @@ public class TrimeService extends InputMethodService {
             onKey(KeyEvent.KEYCODE_ESCAPE, 0);
             mRime.clearComposition();
         }
+        // ★ 2026-10-27：离开输入框 ⇒ 收掉验证码条并停止短信监听（省电，也避免在别的框里弹）
+        mIsCodeField = false;
+        dismissSmsCodeBar();
+        SmsCodeReader.get().stop();
         super.onFinishInput();
         ThemeManager.callFunction("onFinishInput");
 
@@ -431,6 +438,11 @@ public class TrimeService extends InputMethodService {
             // CURSOR_UPDATE_IMMEDIATE: 立即请求一次当前的位置
             ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_MONITOR);
         }
+
+        // ★ 2026-10-27：验证码状态必须放在这里算 —— 第一次弹键盘时
+        //   onStartInput 早于 onCreateInputView，那时 mRootInputView 还是 null，
+        //   放那边算出来的结果会"post 出去没人接"，验证码条永远不显示。
+        updateSmsCodeState(info);
     }
 
     @Override
@@ -443,6 +455,10 @@ public class TrimeService extends InputMethodService {
             // 退出时显式关闭监听，防止内存泄漏或状态错乱
             ic.requestCursorUpdates(0);
         }
+        // ★ 2026-10-27：键盘收起 ⇒ 验证码条跟着收，短信监听也停（省电）
+        mIsCodeField = false;
+        dismissSmsCodeBar();
+        SmsCodeReader.get().stop();
     }
 
     @Override
@@ -841,6 +857,104 @@ public class TrimeService extends InputMethodService {
             }
             h.post(() -> mRootInputView.showDictHint(words));
         });
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // ★★ 2026-10-27 本地定制：短信验证码一键填入
+    //   链路：SmsCodeReader（READ_SMS + ContentObserver）→ TrimeService.onSmsCode
+    //        → ToolbarView 验证码条 → 点击 → fillSmsCode → commitText
+    //   只在「像验证码框」的输入框里工作，其余场景完全静默（不挂监听、不查库）。
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /** hint / label 里出现这些词就认为是验证码框（英文按小写匹配）。 */
+    private static final String[] CODE_HINT_WORDS = {
+            "验证码", "校验码", "确认码", "动态码", "短信密码", "验证代码",
+            "code", "otp", "captcha", "verify", "verification",
+    };
+
+    /**
+     * 当前输入框是否像「验证码框」。
+     *
+     * <p>判定刻意宽松：**数字/电话类输入框一律算**。原因很实际 ——
+     * 绝大多数 App 的验证码框既不写 hint 也不写 label，只看关键词会漏掉九成；
+     * 而误判的代价很小（只是多挂一个 ContentObserver，且只有 10 分钟内收到过
+     * 验证码短信时才会真的冒出提示条），漏判的代价是功能等于没有。
+     */
+    static boolean isCodeField(EditorInfo ei) {
+        if (ei == null) return false;
+        int cls = ei.inputType & InputType.TYPE_MASK_CLASS;
+        boolean numeric = cls == InputType.TYPE_CLASS_NUMBER
+                || cls == InputType.TYPE_CLASS_PHONE;
+        StringBuilder sb = new StringBuilder();
+        if (ei.hintText != null) sb.append(ei.hintText).append(' ');
+        if (ei.label != null) sb.append(ei.label).append(' ');
+        if (ei.fieldName != null) sb.append(ei.fieldName);
+        String hint = sb.toString().toLowerCase(java.util.Locale.ROOT);
+        if (!hint.isEmpty()) {
+            for (String w : CODE_HINT_WORDS) {
+                if (hint.contains(w)) return true;
+            }
+        }
+        return numeric;
+    }
+
+    /** 每次 {@code onStartInput} 调一次：决定要不要挂监听 / 要不要引导授权。 */
+    private void updateSmsCodeState(EditorInfo ei) {
+        boolean want = KeyboardPrefs.smsCodeFill() && isCodeField(ei);
+        mIsCodeField = want;
+        if (!want) {
+            dismissSmsCodeBar();
+            SmsCodeReader.get().stop();
+            return;
+        }
+        if (!SmsCodeReader.isPermitted(this)) {
+            // 没权限：只在第一次进验证码框时引导一次。用户不想开也不会被反复打扰
+            //（置位后就不再提示，想开可以去设置页）。
+            if (!KeyboardPrefs.smsGuideShown()) {
+                KeyboardPrefs.markSmsGuideShown();
+                postShowSmsCode(null);
+            }
+            return;
+        }
+        SmsCodeReader.get().start(this, mSmsListener);
+        // 最常见的时序是「短信先到、用户之后才点验证码框」——那时 ContentObserver 还没注册，
+        // 光靠它永远收不到，所以这里必须主动查一次。
+        SmsCodeReader.Sms hit = SmsCodeReader.get().poll();
+        if (hit != null) {
+            postShowSmsCode(hit.code);
+        } else {
+            dismissSmsCodeBar();
+        }
+    }
+
+    /** {@link SmsCodeReader} 的回调（主线程）。 */
+    void onSmsCode(SmsCodeReader.Sms sms) {
+        if (sms == null || !mIsCodeField) return;
+        if (!KeyboardPrefs.smsCodeFill()) return;
+        postShowSmsCode(sms.code);
+    }
+
+    private void postShowSmsCode(final String code) {
+        final Handler h = getHandler();
+        if (h == null || mRootInputView == null) return;
+        h.post(() -> mRootInputView.showSmsCode(code));
+    }
+
+    private void dismissSmsCodeBar() {
+        final Handler h = getHandler();
+        if (h == null || mRootInputView == null) return;
+        h.post(() -> mRootInputView.dismissSmsCode());
+    }
+
+    /**
+     * 把验证码上屏（由工具栏验证码条点击触发）。
+     *
+     * <p>{@code checkDict=false}：整段数字不该触发词组提醒。
+     */
+    public void fillSmsCode(String code) {
+        if (TextUtils.isEmpty(code)) return;
+        android.util.Log.i("SmsCode", "fill: " + code);
+        commitText(code, false);
     }
 
     /**

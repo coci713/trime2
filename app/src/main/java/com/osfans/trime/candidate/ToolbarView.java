@@ -6,6 +6,7 @@
 package com.osfans.trime.candidate;
 
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.PorterDuff;
@@ -27,6 +28,7 @@ import android.widget.TextView;
 import com.osfans.trime.Config;
 import com.osfans.trime.Event;
 import com.osfans.trime.Key;
+import com.osfans.trime.SmsPermissionActivity;
 import com.osfans.trime.TrimeService;
 import com.osfans.trime.core.Rime;
 import com.osfans.trime.core.RimeSchema;
@@ -113,6 +115,24 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
     private final Runnable mDictHintTimeout = () -> dismissDictHint();
     private static final long DICT_HINT_TIMEOUT_MS = 4000L;
 
+    // ══════════════════════════════════════════════════════════════════════════
+    // ★★ 2026-10-27 本地定制：短信验证码条
+    //    优先级高于词组提醒与剪贴板建议（它是「可以点一下真的填进去」的操作项，
+    //    纯提示让位）。两种形态共用一条：
+    //      · 有码     → 「验证码 123456  填入」，点整条即上屏
+    //      · 无权限   → 「开启验证码一键填入」，点它弹系统权限框
+    // ══════════════════════════════════════════════════════════════════════════
+    private LinearLayout mCodeBar;
+    private TextView mCodeText;
+    private TextView mCodeAction;
+    private boolean mCodeShowing;
+    /** 当前待填入的验证码；为空表示这条是「去授权」的引导态。 */
+    private String mCodeValue;
+    private final Handler mCodeHandler = new Handler(Looper.getMainLooper());
+    private final Runnable mCodeTimeout = () -> dismissSmsCode();
+    /** 验证码提示最多挂 60 秒（短信本身 10 分钟内有效，但条不能一直占着候选栏）。 */
+    private static final long CODE_TIMEOUT_MS = 60_000L;
+
     public ToolbarView(Context context) {
         super(context);
         mTrime = TrimeService.getInstance();
@@ -186,6 +206,10 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         // 词组提醒条同样整条重建：旧状态清掉，别让新 bar 停在旧 showing 状态
         mDictHintHandler.removeCallbacks(mDictHintTimeout);
         mDictHintShowing = false;
+        // ★ 2026-10-27 验证码条同理：重建后由 TrimeService 重新 poll 一次决定要不要显示
+        mCodeHandler.removeCallbacks(mCodeTimeout);
+        mCodeShowing = false;
+        mCodeValue = null;
         try {
             if (Rime.isEngineAvailable() && mToolbarStyle.get("schema_switches").optboolean(false) && !Rime.getCurrentRimeSchema().equals(".default")) {
                 RimeSchema currentRimeSchema = new RimeSchema(Rime.getCurrentRimeSchema());
@@ -329,6 +353,8 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         // ★ 2026-10-17：同理，重建后把速度数字补回去，否则切一次主题就只剩占位符。
         applySpeed();
         buildDictHintBar(height);
+        // ★ 2026-10-27：验证码条最后建 —— 它要压在词组提醒之上（index 更大 = 更靠右）
+        buildCodeBar(height);
     }
 
     /**
@@ -602,6 +628,136 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                 new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height, 1));
     }
 
+    // ══════════════════════════════════════════════════════════════════════════
+    // ★★ 2026-10-27 本地定制：短信验证码条
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * 验证码条：与剪贴板建议 / 词组提醒同位置、同样式，但**整条可点即填入**。
+     *
+     * <p>为什么不做「自动填入」：验证码框旁边常常还有「获取验证码」按钮、
+     * 或者用户只是想先看看，自动填进去反而要删。点一下刚好。
+     */
+    private void buildCodeBar(int height) {
+        Context ctx = getContext();
+        mCodeBar = new LinearLayout(ctx);
+        mCodeBar.setOrientation(LinearLayout.HORIZONTAL);
+        mCodeBar.setGravity(Gravity.CENTER);
+        mCodeBar.setBackground(null);
+        mCodeBar.setPadding(ThemeManager.dp2px(8), 0, ThemeManager.dp2px(8), 0);
+        // 注意：整条 bar 不设点击 —— 它宽度是 MATCH_PARENT，整条可点会导致
+        // 点工具栏任意空白处都被填入验证码。点击范围只给下面那个胶囊。
+        mCodeBar.setClickable(false);
+        mCodeBar.setVisibility(GONE);
+
+        int fg = mKeyStyle.getTextColor();
+        MaxWidthLinearLayout pill = new MaxWidthLinearLayout(ctx);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER);
+        pill.setPadding(ThemeManager.dp2px(10), ThemeManager.dp2px(4),
+                ThemeManager.dp2px(10), ThemeManager.dp2px(4));
+        try {
+            android.graphics.drawable.GradientDrawable pillBg =
+                    new android.graphics.drawable.GradientDrawable();
+            pillBg.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+            // 比剪贴板条稍实一点，让人一眼看出这条「可以点」
+            pillBg.setColor(mToolbarStyle.getColor("clip_suggestion_bg", 0x1A808080));
+            pillBg.setStroke(ThemeManager.dp2px(1),
+                    mToolbarStyle.getColor("code_border_color", 0x33808080));
+            pillBg.setCornerRadius(ThemeManager.dp2px(14));
+            pill.setBackground(pillBg);
+        } catch (Exception ignored) {
+        }
+        pill.setMaxWidth(computeClipPillMaxWidth(ctx));
+        pill.setClickable(true);
+        pill.setOnClickListener(v -> onCodeBarClick());
+
+        mCodeText = new TextView(ctx);
+        mCodeText.setTextColor(fg);
+        mCodeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        mCodeText.setSingleLine(true);
+        mCodeText.setEllipsize(TextUtils.TruncateAt.END);
+        mCodeText.setMaxWidth(Math.max(computeClipPillMaxWidth(ctx)
+                - ThemeManager.dp2px(110), ThemeManager.dp2px(80)));
+        pill.addView(mCodeText, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        mCodeAction = new TextView(ctx);
+        mCodeAction.setTextColor(mToolbarStyle.getColor("code_action_color",
+                mToolbarStyle.getColor("clip_action_color", 0xFF3D7EFF)));
+        mCodeAction.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        mCodeAction.setTypeface(null, android.graphics.Typeface.BOLD);
+        mCodeAction.setSingleLine(true);
+        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        actLp.leftMargin = ThemeManager.dp2px(10);
+        actLp.gravity = Gravity.CENTER_VERTICAL;
+        pill.addView(mCodeAction, actLp);
+
+        mCodeBar.addView(pill, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 插在词组提醒之后（index 3）—— 优先级最高的一条
+        mRoot.addView(mCodeBar, 3,
+                new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height, 1));
+    }
+
+    /**
+     * 显示验证码条。
+     *
+     * @param code 已解析出的验证码；null / 空 ⇒ 显示「去授权」引导态
+     */
+    public void showSmsCode(String code) {
+        if (mCodeBar == null || mCodeText == null) {
+            android.util.Log.w("SmsCodeUi", "show: bar not built");
+            return;
+        }
+        mCodeValue = TextUtils.isEmpty(code) ? null : code;
+        if (mCodeValue != null) {
+            mCodeText.setText("验证码 " + mCodeValue);
+            mCodeAction.setText("填入");
+        } else {
+            mCodeText.setText("开启验证码一键填入");
+            mCodeAction.setText("去开启");
+        }
+        mCodeShowing = true;
+        applyDictHintState();
+        mCodeHandler.removeCallbacks(mCodeTimeout);
+        mCodeHandler.postDelayed(mCodeTimeout, CODE_TIMEOUT_MS);
+        android.util.Log.i("SmsCodeUi", "show: " + (mCodeValue == null ? "<guide>" : mCodeValue)
+                + " vis=" + mCodeBar.getVisibility());
+    }
+
+    public void dismissSmsCode() {
+        mCodeHandler.removeCallbacks(mCodeTimeout);
+        mCodeValue = null;
+        if (!mCodeShowing) return;
+        mCodeShowing = false;
+        applyDictHintState();
+    }
+
+    public boolean isSmsCodeShowing() {
+        return mCodeShowing;
+    }
+
+    private void onCodeBarClick() {
+        if (mCodeValue != null) {
+            String code = mCodeValue;
+            dismissSmsCode();
+            TrimeService svc = TrimeService.getInstance();
+            if (svc != null) svc.fillSmsCode(code);
+        } else {
+            // 引导态：弹系统权限框（输入法是 Service，需要走透明 Activity 中转）
+            dismissSmsCode();
+            try {
+                Intent it = new Intent(getContext(), SmsPermissionActivity.class);
+                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                getContext().startActivity(it);
+            } catch (Throwable t) {
+                android.util.Log.w("SmsCodeUi", "start permission activity failed: " + t);
+            }
+        }
+    }
+
     /**
      * ★ 2026-10-19：显示词组提醒。words 已由 DictHint 组装成显示文本
      * （如 {@code 词组「你好」 ni hao}，一次只来一条）；空 ⇒ 收起。
@@ -639,17 +795,24 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         applyDictHintState();
     }
 
+    /**
+     * 中间那块区域的唯一仲裁点：同一时刻只显示一条 bar。
+     *
+     * <p>优先级（高 → 低）：**验证码 > 词组提醒 > 剪贴板建议**。
+     * 验证码排最前是因为它带操作（点一下真能上屏），纯提示应该让位；
+     * 被压下去的 {@code mClipShowing} / {@code mDictHintShowing} 只隐藏不重置，
+     * 高优先级那条消失后会自动恢复。
+     */
     private void applyDictHintState() {
         if (mDictHintBar == null || mListView == null) return;
-        boolean showDict = mDictHintShowing;
-        // 词组优先：它显示时把剪贴板建议条让出去（mClipShowing 保留，词组消失后自动恢复）
-        if (showDict) {
-            if (mClipBar != null) mClipBar.setVisibility(GONE);
-        } else if (mClipBar != null) {
-            mClipBar.setVisibility(mClipShowing ? VISIBLE : GONE);
-        }
-        mListView.setVisibility((showDict || mClipShowing) ? GONE : VISIBLE);
-        mDictHintBar.setVisibility(showDict ? VISIBLE : GONE);
+        boolean showCode = mCodeShowing;
+        boolean showDict = !showCode && mDictHintShowing;
+        boolean showClip = !showCode && !showDict && mClipShowing;
+
+        if (mCodeBar != null) mCodeBar.setVisibility(showCode ? VISIBLE : GONE);
+        if (mDictHintBar != null) mDictHintBar.setVisibility(showDict ? VISIBLE : GONE);
+        if (mClipBar != null) mClipBar.setVisibility(showClip ? VISIBLE : GONE);
+        mListView.setVisibility((showCode || showDict || showClip) ? GONE : VISIBLE);
     }
 
     /**

@@ -923,6 +923,21 @@ public class RootInputView extends FrameLayout {
         mCandidateView.getToolbar().showDictHint(words);
     }
 
+    /**
+     * ★ 2026-10-27：短信验证码条。
+     *
+     * @param code 已解析出的验证码；null / 空 ⇒ 显示「去授权」引导态
+     */
+    public void showSmsCode(String code) {
+        if (mCandidateView == null || mCandidateView.getToolbar() == null) return;
+        mCandidateView.getToolbar().showSmsCode(code);
+    }
+
+    public void dismissSmsCode() {
+        if (mCandidateView == null || mCandidateView.getToolbar() == null) return;
+        mCandidateView.getToolbar().dismissSmsCode();
+    }
+
     /** ★ 2026-10-12：复制到剪贴板后，把内容显示到工具栏上（同文行为）。 */
     public void showClipboardSuggestion(CharSequence text) {
         if (mCandidateView != null) {

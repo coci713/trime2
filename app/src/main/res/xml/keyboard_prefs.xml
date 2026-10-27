@@ -126,6 +126,20 @@
             android:title="提示里显示词的编码" />
     </PreferenceCategory>
 
+    <PreferenceCategory android:title="短信验证码">
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="sms_code_fill"
+            android:summary="收到验证码短信后，在验证码输入框上方的工具栏显示一条，点一下即填入。需要「读取短信」权限"
+            android:title="验证码一键填入" />
+
+        <Preference
+            android:key="sms_code_permission"
+            android:summary="用于读取最近 10 分钟内的验证码短信；纯本地解析，不联网、不保存"
+            android:title="授权读取短信" />
+    </PreferenceCategory>
+
     <PreferenceCategory android:title="AI 接口（自定义）">
 
         <EditTextPreference

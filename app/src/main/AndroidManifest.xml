@@ -17,6 +17,9 @@ SPDX-License-Identifier: GPL-3.0-or-later
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- ★ 2026-10-27：短信验证码一键填入。只读收件箱，只取最近一条里的 4~8 位数字，
+         不联网、不落盘、不读已发出的短信。未授予时功能整体静默不工作。 -->
+    <uses-permission android:name="android.permission.READ_SMS" />
     <application
         android:name="com.androlua.LuaApplication"
         android:allowBackup="true"
@@ -70,6 +73,13 @@ SPDX-License-Identifier: GPL-3.0-or-later
             android:name="com.osfans.trime.KeyboardPrefActivity"
             android:theme="@style/Theme.AppCompat.DayNight.NoActionBar"
             android:configChanges="orientation|screenSize|keyboardHidden" />
+        <!-- ★ 2026-10-27：从输入法（Service）里弹「读取短信」系统权限框的透明中转页 -->
+        <activity
+            android:name="com.osfans.trime.SmsPermissionActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true" />
         <activity
             android:name="com.androlua.LuaActivity"
             android:theme="@android:style/Theme.DeviceDefault"

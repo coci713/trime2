@@ -73,6 +73,11 @@ public class KeyboardPrefs {
     public static final String CLIP_SYNC_PASSWORD = "clip_sync_password";
     public static final String CLIP_SYNC_INTERVAL = "clip_sync_interval";
 
+    /** ★ 2026-10-27 短信验证码一键填入。 */
+    public static final String SMS_CODE_FILL = "sms_code_fill";
+    /** 「去开启」引导是否已经提示过（只打扰一次）。 */
+    public static final String SMS_GUIDE_SHOWN = "sms_guide_shown";
+
     public static final String KEY_LONG_PRESS_TIMEOUT = "key_long_press_timeout";
     public static final String KEY_REPEAT_INTERVAL = "key_repeat_interval";
     public static final String KEY_DOUBLE_TAP_TIMEOUT = "key_double_tap_timeout";
@@ -224,6 +229,26 @@ public class KeyboardPrefs {
     /** 轮询间隔（毫秒）。只读一次配置即可，不用重建键盘。 */
     public static int clipSyncInterval() {
         return getInt(CLIP_SYNC_INTERVAL, DEF_CLIP_SYNC_INTERVAL);
+    }
+
+    // ---- ★ 2026-10-27 短信验证码 ----
+
+    /** 默认开 —— 但没授予 READ_SMS 时内部整体静默不工作。 */
+    public static boolean smsCodeFill() {
+        return getBool(SMS_CODE_FILL, true);
+    }
+
+    public static void smsCodeFill(boolean v) {
+        putBool(SMS_CODE_FILL, v);
+    }
+
+    /** 引导只提示一次：置位后即便用户没授权也不再弹，想开可以去设置页。 */
+    public static boolean smsGuideShown() {
+        return getBool(SMS_GUIDE_SHOWN, false);
+    }
+
+    public static void markSmsGuideShown() {
+        putBool(SMS_GUIDE_SHOWN, true);
     }
 
     public static void useSoftCursor(boolean v) {
