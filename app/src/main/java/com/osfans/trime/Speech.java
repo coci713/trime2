@@ -48,6 +48,7 @@ import com.osfans.trime.speech.VivoRecognizer;
 import com.osfans.trime.theme.ThemeManager;
 import com.osfans.trime.util.AudioRecorderHelper;
 import com.osfans.trime.util.Function;
+import com.osfans.trime.util.SpeechLog;
 import com.osfans.trime.core.Rime;
 
 import java.io.File;
@@ -86,6 +87,47 @@ class Speech implements RecognitionListener, RecognizerListener {
     private String TAG = "Speech";
     private Context context;
     private int state = STATE_CANCEL;
+    /** ★ 2026-10-28：本次点击已经自动重试过几次（见 maybeRetryAfterEarlyError）。
+     *  上限 {@link #MAX_AUTO_RETRY}，不会死循环。 */
+    private int mAutoRetry = 0;
+    /** 一次点击最多替用户重连几次。豆包 WS 走代理首次握手偶发被 reset，
+     *  重连一次多半就成；给到 2 次是留余量，再多就是在跟用户耗时间了。 */
+    private static final int MAX_AUTO_RETRY = 2;
+    /**
+     * ★ 2026-10-28：**起麦看门狗**。
+     * <p>
+     * 语义（改成「先开麦、后连网」之后）：从点下语音键到**连上服务端**（收到 onReady）。
+     * 正常只要 0.3~0.5s，代理慢时 3s 左右。超时说明卡在某个不设超时的阻塞调用里
+     * （DNS 解析、TLS 握手、设备注册都可能），界面会一直橙着、一个字都不出。
+     * 到点强制 cancel + 报错，交给自动重试；重试用尽就回灰并提示。
+     * <p>
+     * 为什么是 12s：单次尝试的上限是「连接 4s + 握手 5s」= 9s，看门狗要略大于它，
+     * 才不会把「慢但马上要成功」的会话误杀；又不能太大，否则网络真断时用户要干等。
+     */
+    private static final long START_WATCHDOG_MS = 12_000;
+    /** 本场会话是否已经真正开始收音（进过 STATE_BEGIN）。没进过就失败 = 连不上，值得重试。 */
+    private boolean mGotAudio = false;
+    /**
+     * ★ 2026-10-28：本场会话是否已经**连上服务端**（收到 onReady）。
+     * <p>
+     * 改成「先开麦、后连网」之后，{@link #mGotAudio} 在点下去 50ms 内就为 true 了，
+     * 不能再拿它当「连接是否成功」的判据 —— 否则握手失败也不会自动重连。
+     * 重试/看门狗一律看这个。
+     */
+    private boolean mGotReady = false;
+
+    /** 起麦看门狗（见 {@link #START_WATCHDOG_MS}）。 */
+    private final Runnable mStartWatchdog = new Runnable() {
+        @Override
+        public void run() {
+            if (mGotReady || !isBusy()) return;
+            SpeechLog.e("watchdog: not connected after " + START_WATCHDOG_MS + "ms, abort & retry");
+            if (vSpeech != null) vSpeech.cancel();
+            // onError 里会 setState(ERROR) ⇒ 触发自动重连；重试用尽则弹提示 + 回灰，
+            // 绝不会一直橙着。
+            onError("语音连接超时");
+        }
+    };
 
     // ★★ 2026-10-24 语音「实时上屏」
     //   true（默认）= 识别中的文字作为 composing 直接写进输入框（带下划线），
@@ -238,6 +280,8 @@ class Speech implements RecognitionListener, RecognizerListener {
             return;
         }
         Log.i(TAG, "start " + state);
+        SpeechLog.i("start state=" + stateName(state));
+        mAutoRetry = 0;   // ★ 2026-10-28：用户每次点击都重新给足自动重试的机会
         // ★★ 2026-10-19：会话**仍在进行**时被再次点击（豆包长会话 VAD 连续识别，
         //   最多 60s 不自动结束），旧逻辑映射成 stop()/cancel()——用户看到的是
         //   「第二次点麦克风没反应」（其实只是把还在进行的会话结束了）。
@@ -273,6 +317,13 @@ class Speech implements RecognitionListener, RecognizerListener {
     }
 
     private void startListening() {
+        // ★ 2026-10-28：这里曾经加过 `if (vSpeech.isActive()) vSpeech.cancel()`，然后因为
+        //   「重试那次 1ms 就 run error」被撤掉 —— 真因是当时 cancel() **不推进会话代际**：
+        //   旧线程不认为自己过期，finally 里照样 cleanup()，把新会话刚建好的 socket 关掉。
+        //   现在 DoubaoRecognizer.cancel() 会 mGen.incrementAndGet()、startInputting() 会复位
+        //   mCancelled，这条链路已经安全，所以下面 vSpeech 分支又加回了这个防御性 cancel。
+        mGotAudio = false;   // 新会话：还没开始收音
+        mGotReady = false;   // 新会话：还没连上服务端
         // ★ 2026-10-25：每次开新会话都清掉「用户接管」标记，否则上一轮点了发送之后
         //   所有后续语音都会被 onPartial/onResult 直接丢弃（看着像语音失灵）。
         mAborted = false;
@@ -291,6 +342,14 @@ class Speech implements RecognitionListener, RecognizerListener {
             mAudioRecorderHelper.startRecord();
             setState(STATE_BEGIN);   // ★ 走 setState：ASR 路径也要让语音键变红（上游直接赋值不刷新 UI）
         } else if (vSpeech != null) {
+            // ★ 2026-10-28：上一场若还没彻底收尾（mRunning 仍为 true），
+            //   startInputting() 里的 `if (mRunning) return;` 会直接吞掉这次点击 ——
+            //   表现就是「点了麦克风没反应」。这里先 cancel 让它立刻过期。
+            //   现在 cancel() 会推进会话代际、startInputting() 会复位 mCancelled，
+            //   旧线程因此不会再关掉新会话的 socket（这条链路以前正是「1ms 就 run error」的根因）。
+            final boolean wasActive = vSpeech.isActive();
+            if (wasActive) vSpeech.cancel();
+            SpeechLog.i("startListening: vSpeech.startInputting() wasActive=" + wasActive);
             vSpeech.startInputting();
             setState(STATE_START);
         } else if (speech != null) {
@@ -303,7 +362,9 @@ class Speech implements RecognitionListener, RecognizerListener {
             speech.startListening(recognizerIntent);
             setState(STATE_START);
         }
-
+        // 起麦看门狗：真正进 STATE_BEGIN（或收尾）时在 setState 里撤掉
+        mUi.removeCallbacks(mStartWatchdog);
+        mUi.postDelayed(mStartWatchdog, START_WATCHDOG_MS);
     }
 
     public void cancel() {
@@ -328,6 +389,9 @@ class Speech implements RecognitionListener, RecognizerListener {
         Log.i(TAG, "stop");
         vibrate();
         if (mAudioRecorderHelper != null) {
+            // ★ 2026-10-28：已经在「识别中」了就别再提交一次（重复点语音键会 stop 两次，
+            //   第二次 stopRecord() 拿不到数据、recognizeAudio(null) 白跑一趟）。
+            if (state == STATE_END) return;
             setState(STATE_END);
             playSound(mSoundEnd);
             byte[] bs = mAudioRecorderHelper.stopRecord();
@@ -370,8 +434,13 @@ class Speech implements RecognitionListener, RecognizerListener {
             });
             return;
         }
-        if (vSpeech != null)
+        if (vSpeech != null) {
             vSpeech.stop();
+            // ★ 2026-10-28：立刻回灰。引擎要等 FinishSession/FinishTask 握手完才回调 onEnd，
+            //   这中间有 1~2s，期间一直是橙的 —— 用户点了「停」却看着还亮着，以为没反应。
+            //   文字不受影响：已识别的部分早已作为 composing 写进输入框，最终结果回来还会覆盖一次。
+            setState(STATE_DONE);
+        }
         if (speech != null)
             speech.stopListening();
     }
@@ -522,13 +591,81 @@ class Speech implements RecognitionListener, RecognizerListener {
         return state;
     }
 
+    /**
+     * ★ 2026-10-28：会话是否进行中（正在听 / 正在识别）。
+     * <p>
+     * 工具栏语音键改成**开关式**后靠它判断该 start 还是 stop：
+     * 灰（空闲）点一下开始；橙（进行中）点一下结束。
+     * 原来每次点击都无条件 {@link #start()}（内部把「进行中」当重启），
+     * 所以橙色状态点一下永远回不到灰。
+     */
+    public boolean isBusy() {
+        switch (state) {
+            case STATE_BEGIN:
+            case STATE_START:
+            case STATE_READY:
+            case STATE_END:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static String stateName(int s) {
+        switch (s) {
+            case STATE_DONE: return "DONE";
+            case STATE_ERROR: return "ERROR";
+            case STATE_READY: return "READY";
+            case STATE_BEGIN: return "BEGIN";
+            case STATE_END: return "END";
+            case STATE_START: return "START";
+            case STATE_CANCEL: return "CANCEL";
+            default: return String.valueOf(s);
+        }
+    }
+
     // ★★ 2026-10-12：语音输入状态可视化
     //   原来点完语音键，除了提示音之外屏幕上没有任何变化，用户不知道到底在不在录。
     //   现在：① 状态变化 ⇒ 通知界面给工具栏的语音键变色（正在听=红 / 正在识别=橙）
     //        ② 中间识别结果 ⇒ 用 setComposingText 实时显示在预编辑条上
     private void setState(int s) {
+        if (s != state) SpeechLog.i("setState " + stateName(state) + " -> " + stateName(s));
+        if (s == STATE_BEGIN) mGotAudio = true;   // 已经进到"开始收音"，后续失败算正常失败
+        // 起麦看门狗：开始收音了就撤（成功），收尾了也撤（失败已由 onError 处理）
+        if (s == STATE_BEGIN || s == STATE_DONE || s == STATE_ERROR || s == STATE_CANCEL)
+            mUi.removeCallbacks(mStartWatchdog);
         state = s;
         notifyVoiceState();
+        maybeRetryAfterEarlyError(s);
+    }
+
+    /**
+     * ★ 2026-10-28：**启动即失败**自动重试一次。
+     * <p>
+     * 豆包 ASR 要连服务端（走代理），首次 WS 握手偶发被 reset，而且 {@code connect()}
+     * 要卡 ~6s 才抛错。日志特征：{@code run error} +
+     * {@code session done: audioFrames=0 taskStarted=false sessionStarted=false}。
+     * 用户看到的就是「点一下变橙，但麦克风根本没起来；再点一次才行」——这里替用户点第二次。
+     * <p>
+     * 判据是「**这一场从来没进过 STATE_BEGIN**」（= 一帧都没采到），不是固定时间窗口：
+     * 那种失败不可能是「说完了没识别出来」，重试不会重复上屏。
+     * 每次点击最多重试 {@link #MAX_AUTO_RETRY} 次，不会死循环。
+     * 重试期间**不弹错误提示**（见 onError）：用户只点了一下，不该先看到报错再看到成功。
+     */
+    private void maybeRetryAfterEarlyError(int s) {
+        // 只给自定义 ASR 引擎（豆包/vivo）重试：系统 SpeechRecognizer 与 asr_config 的
+        // HTTP 路径重试语义不同（后者可能重复提交），不能一概而论。
+        if (vSpeech == null) return;
+        if (s != STATE_ERROR || mGotReady || mAutoRetry >= MAX_AUTO_RETRY) return;
+        mAutoRetry++;
+        SpeechLog.i("error before recording started, auto retry " + mAutoRetry + "/" + MAX_AUTO_RETRY);
+        mUi.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                // 用户在等待期间自己又点了一下 / 已经开新会话 ⇒ 别再抢着开一条
+                if (!isBusy()) startListening();
+            }
+        }, 400L * mAutoRetry);
     }
 
     private void notifyVoiceState() {
@@ -550,6 +687,12 @@ class Speech implements RecognitionListener, RecognizerListener {
                         v = TrimeService.VOICE_BUSY;
                         break;
                     default:
+                        // ★ 2026-10-28：终态一律回灰。
+                        //   曾经这里加过「引擎 isActive 就保持橙色」来压掉「闪一下灰」，
+                        //   结果**把真正的失败也藏了**：连接失败 → ERROR，但引擎对象还没清完
+                        //   ⇒ 图标一直橙着、其实没在录音，用户以为在录，说完了什么都没有。
+                        //   闪灰的真正根因是「抬手把键面颜色刷回默认」，已由
+                        //   KeyView.mLockTextColor 解决，这里不需要再兜。
                         v = TrimeService.VOICE_IDLE;
                         break;
                 }
@@ -664,16 +807,25 @@ class Speech implements RecognitionListener, RecognizerListener {
 
     @Override
     public void onReady() {
-        setState(STATE_READY);
-        Log.i(TAG, "onReadyForSpeech");
-        //alert("开始说话：");
-        playSound(mSoundStart);
-        vibrate();
+        // ★ 2026-10-28：录音已经在 onBegin 里起来了（引擎改成「先开麦、后连网」），
+        //   这里**不要再 setState**：那会把 BEGIN 打回 READY，白跑一次状态迁移。
+        //   提示音也搬到 onBegin —— 按下就该响，不能等握手完（走代理时要 0.3~4s）。
+        mGotReady = true;   // 连接成功：不再自动重试，看门狗也撤
+        mUi.removeCallbacks(mStartWatchdog);
+        SpeechLog.i("onReady: session connected");
     }
 
     @Override
     public void onBegin() {
         onBeginningOfSpeech();
+        // ★ 2026-10-28：「开始说话」的提示音/振动放在这里 = 按下语音键 50ms 内就响，
+        //   和豆包输入法、微信语音的手感一致。原来是等 WS 握手完（onReady）才响，
+        //   用户感觉是「点了半天没动静」。
+        //   自动重连那几次不再重复响（否则一次点击听 2~3 声「叮」，像出故障）。
+        if (mAutoRetry == 0) {
+            playSound(mSoundStart);
+            vibrate();
+        }
     }
 
     @Override
@@ -765,6 +917,10 @@ class Speech implements RecognitionListener, RecognizerListener {
     @Override
     public void onError(String msg) {
         stopTakeoverCheck();
+        // ★ 2026-10-28：一帧都没采到就失败 ⇒ 会走自动重连（maybeRetryAfterEarlyError）。
+        //   这期间**不弹错误提示、不放错误音**：用户只点了一下麦克风，
+        //   不该先看到一个「连接失败」的 Toast，然后紧接着又正常录起来。
+        final boolean willRetry = vSpeech != null && !mGotReady && mAutoRetry < MAX_AUTO_RETRY;
         setState(STATE_ERROR);
         if (mInline) {
             // 已经识别出来的字留在输入框里（用户已经看见了，突然消失更困惑）；
@@ -781,6 +937,11 @@ class Speech implements RecognitionListener, RecognizerListener {
         } else {
             showPartial("");
         }
+        if (willRetry) {
+            SpeechLog.i("onError (auto retry pending, silent): " + msg);
+            return;
+        }
+        SpeechLog.i("onError (final): " + msg);
         alert(msg);
         playSound(mSoundError);
     }

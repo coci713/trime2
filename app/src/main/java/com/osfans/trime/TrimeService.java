@@ -71,6 +71,7 @@ import com.osfans.trime.keyboard.ModifierState;
 import com.osfans.trime.theme.ThemeManager;
 import com.osfans.trime.util.Function;
 import com.osfans.trime.util.HttpUtil;
+import com.osfans.trime.util.SpeechLog;
 
 import org.luaj.Globals;
 import org.luaj.LuaTable;
@@ -204,6 +205,10 @@ public class TrimeService extends InputMethodService {
         //   只在键盘显示期间轮询：onWindowShown 起、onWindowHidden 停（省电，
         //   也避开 Android 12+ 后台启动限制）。息屏无感同步属第二期。
         ClipSyncManager.init(this);
+        // ★★ 2026-10-27：短信验证码监听健康自检。之前电池白名单申请被写成「进验证码框且监听未连」才触发，
+        // 而监听刚装完是连着的，导致白名单提示从未弹出，vivo 几分钟内就把监听杀了。
+        // 改为 IME 一启动就检查：授权了就申请电池白名单 + 未连上就后台重绑。
+        ensureSmsListenerHealth();
         // ★★ 2026-10-10 本地定制：IME 启动后提前预建符号面板，塞进 InputView.mSymbolsViewCache，
         //   让首次用户打开「更多/☻」时直接 cache-hit，避免 Lua 解析 + TabLayout 构建 + 99 表情键
         //   RecyclerView 首屏测量的冷启动卡顿（同文用 ResidentWindow 隐式做到，中文2 靠显式预建）。
@@ -662,8 +667,17 @@ public class TrimeService extends InputMethodService {
                     if (s != null) commitText(s, false);
                     break;
                 case KeyEvent.KEYCODE_VOICE_ASSIST: //語音輸入
-                    if (mSpeech != null)
-                        mSpeech.start();
+                    // ★ 2026-10-28 用户要求：语音键改成**开关式**
+                    //   灰（空闲）→ 点一下 → 橙（正在听，常亮）
+                    //   橙（进行中）→ 点一下 → 灰（结束这一段，已识别的文字保留）
+                    //   原来无条件 start()：内部把「进行中」当成"重开一场新会话"，
+                    //   所以橙色状态下再点永远回不到灰，用户看到的只能是橙→橙。
+                    if (mSpeech != null) {
+                        SpeechLog.i("voice key: mask=" + event.getMask()
+                                + " busy=" + mSpeech.isBusy());
+                        if (mSpeech.isBusy()) mSpeech.stop();
+                        else mSpeech.start();
+                    }
                     break;
                 case KeyEvent.KEYCODE_SETTINGS:
                     switch (event.getOption()) {
@@ -899,8 +913,17 @@ public class TrimeService extends InputMethodService {
     static boolean isCodeField(EditorInfo ei) {
         if (ei == null) return false;
         int cls = ei.inputType & InputType.TYPE_MASK_CLASS;
+        int vari = ei.inputType & InputType.TYPE_MASK_VARIATION;
         boolean numeric = cls == InputType.TYPE_CLASS_NUMBER
                 || cls == InputType.TYPE_CLASS_PHONE;
+        // 密码类变体也常是验证码框：很多 App 用 password 类型收 OTP，inputType 既不是 NUMBER 也无 hint，
+        // 若不认就会整功能失效（实测某次打开输入框 inputType=0x0 hint=null 即为此类）。
+        boolean passwordish = (cls == InputType.TYPE_CLASS_TEXT
+                && (vari == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    || vari == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    || vari == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD))
+                || (cls == InputType.TYPE_CLASS_NUMBER
+                    && vari == InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         StringBuilder sb = new StringBuilder();
         if (ei.hintText != null) sb.append(ei.hintText).append(' ');
         if (ei.label != null) sb.append(ei.label).append(' ');
@@ -911,7 +934,30 @@ public class TrimeService extends InputMethodService {
                 if (hint.contains(w)) return true;
             }
         }
-        return numeric;
+        return numeric || passwordish;
+    }
+
+    /**
+     * ★ 2026-10-27：监听健康自检（IME 启动 / 进验证码框时都调）。
+     * 授权了就确保在前台常驻 + 申请电池白名单（只问一次），未连上就后台请求系统重绑。
+     * 不再卡「!isConnected」——之前监听刚装完是连着的，白名单提示因此从未弹出，vivo 几分钟内杀掉监听。
+     */
+    private void ensureSmsListenerHealth() {
+        if (!KeyboardPrefs.smsCodeFill()) return;
+        if (!SmsNotificationListener.isEnabled(this)) return;
+        if (!SmsNotificationListener.isConnected()) {
+            SmsNotificationListener.reconnect(this);
+        }
+        if (!KeyboardPrefs.batteryExemptRequested()) {
+            KeyboardPrefs.markBatteryExemptRequested();
+            try {
+                Intent it = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                it.setData(Uri.parse("package:" + getPackageName()));
+                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(it);
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     /** 每次 {@code onStartInput} / {@code onStartInputView} 各调一次：决定要不要挂监听 / 要不要引导授权。 */
@@ -927,40 +973,34 @@ public class TrimeService extends InputMethodService {
             SmsCodeReader.get().stop();
             return;
         }
-        if (!SmsCodeReader.isPermitted(this)) {
-            // 没权限：只在第一次进验证码框时引导一次。用户不想开也不会被反复打扰
-            //（置位后就不再提示，想开可以去设置页）。
-            if (!KeyboardPrefs.smsGuideShown()) {
-                KeyboardPrefs.markSmsGuideShown();
-                postShowSmsCode(null);
-            }
-            return;
-        }
-        // ★ vivo 上通知监听会被系统静默杀掉且不重连，而它是唯一能拿到验证码的通道
-        // （READ_SMS 在 provider 层被屏蔽）。这里自检：授权了却没连上 ⇒ 先尝试自动重绑，
-        // 再给一条「恢复」引导，避免功能在用户毫无察觉的情况下静默失效。
-        if (SmsNotificationListener.isEnabled(this) && !SmsNotificationListener.isConnected()) {
-            SmsNotificationListener.reconnect(this);
-            postShowListenerGuide();
-            // 顺带申请电池白名单（每只问一次），从源头降低被 vivo 后台管理杀掉的概率
-            if (!KeyboardPrefs.batteryExemptRequested()) {
-                KeyboardPrefs.markBatteryExemptRequested();
-                try {
-                    Intent it = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
-                    it.setData(Uri.parse("package:" + getPackageName()));
-                    it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(it);
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-        SmsCodeReader.get().start(this, mSmsListener);
-        // 最常见的时序是「短信先到、用户之后才点验证码框」——那时 ContentObserver 还没注册，
-        // 光靠它永远收不到，所以这里必须主动查一次。
-        SmsCodeReader.Sms hit = SmsCodeReader.get().poll();
-        if (hit == null) {
-            // 读库拿不到（vivo 会在 provider 层过滤掉验证码短信）⇒ 用通知通道缓存的那条
+        // ★ 有通知通道（无障碍 / 通知监听）时，完全不再跑 READ_SMS 读库扫描：
+        //   vivo 在 provider 层过滤掉验证码短信，读库永远查不到，每进一次验证码框就白查一遍
+        //   （实测 3728 行）。通知通道在短信到达时就 cacheCode() 了，这里直接取缓存即可。
+        //   这同时修掉一个隐性 bug：a11y 本身不需要 READ_SMS 权限，旧逻辑却先判 READ_SMS、
+        //   没权限就 return，导致「只开无障碍、没给读短信」的用户整功能失效。
+        boolean a11yOn = SmsAccessibilityService.isEnabled(this);
+        boolean listenerOn = SmsNotificationListener.isEnabled(this)
+                && SmsNotificationListener.isConnected();
+        SmsCodeReader.Sms hit;
+        if (a11yOn || listenerOn) {
+            SmsCodeReader.get().stop();                       // 确保不残留 ContentObserver
             hit = SmsCodeReader.getCached(SmsCodeReader.MAX_AGE_MS);
+        } else {
+            // 两个通知通道都不可用 → 退回归读库（非 vivo 机型有效），并引导去开无障碍
+            if (!SmsCodeReader.isPermitted(this)) {
+                // 没权限：只在第一次进验证码框时引导一次，不反复打扰
+                if (!KeyboardPrefs.smsGuideShown()) {
+                    KeyboardPrefs.markSmsGuideShown();
+                    postShowSmsCode(null);
+                }
+                return;
+            }
+            ensureSmsListenerHealth();
+            postShowListenerGuide();
+            SmsCodeReader.get().start(this, mSmsListener);
+            // 「短信先到、用户之后才点验证码框」：那时 observer 还没注册，主动查一次
+            hit = SmsCodeReader.get().poll();
+            if (hit == null) hit = SmsCodeReader.getCached(SmsCodeReader.MAX_AGE_MS);
         }
         if (hit != null) {
             postShowSmsCode(hit.code);

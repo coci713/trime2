@@ -105,6 +105,15 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     private boolean mPressed;
     private boolean mRectInvalidated;
     private boolean mSelected;
+    /**
+     * ★ 2026-10-28：锁定键面文字颜色。
+     * <p>
+     * 按下/抬起都会走 {@link #applyStateAnimation(boolean)} → {@code updateTextColor(mClick, ...)}，
+     * 抬手时把文字色刷回样式默认色。工具栏语音键是**状态指示器**（空闲灰 / 录音中橙），
+     * 一抬手就被刷回灰，于是「点了变橙又立刻变灰」。锁定后这里不再改它的颜色，
+     * 由 ToolbarView.setVoiceState() 独家控制。
+     */
+    private boolean mLockTextColor;
     private TextView keyPreview;
     private Animator.AnimatorListener mAnimatorListener;
     //private TextView mHintUp;
@@ -646,7 +655,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
                 ((GradientDrawable) bg).setColor(dColor);
             }
         }
-        updateTextColor(mClick, isPressed, mKeyStyle);
+        if (!mLockTextColor) updateTextColor(mClick, isPressed, mKeyStyle);
         for (int i = 0; i < mHints.length; i++) {
             TextView hint = mHints[i];
             if (hint == null)
@@ -998,6 +1007,11 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     @Keep
     public void setTextColor(int color) {
         mClick.setTextColor(color);
+    }
+
+    /** ★ 2026-10-28：锁定键面文字颜色（语音键当状态指示灯用，见字段注释）。 */
+    public void setLockTextColor(boolean lock) {
+        mLockTextColor = lock;
     }
 
 

@@ -50,9 +50,21 @@ SPDX-License-Identifier: GPL-3.0-or-later
             android:name="com.osfans.trime.SmsNotificationListener"
             android:exported="true"
             android:label="@string/trime_app_name"
+            android:foregroundServiceType="dataSync"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- ★ 2026-10-27：短信验证码第三条通道（无障碍服务，vivo 难杀，参考豆包输入法实现）。
+             需要用户在「设置 → 无障碍」里手动开启。 -->
+        <service
+            android:name="com.osfans.trime.SmsAccessibilityService"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
         </service>
 

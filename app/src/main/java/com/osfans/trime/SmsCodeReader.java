@@ -5,16 +5,19 @@
 package com.osfans.trime;
 
 import android.Manifest;
+import android.app.Notification;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.database.ContentObserver;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
 import android.util.Log;
 
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -152,7 +155,8 @@ public class SmsCodeReader {
      */
     static void dlog(String msg) {
         Log.i(TAG, msg);
-        if (!com.osfans.trime.BuildConfig.DEBUG) return;
+        // ★ 2026-10-27：release 也落盘。vivo 的 logcat 缓冲极小（一次 -d 只剩 20~30 行），
+        // 不写文件就查不到「到底扫到/收到什么」，release 排查等于失明。
         try {
             java.io.File f = new java.io.File("/sdcard/Download/sms_debug.log");
             if (f.length() > 200_000) f.delete();
@@ -302,5 +306,62 @@ public class SmsCodeReader {
             }
         }
         return null;
+    }
+
+    /** 常见短信 App 包名（vivo 是 com.android.mms，AOSP 是 com.android.messaging）。 */
+    public static boolean isSmsPackage(String pkg) {
+        if (TextUtils.isEmpty(pkg)) return false;
+        String p = pkg.toLowerCase(Locale.ROOT);
+        return p.equals("com.android.mms")
+                || p.equals("com.android.messaging")
+                || p.equals("com.google.android.apps.messaging")
+                || p.equals("com.samsung.android.messaging")
+                || p.contains(".mms")
+                || p.endsWith(".sms");
+    }
+
+    /**
+     * ★ 2026-10-27：通知类短信的统一入口（通知监听 & 无障碍服务共用）。
+     * 从 Notification 的 extras 拼出正文、抽验证码、缓存，并回调当前 IME。
+     * 抽不到码就直接返回，不影响其它通知。
+     */
+    public static void handleSmsNotification(String pkg, Notification n) {
+        if (n == null || !isSmsPackage(pkg)) return;
+        Bundle ex = n.extras;
+        if (ex == null) {
+            dlog("notif: " + pkg + " extras=null");
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        appendSb(sb, ex.getCharSequence(Notification.EXTRA_TITLE));
+        appendSb(sb, ex.getCharSequence(Notification.EXTRA_TEXT));
+        appendSb(sb, ex.getCharSequence(Notification.EXTRA_BIG_TEXT));
+        appendSb(sb, ex.getCharSequence(Notification.EXTRA_SUB_TEXT));
+        appendSb(sb, ex.getCharSequence(Notification.EXTRA_INFO_TEXT));
+        CharSequence[] lines = ex.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
+        if (lines != null) {
+            for (CharSequence c : lines) appendSb(sb, c);
+        }
+        String text = sb.toString();
+        String code = extractCode(text);
+        // ★ 隐私：不要把整条短信正文（含验证码、卡号、金额等）写进 /sdcard/Download 的日志文件。
+        //   debug 包落全文本便于排查；release 只记包名/长度/是否抽到码，不落正文。
+        if (BuildConfig.DEBUG) {
+            dlog("notif: pkg=" + pkg + " len=" + text.length() + " code=" + code + " text=" + text);
+        } else {
+            dlog("notif: pkg=" + pkg + " len=" + text.length() + " codeFound=" + (code != null));
+        }
+        if (code == null) return;
+        // 先无条件缓存：输入法可能还没起来（用户还没点输入框），那时 getInstance() 是 null，
+        // 这条码如果不缓存就彻底丢了 —— 而「先收短信、后点输入框」恰恰是最常见的时序。
+        cacheCode(code);
+        TrimeService svc = TrimeService.getInstance();
+        if (svc != null) svc.onSmsCode(new Sms(code, text, System.currentTimeMillis()));
+    }
+
+    private static void appendSb(StringBuilder sb, CharSequence cs) {
+        if (TextUtils.isEmpty(cs)) return;
+        if (sb.length() > 0) sb.append(' ');
+        sb.append(cs);
     }
 }

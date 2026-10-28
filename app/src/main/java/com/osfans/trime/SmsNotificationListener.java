@@ -5,16 +5,15 @@
 package com.osfans.trime;
 
 import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.os.Build;
-import android.os.Bundle;
 import android.provider.Settings;
+import android.util.Log;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
-import android.text.TextUtils;
-
-import java.util.Locale;
 
 /**
  * ★ 2026-10-27：短信验证码的**第二条通道** —— 通知监听。
@@ -43,17 +42,9 @@ public class SmsNotificationListener extends NotificationListenerService {
      */
     public static volatile boolean sConnected = false;
 
-    /** 常见的短信应用包名（vivo 是 com.android.mms，AOSP 是 com.android.messaging）。 */
-    private static boolean isSmsPackage(String pkg) {
-        if (pkg == null) return false;
-        String p = pkg.toLowerCase(Locale.ROOT);
-        return p.equals("com.android.mms")
-                || p.equals("com.android.messaging")
-                || p.equals("com.google.android.apps.messaging")
-                || p.equals("com.samsung.android.messaging")
-                || p.contains(".mms")
-                || p.endsWith(".sms");
-    }
+    /** 前台常驻通知（防止 vivo/OriginOS 把后台监听服务杀掉）。 */
+    private static final int FG_NOTIF_ID = 90217;
+    private static final String FG_CHANNEL = "sms_listener_fg";
 
     /** 是否已授予「通知使用权」。 */
     public static boolean isEnabled(Context ctx) {
@@ -64,6 +55,38 @@ public class SmsNotificationListener extends NotificationListenerService {
             return flat != null && flat.contains(ctx.getPackageName());
         } catch (Throwable t) {
             return false;
+        }
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        // 前台化：vivo/OriginOS 的后台清理会杀掉普通的通知监听服务，挂成前台服务（带常驻通知）就杀不动了。
+        startForegroundSafe();
+    }
+
+    /** 前台化（best-effort）：失败也不影响监听本身，只是退回「会被杀」的老状态。 */
+    private void startForegroundSafe() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                if (nm.getNotificationChannel(FG_CHANNEL) == null) {
+                    NotificationChannel ch = new NotificationChannel(
+                            FG_CHANNEL, "验证码监听", NotificationManager.IMPORTANCE_MIN);
+                    ch.setShowBadge(false);
+                    nm.createNotificationChannel(ch);
+                }
+            }
+            Notification n = new Notification.Builder(this, FG_CHANNEL)
+                    .setContentTitle("验证码监听运行中")
+                    .setContentText("用于自动读取短信验证码")
+                    .setSmallIcon(android.R.drawable.ic_dialog_email)
+                    .setOngoing(true)
+                    .build();
+            startForeground(FG_NOTIF_ID, n);
+            SmsCodeReader.dlog("listener: foreground started");
+        } catch (Throwable t) {
+            Log.w("SmsCode", "startForeground failed: " + t);
         }
     }
 
@@ -108,40 +131,6 @@ public class SmsNotificationListener extends NotificationListenerService {
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         if (sbn == null || sbn.getNotification() == null) return;
-        String pkg = sbn.getPackageName();
-        if (!isSmsPackage(pkg)) return;
-
-        Bundle ex = sbn.getNotification().extras;
-        if (ex == null) {
-            SmsCodeReader.dlog("notif: " + pkg + " extras=null");
-            return;
-        }
-        // 把通知里所有可能承载正文的字段拼起来（不同 ROM 放的位置不一样）
-        StringBuilder sb = new StringBuilder();
-        append(sb, ex.getCharSequence(Notification.EXTRA_TITLE));
-        append(sb, ex.getCharSequence(Notification.EXTRA_TEXT));
-        append(sb, ex.getCharSequence(Notification.EXTRA_BIG_TEXT));
-        append(sb, ex.getCharSequence(Notification.EXTRA_SUB_TEXT));
-        append(sb, ex.getCharSequence(Notification.EXTRA_INFO_TEXT));
-        CharSequence[] lines = ex.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
-        if (lines != null) {
-            for (CharSequence c : lines) append(sb, c);
-        }
-        String text = sb.toString();
-        SmsCodeReader.dlog("notif: pkg=" + pkg + " text=" + text);
-
-        String code = SmsCodeReader.extractCode(text);
-        if (code == null) return;
-        // 先无条件缓存：输入法可能还没起来（用户还没点输入框），那时 getInstance() 是 null，
-        // 这条码如果不缓存就彻底丢了 —— 而「先收短信、后点输入框」恰恰是最常见的时序。
-        SmsCodeReader.cacheCode(code);
-        TrimeService svc = TrimeService.getInstance();
-        if (svc != null) svc.onSmsCode(new SmsCodeReader.Sms(code, text, System.currentTimeMillis()));
-    }
-
-    private static void append(StringBuilder sb, CharSequence cs) {
-        if (TextUtils.isEmpty(cs)) return;
-        if (sb.length() > 0) sb.append(' ');
-        sb.append(cs);
+        SmsCodeReader.handleSmsNotification(sbn.getPackageName(), sbn.getNotification());
     }
 }

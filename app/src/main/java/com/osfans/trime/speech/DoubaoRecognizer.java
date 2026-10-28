@@ -8,6 +8,7 @@ import android.util.Log;
 
 import com.osfans.trime.TrimeService;
 import com.osfans.trime.util.Function;
+import com.osfans.trime.util.SpeechLog;
 import com.vivo.speechsdk.module.opus.Opus;
 
 import org.json.JSONObject;
@@ -15,9 +16,11 @@ import org.json.JSONObject;
 import java.util.Arrays;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.Socket;
 import java.net.URL;
 import java.nio.ByteBuffer;
@@ -58,6 +61,18 @@ public class DoubaoRecognizer implements Recognizer {
     private static final String WS_HOST = "frontier-audio-ime-ws.doubao.com";
     private static final String WS_PATH = "/ocean/api/v1/ws";
     private static final String REGISTER_URL = "https://log.snssdk.com/service/2/device_register/";
+
+    /**
+     * TCP 连接超时。
+     * <p>
+     * ★ 2026-10-28：一度想放宽到 6s「别误杀慢代理」，后来否掉了 —— 这两个超时
+     * **只决定失败多快暴露，不影响成功路径**（正常连接 0.3~0.4s，离 4s 远得很）。
+     * 网络真断时 4s×3 次重试 = 12s，6s×3 次 = 18s，后者只是让人多等。
+     * 所以保持偏紧：快速失败 → 快速重试，用户体感更好。
+     */
+    private static final int CONNECT_TIMEOUT_MS = 4000;
+    /** WS 握手响应超时（等 101 的响应头）。同上，只影响失败暴露速度。 */
+    private static final int HANDSHAKE_TIMEOUT_MS = 5000;
 
     // 公开常量（与豆包输入法 App 一致，aid=401734）
     private static final String APP_KEY = "OrnqKvSSrs";
@@ -103,6 +118,26 @@ public class DoubaoRecognizer implements Recognizer {
     private boolean mSessionFinished = false;
     private boolean mTaskFinished = false;
     private boolean mGotFinal = false; // 已收到最终识别文本（AsrResponse is_final / stream_asr_finish）
+
+    // ★★ 2026-10-28「按下即收音」：
+    //   旧顺序是「连 WS → StartTask → StartSession → 才开 AudioRecord」，所以从点语音键
+    //   到麦克风真正打开要等 0.3~4s（握手 + 两次往返；走代理时实测 3.8s）。
+    //   豆包输入法 / 微信语音都是**先开麦**再连服务端，所以按下去就亮麦克风指示灯。
+    //   现在改成：run() 一进来就 startRecording()，网络在后台并行连；
+    //   连上之前采到的音频压在 mPendingAudio 里，StartSession 回执后按序补发（一帧不丢）。
+    private static final int MAX_PENDING_FRAMES = 600; // ≈12s @50fps，超了丢最旧的
+    private final java.util.ArrayList<PendingFrame> mPendingAudio = new java.util.ArrayList<>();
+
+    /** 连上之前暂存的一帧音频（连同**采集时刻**，补发时 timestamp 才不会失真）。 */
+    private static final class PendingFrame {
+        final byte[] data;
+        final long ts;
+
+        PendingFrame(byte[] data, long ts) {
+            this.data = data;
+            this.ts = ts;
+        }
+    }
     // ★ 2026-10-19 重写提交策略（旧 500ms 合并方案会导致重复上屏）：
     // 服务端二遍/三遍修正版常在首版 final 之后 ~1.4s 才到（实测），旧方案先用
     // 500ms 定时器把首版提交上屏，修正版到达时已提交的文本撤不回 ⇒ 整句重复。
@@ -183,11 +218,27 @@ public class DoubaoRecognizer implements Recognizer {
 
     @Override
     public void startInputting() {
-        if (mRunning) return;
+        // ★ 2026-10-28：**绝不能**在这里静默 return。
+        //   旧代码是 `if (mRunning) return;` —— 上一场只要还没彻底收尾（run() 里
+        //   finishSession 最多要等 5s 的服务端 FinishSession 回执），这次点击就被吞掉：
+        //   语音键变橙了、却一个线程都没起来，用户看到的就是「点一次没反应」。
+        //   现在改成：旧会话直接判过期 + 就地 cleanup，然后照常开新的一场。
+        if (mRunning) {
+            Log.i(TAG, "startInputting: previous session still running, abort it");
+            SpeechLog.i("startInputting: abort previous session (still running)");
+            mCancelled = true;          // 让旧线程的 finally 走 stale 分支，不再回调 onEnd
+            mGen.incrementAndGet();     // 旧线程由此立刻 stale
+            cleanup();
+        }
         // 新会话代际：旧线程的 finally 由此判过期，不会清理/回调到这一场
         mGen.incrementAndGet();
         mRunning = true;
         mStopped = false;
+        // ★ 2026-10-28：这里提前复位 mCancelled（run() 开头也会复位一次）。
+        //   为的是消除「cancel() 置位 → 新线程还没跑到 run() 复位」这段窗口：
+        //   Speech 在 startListening 里会先 cancel() 再 startInputting()，
+        //   窗口期内任何 stale(gen) 判断都会把这场新会话当成已取消。
+        mCancelled = false;
         new Thread(this::run, "DoubaoASR").start();
     }
 
@@ -207,6 +258,12 @@ public class DoubaoRecognizer implements Recognizer {
         mStopped = true;
         mRunning = false;
         mCancelled = true; // 用户主动取消：不提交 pending 的识别结果
+        // ★ 2026-10-28：**推进会话代际**，让还在跑的那条后台线程立刻 stale。
+        //   以前这里不动 mGen，旧线程不认为自己过期，仍会在 finally 里
+        //   `cleanup() + post(onEnd())`：cleanup 会把**新会话**刚建好的 socket 关掉
+        //   （mSocket 是实例字段），onEnd 又把语音键状态打回 DONE（正在录也变灰）。
+        //   旧线程现在走 finally 的 stale 分支：只关自己的 mySocket，不碰新会话。
+        mGen.incrementAndGet();
         cleanup();
         // 用户主动取消：不弹错误提示，界面复位由 Speech.cancel() 负责
     }
@@ -260,9 +317,18 @@ public class DoubaoRecognizer implements Recognizer {
             mAudioBytes = 0;
             mSeq = 0;
             mTaskId = UUID.randomUUID().toString(); // 每场会话一个独立 taskId
+            mPendingAudio.clear();
+            SpeechLog.i("run start gen=" + gen);
+            // ★ 2026-10-28：**先开麦，再连网**（顺序和旧版相反）。
+            //   用户按下语音键的瞬间就该开始收音 —— 系统麦克风指示灯立刻亮、说话第一句不丢。
+            //   connect() 4s 上限 + StartTask/StartSession 两次往返全在后台并行做，
+            //   这期间采到的音频压在 mPendingAudio，连上后按序补发。
+            if (!startRecording(gen)) return;
+            SpeechLog.i("recording started gen=" + gen);
             Identity id = ensureIdentity();
             Log.i(TAG, "identity did=" + id.deviceId + " iid=" + id.installId);
             connect(id, gen);
+            SpeechLog.i("ws connected gen=" + gen);
             mySocket = mSocket; // 本场 socket（stale 收尾时关旧场，防 fd 泄漏）
             sendEvent("StartTask", null);
             waitFlag(gen, () -> mTaskStarted, 10000);
@@ -272,10 +338,10 @@ public class DoubaoRecognizer implements Recognizer {
             sendEvent("StartSession", sessionPayload);
             waitFlag(gen, () -> mSessionStarted, 10000);
             if (stale(gen)) return;
+            SpeechLog.i("session started gen=" + gen + " taskStarted=" + mTaskStarted);
+            // 把「等握手」这段时间攒下的音频按序补发（第一句不会被吞掉）
+            flushPendingAudio();
             post(() -> mListener.onReady());
-            // 采集起不来（无权限/初始化失败）⇒ 直接收尾：onError 已提示用户，
-            // 别再白等 StartTask/StartSession 的 10s+10s 超时和 finishSession 的握手。
-            if (!startRecording(gen)) return;
             long t0 = System.currentTimeMillis();
             long deadline = t0 + MAX_SESSION_MS; // 服务端 60s 硬上限，到点必须收尾
             while (mRunning && !mStopped && !mSessionFinished && !mCancelled
@@ -313,12 +379,18 @@ public class DoubaoRecognizer implements Recognizer {
                 Log.i(TAG, "run aborted (cancelled/restarted): " + e);
             } else {
                 Log.e(TAG, "run error", e);
+                // ★ 2026-10-28：把**异常类型 + 消息**落盘。只写 "run error" 根本看不出
+                //   是握手被 reset、DNS 失败还是 socket 被别的线程关了（本机 vivo 吞 logcat）。
+                SpeechLog.e("run error gen=" + gen + ": " + e.getClass().getName() + ": " + e.getMessage());
                 post(() -> mListener.onError(e == null ? "未知错误" : String.valueOf(e.getMessage())));
             }
         } finally {
             Log.i(TAG, "session done: audioFrames=" + mAudioFrames + " audioBytes=" + mAudioBytes
                     + " taskStarted=" + mTaskStarted + " sessionStarted=" + mSessionStarted
                     + " sessionFinished=" + mSessionFinished + " taskFinished=" + mTaskFinished);
+            SpeechLog.i("session done gen=" + gen + " curGen=" + mGen.get()
+                    + " frames=" + mAudioFrames + " taskStarted=" + mTaskStarted
+                    + " sessionStarted=" + mSessionStarted + " cancelled=" + mCancelled);
             if (mGen.get() != gen) {
                 // 本场已被 restart/cancel 取代：旧线程绝不 cleanup、绝不发 onEnd，
                 // 否则会关掉新会话的 socket/recorder、把状态打回 STATE_DONE。
@@ -523,6 +595,55 @@ public class DoubaoRecognizer implements Recognizer {
         }
     }
 
+    // ---------------- 域名解析（带 IP 缓存） ----------------
+    /**
+     * 解析 ASR 服务端地址，**DNS 失败时回退到上次成功解析到的 IP**。
+     *
+     * <p>为什么要这套东西：本机 DNS（1.1.1.1:53）是走代理转发的（v2ray 日志
+     * {@code udp:1.1.1.1:53 [socks >> proxy]}），代理一抖，整个解析就抛
+     * {@code UnknownHostException}，而且**要卡 6 秒**才抛。语音每次会话都要重新解析一次，
+     * 于是表现成「有时候一直连不上、要等十几秒」。豆包服务端的 IP 是字节跳动自家 LB，
+     * 变动很慢，缓存下来直连完全够用；TLS 仍按域名做 SNI + 证书校验，安全性不变。
+     */
+    private InetAddress resolveAsrHost() throws IOException {
+        IOException last = null;
+        try {
+            InetAddress a = InetAddress.getByName(WS_HOST);
+            saveHostIp(a.getHostAddress());
+            return a;
+        } catch (IOException e) {
+            last = e;
+            SpeechLog.e("dns fail: " + e.getMessage());
+        }
+        String cached = loadHostIp();
+        if (cached != null && !cached.isEmpty()) {
+            try {
+                InetAddress a = InetAddress.getByName(cached); // 纯 IP 字面量，不会再查 DNS
+                SpeechLog.i("dns fallback to cached ip " + cached);
+                return a;
+            } catch (Throwable ignore) {
+            }
+        }
+        throw last != null ? last : new IOException("dns failed");
+    }
+
+    private void saveHostIp(String ip) {
+        try {
+            android.content.SharedPreferences p = Function.getPref(mService);
+            if (!ip.equals(p.getString("doubao_asr_host_ip", "")))
+                p.edit().putString("doubao_asr_host_ip", ip).apply();
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private String loadHostIp() {
+        try {
+            return Function.getPref(mService).getString("doubao_asr_host_ip", "");
+        } catch (Throwable ignore) {
+            return "";
+        }
+    }
+
     private Identity loadIdentity() {
         try {
             android.content.SharedPreferences pref = Function.getPref(mService);
@@ -703,7 +824,27 @@ public class DoubaoRecognizer implements Recognizer {
         String q = "device_id=" + id.deviceId + "&aid=" + AID;
         if (id.installId != null && !id.installId.isEmpty()) q += "&iid=" + id.installId;
         SSLSocketFactory f = (SSLSocketFactory) SSLSocketFactory.getDefault();
-        mSocket = (SSLSocket) f.createSocket(WS_HOST, 443);
+        // ★ 2026-10-28：原来是 f.createSocket(host, 443) —— 走系统默认连接超时，实测要卡
+        //   **6s 才失败**（代理 reset 时）。用户点完麦克风盯着橙色等 6 秒、期间一帧都没录。
+        //   改成显式超时：连不上就 6s 内报错，Speech 那边会自动重试。
+        // ★ 2026-10-28 二次修正：**DNS 单独做、带 IP 缓存**。本机 DNS（1.1.1.1:53）是走
+        //   代理转发的，代理一抖整个解析就失败（实测 UnknownHostException 要卡 6s，
+        //   连着重试三次就是 18s 的「连不上」）。现在解析成功一次就把 IP 记下来，
+        //   以后 DNS 挂了直接用缓存 IP 直连 —— TLS 仍按域名做 SNI + 证书校验，安全性不变。
+        final InetAddress addr = resolveAsrHost();
+        mSocket = (SSLSocket) f.createSocket();
+        mSocket.connect(new java.net.InetSocketAddress(addr, CONNECT_TIMEOUT_MS), CONNECT_TIMEOUT_MS);
+        try {
+            // 连的是 IP，但 TLS 必须按**域名**握手：SNI 让服务端给出正确证书，
+            // endpointIdentificationAlgorithm 让 JSSE 按域名校验证书（否则 IP 直连等于裸奔）。
+            javax.net.ssl.SSLParameters p = mSocket.getSSLParameters();
+            p.setServerNames(java.util.Collections.singletonList(
+                    new javax.net.ssl.SNIHostName(WS_HOST)));
+            p.setEndpointIdentificationAlgorithm("HTTPS");
+            mSocket.setSSLParameters(p);
+        } catch (Throwable t) {
+            Log.w(TAG, "sni/verify setup failed: " + t);
+        }
         mSocket.setSoTimeout(0);
         OutputStream os = mSocket.getOutputStream();
         InputStream is = mSocket.getInputStream();
@@ -724,6 +865,9 @@ public class DoubaoRecognizer implements Recognizer {
 
         byte[] head = new byte[4096];
         int off = 0, total = 0;
+        // ★ 2026-10-28：握手响应给个上限，别无限期挂着（soTimeout=0 会一直阻塞，
+        //   界面就一直橙色、麦克风却还没起来）。超时 → 抛错 → 上层自动重试。
+        mSocket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
         while (off < head.length) {
             int n = is.read(head, off, head.length - off);
             if (n <= 0) break;
@@ -733,6 +877,7 @@ public class DoubaoRecognizer implements Recognizer {
                     && head[total - 2] == '\r' && head[total - 1] == '\n') break;
         }
         String resp = new String(head, 0, total, StandardCharsets.UTF_8);
+        mSocket.setSoTimeout(0);   // 握手过了：恢复常驻阻塞读（recvLoop 自己管生命周期）
         // ⚠️ 别用 contains("101") 判断握手成功（其它响应头里也可能出现这三个字符），
         //    认 HTTP 状态行里的 " 101 "。
         String statusLine = resp.split("\r\n")[0];
@@ -1073,10 +1218,37 @@ public class DoubaoRecognizer implements Recognizer {
     // TaskRequest：field 3="ASR", 5="TaskRequest", 6=meta, 7=audio, 8=taskId, 9=seq
     // （注意：与 Start* 不同，TaskRequest 不带 field 2 appKey）
     private void sendAudio(byte[] audio) {
+        // ★ 2026-10-28：会话还没建立（录音先起、网络后连）⇒ 先压住，别丢。
+        //   用户按下就开口的**第一两个字**全在这段窗口里，丢了就是「怎么没识别出前面」。
+        if (!mSessionStarted || mOut == null) {
+            final long now = System.currentTimeMillis();
+            synchronized (mPendingAudio) {
+                if (mPendingAudio.size() >= MAX_PENDING_FRAMES)
+                    mPendingAudio.remove(0); // 极端情况（握手超 12s）丢最旧的，保证不 OOM
+                mPendingAudio.add(new PendingFrame(Arrays.copyOf(audio, audio.length), now));
+            }
+            return;
+        }
+        sendAudioNow(audio, System.currentTimeMillis());
+    }
+
+    /** 把「等握手」期间攒下的音频按采集顺序补发（seq 随之单调递增，服务端不会乱序）。 */
+    private void flushPendingAudio() {
+        java.util.List<PendingFrame> q;
+        synchronized (mPendingAudio) {
+            if (mPendingAudio.isEmpty()) return;
+            q = new java.util.ArrayList<>(mPendingAudio);
+            mPendingAudio.clear();
+        }
+        SpeechLog.i("flush pending audio frames=" + q.size());
+        for (PendingFrame f : q) sendAudioNow(f.data, f.ts);
+    }
+
+    private void sendAudioNow(byte[] audio, long ts) {
         mSeq++;
         mAudioFrames++;
         mAudioBytes += audio.length;
-        String meta = "{\"extra\":{},\"timestamp_ms\":" + System.currentTimeMillis() + "}";
+        String meta = "{\"extra\":{},\"timestamp_ms\":" + ts + "}";
         if (mOpusEnc != 0 && mAudioFrames == 1) {
             // opus 模式下 amp/hex 对 opus 包无意义，只打首包尺寸
             Log.i(TAG, "sendAudio#1(opus) meta=" + meta + " opusBytes=" + audio.length);
@@ -1283,6 +1455,9 @@ public class DoubaoRecognizer implements Recognizer {
 
     private void cleanup() {
         mRunning = false;
+        synchronized (mPendingAudio) {
+            mPendingAudio.clear(); // 会话结束：没来得及补发的音频一起丢掉
+        }
         // 兜底：没走 finishSession 的路径（destroy 等）在这里补提交；
         // finishSession 正常收尾后 pending 已空，这里为空操作。
         if (!mCancelled) flushPendingFinal();

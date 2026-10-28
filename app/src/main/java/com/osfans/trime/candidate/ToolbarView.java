@@ -69,8 +69,23 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
     // ★ 2026-10-12：语音键引用 + 三档配色（用于显示语音输入状态）
     private KeyView mVoiceKey;
     private int mVoiceIdleColor = 0xff333333;
-    private int mVoiceListenColor = 0xffe53935;
+    // ★ 2026-10-28 用户：语音键要的是「点一下变橙、橙色常亮」，所以"正在听"直接用橙色，
+    //   和"正在识别"同色 —— 用户视角只有两态：灰（关）/ 橙（开）。
+    //   主题仍可用 toolbar.voice_color_listen / voice_color_busy 分别覆盖。
+    private int mVoiceListenColor = 0xfffb8c00;
     private int mVoiceBusyColor = 0xfffb8c00;
+    /**
+     * ★ 2026-10-28：记住最后一次语音状态。
+     * <p>
+     * 原来只在 {@link #setVoiceState(int)} 那一刻给键上色，一旦键被重建 / 被
+     * {@link #invalidateAllKeys()} 重刷（Rime option 变化就会触发），颜色就回到样式默认（灰），
+     * 于是出现「点击变橙 → 闪一下灰 → 再变橙」。现在重刷完把状态重新贴回去。
+     * <p>
+     * 用 <b>static</b> 是因为工具栏整个实例会被重建（切主题/键盘、候选项布局变化都可能新建
+     * ToolbarView）：新实例的成员变量会回到 IDLE，于是语音明明还在录、麦克风却是灰的。
+     * 语音会话本身就是全进程单例（Speech），界面状态跟着做成进程级是自洽的。
+     */
+    private static int sVoiceState = TrimeService.VOICE_IDLE;
 
     // ══════════════════════════════════════════════════════════════════════════
     // ★★ 2026-10-12 本地定制：剪贴板建议条（对齐同文 ClipboardSuggestionUi / AlwaysUi）
@@ -315,7 +330,7 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                     if (isVoiceClick(o)) {
                         mVoiceKey = key;
                         mVoiceIdleColor = style.getTextColor();
-                        mVoiceListenColor = mToolbarStyle.getColor("voice_color_listen", 0xffe53935);
+                        mVoiceListenColor = mToolbarStyle.getColor("voice_color_listen", 0xfffb8c00);
                         mVoiceBusyColor = mToolbarStyle.getColor("voice_color_busy", 0xfffb8c00);
                     }
                 }
@@ -343,7 +358,7 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                 if ("VOICE_ASSIST".equals(keyName)) {
                     mVoiceKey = key;
                     mVoiceIdleColor = mKeyStyle.getTextColor();
-                    mVoiceListenColor = mToolbarStyle.getColor("voice_color_listen", 0xffe53935);
+                    mVoiceListenColor = mToolbarStyle.getColor("voice_color_listen", 0xfffb8c00);
                     mVoiceBusyColor = mToolbarStyle.getColor("voice_color_busy", 0xfffb8c00);
                 }
             }
@@ -362,6 +377,10 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         buildDictHintBar(height);
         // ★ 2026-10-27：验证码条最后建 —— 它要压在词组提醒之上（index 更大 = 更靠右）
         buildCodeBar(height);
+        // ★ 2026-10-28：重建后语音键是全新的（默认灰），把当前语音状态补回去，
+        //   否则语音进行中切一次主题/键盘，麦克风就"灭了"但实际还在录。
+        Log.i("ToolbarView", "initView done, restore voiceState=" + sVoiceState + " key=" + (mVoiceKey != null));
+        setVoiceState(sVoiceState);
     }
 
     /**
@@ -747,8 +766,8 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         }
         mCodeValue = null;
         mCodeGuideMode = CODE_GUIDE_LISTENER;
-        mCodeText.setText("验证码监听已断开");
-        mCodeAction.setText("恢复");
+        mCodeText.setText("开启无障碍以自动填码");
+        mCodeAction.setText("去开启");
         mCodeShowing = true;
         applyDictHintState();
         mCodeHandler.removeCallbacks(mCodeTimeout);
@@ -776,14 +795,14 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
             TrimeService svc = TrimeService.getInstance();
             if (svc != null) svc.fillSmsCode(code);
         } else if (mCodeGuideMode == CODE_GUIDE_LISTENER) {
-            // 监听被系统杀掉：跳通知使用权设置页，用户手动关→开一次即可复活（vivo 不会自动重连）
+            // 引导用户去「设置 → 无障碍」开启本输入法的无障碍服务（vivo 上最稳的验证码抓取通道，豆包同款）
             dismissSmsCode();
             try {
-                Intent it = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+                Intent it = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
                 it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 getContext().startActivity(it);
             } catch (Throwable t) {
-                android.util.Log.w("SmsCodeUi", "open listener settings failed: " + t);
+                android.util.Log.w("SmsCodeUi", "open accessibility settings failed: " + t);
             }
         } else {
             // 引导态：弹系统权限框（输入法是 Service，需要走透明 Activity 中转）
@@ -1024,6 +1043,10 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         for (KeyView key : mKeys) {
             key.invalidateKey();
         }
+        // ★ 2026-10-28：重刷会把语音键的文字颜色打回样式默认（灰）。
+        //   Rime option 一变（语音启动时 flushRimeComposition / setComposingText("") 就会触发）
+        //   就会走到这里 ⇒ 表现为「点语音键变橙 → 闪一下灰 → 再变橙」。刷完把状态贴回去。
+        setVoiceState(sVoiceState);
     }
 
     /**
@@ -1052,6 +1075,7 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
      * @param state {@link TrimeService#VOICE_IDLE} / {@link TrimeService#VOICE_LISTENING} / {@link TrimeService#VOICE_BUSY}
      */
     public void setVoiceState(int state) {
+        sVoiceState = state;   // ★ 2026-10-28：记住，供键重建/重刷后重新贴回（见 invalidateAllKeys）
         if (mVoiceKey == null)
             return;
         int color;
@@ -1067,6 +1091,12 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                 break;
         }
         mVoiceKey.setTextColor(color);
+        // ★ 2026-10-28：录音中/识别中要"常亮"，所以锁住键面颜色，别被按下/抬起的
+        //   状态刷新刷回灰色（KeyView.applyStateAnimation 每次抬手都会改文字色）。
+        //   空闲时解锁，恢复正常的按压反馈。
+        mVoiceKey.setLockTextColor(state != TrimeService.VOICE_IDLE);
+        Log.i("ToolbarView", "setVoiceState=" + state + " color=#" + Integer.toHexString(color)
+                + " key=" + Integer.toHexString(System.identityHashCode(mVoiceKey)));
     }
 
     public void setSchema(String id) {
