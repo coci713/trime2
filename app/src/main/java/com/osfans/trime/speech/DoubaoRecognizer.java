@@ -73,6 +73,8 @@ public class DoubaoRecognizer implements Recognizer {
     private static final int CONNECT_TIMEOUT_MS = 4000;
     /** WS 握手响应超时（等 101 的响应头）。同上，只影响失败暴露速度。 */
     private static final int HANDSHAKE_TIMEOUT_MS = 5000;
+    /** 服务端端口。**别再用别的常量当端口**（踩过：把超时值当端口传，连到 4000 全失败）。 */
+    private static final int PORT = 443;
 
     // 公开常量（与豆包输入法 App 一致，aid=401734）
     private static final String APP_KEY = "OrnqKvSSrs";
@@ -597,20 +599,33 @@ public class DoubaoRecognizer implements Recognizer {
 
     // ---------------- 域名解析（带 IP 缓存） ----------------
     /**
-     * 解析 ASR 服务端地址，**DNS 失败时回退到上次成功解析到的 IP**。
+     * 解析 ASR 服务端地址，**IPv4 优先**，DNS 失败时回退到上次成功解析到的 IP。
      *
      * <p>为什么要这套东西：本机 DNS（1.1.1.1:53）是走代理转发的（v2ray 日志
      * {@code udp:1.1.1.1:53 [socks >> proxy]}），代理一抖，整个解析就抛
      * {@code UnknownHostException}，而且**要卡 6 秒**才抛。语音每次会话都要重新解析一次，
      * 于是表现成「有时候一直连不上、要等十几秒」。豆包服务端的 IP 是字节跳动自家 LB，
-     * 变动很慢，缓存下来直连完全够用；TLS 仍按域名做 SNI + 证书校验，安全性不变。
+     * 变动很慢，缓存下来直连完全够用。
+     *
+     * <p>为什么要 IPv4 优先：本机开代理时 IPv6 常被黑洞，而 {@code getByName()} 只返回
+     * 第一条记录 —— 拿到 AAAA 就整场连不上（实测 {@code EACCES}）。这里把 A 记录排前面，
+     * 连接时按顺序逐个试。
      */
-    private InetAddress resolveAsrHost() throws IOException {
+    private java.util.List<InetAddress> resolveAsrHosts() throws IOException {
         IOException last = null;
         try {
-            InetAddress a = InetAddress.getByName(WS_HOST);
-            saveHostIp(a.getHostAddress());
-            return a;
+            InetAddress[] all = InetAddress.getAllByName(WS_HOST);
+            java.util.List<InetAddress> v4 = new java.util.ArrayList<>();
+            java.util.List<InetAddress> v6 = new java.util.ArrayList<>();
+            for (InetAddress a : all) {
+                if (a instanceof java.net.Inet4Address) v4.add(a);
+                else v6.add(a);
+            }
+            v4.addAll(v6);
+            if (!v4.isEmpty()) {
+                saveHostIp(v4.get(0).getHostAddress());
+                return v4;
+            }
         } catch (IOException e) {
             last = e;
             SpeechLog.e("dns fail: " + e.getMessage());
@@ -618,9 +633,10 @@ public class DoubaoRecognizer implements Recognizer {
         String cached = loadHostIp();
         if (cached != null && !cached.isEmpty()) {
             try {
-                InetAddress a = InetAddress.getByName(cached); // 纯 IP 字面量，不会再查 DNS
+                java.util.List<InetAddress> one = new java.util.ArrayList<>(1);
+                one.add(InetAddress.getByName(cached)); // 纯 IP 字面量，不会再查 DNS
                 SpeechLog.i("dns fallback to cached ip " + cached);
-                return a;
+                return one;
             } catch (Throwable ignore) {
             }
         }
@@ -831,20 +847,35 @@ public class DoubaoRecognizer implements Recognizer {
         //   代理转发的，代理一抖整个解析就失败（实测 UnknownHostException 要卡 6s，
         //   连着重试三次就是 18s 的「连不上」）。现在解析成功一次就把 IP 记下来，
         //   以后 DNS 挂了直接用缓存 IP 直连 —— TLS 仍按域名做 SNI + 证书校验，安全性不变。
-        final InetAddress addr = resolveAsrHost();
-        mSocket = (SSLSocket) f.createSocket();
-        mSocket.connect(new java.net.InetSocketAddress(addr, CONNECT_TIMEOUT_MS), CONNECT_TIMEOUT_MS);
-        try {
-            // 连的是 IP，但 TLS 必须按**域名**握手：SNI 让服务端给出正确证书，
-            // endpointIdentificationAlgorithm 让 JSSE 按域名校验证书（否则 IP 直连等于裸奔）。
-            javax.net.ssl.SSLParameters p = mSocket.getSSLParameters();
-            p.setServerNames(java.util.Collections.singletonList(
-                    new javax.net.ssl.SNIHostName(WS_HOST)));
-            p.setEndpointIdentificationAlgorithm("HTTPS");
-            mSocket.setSSLParameters(p);
-        } catch (Throwable t) {
-            Log.w(TAG, "sni/verify setup failed: " + t);
+        // ★ 2026-10-28：先建普通 TCP（IPv4 优先、多地址依次尝试），再用**域名**包一层 TLS。
+        //   为什么要包一层而不是 createSocket() + setSSLParameters：后者没有 peerHost，
+        //   SNI 和证书主机名校验都得手工配，容易配错；createSocket(Socket, host, port, autoClose)
+        //   会让 JSSE 直接按 WS_HOST 做 SNI + 证书校验，行为跟原来的 createSocket(host, 443) 一致。
+        // ⚠️ 之前这里把 CONNECT_TIMEOUT_MS 当成端口传进去了（连到 4000 端口），导致
+        //   所有连接直接 EACCES 失败、语音完全不可用 —— 端口一律走常量 PORT。
+        final java.util.List<InetAddress> addrs = resolveAsrHosts();
+        Exception connectErr = null;
+        int tried = 0;
+        for (InetAddress a : addrs) {
+            // 最多试 2 个地址：每个 4s 超时，再多就超过 12s 看门狗了（失败交给会话级重试）
+            if (tried++ >= 2) break;
+            try {
+                Socket plain = new Socket();
+                plain.connect(new java.net.InetSocketAddress(a, PORT), CONNECT_TIMEOUT_MS);
+                mSocket = (SSLSocket) f.createSocket(plain, WS_HOST, PORT, true);
+                break;
+            } catch (Exception e) {
+                connectErr = e;
+                SpeechLog.e("connect " + a.getHostAddress() + ":" + PORT + " fail: " + e.getMessage());
+                try {
+                    if (mSocket != null) mSocket.close();
+                } catch (Throwable ignore) {
+                }
+                mSocket = null;
+            }
         }
+        if (mSocket == null)
+            throw connectErr != null ? connectErr : new IOException("connect failed");
         mSocket.setSoTimeout(0);
         OutputStream os = mSocket.getOutputStream();
         InputStream is = mSocket.getInputStream();
