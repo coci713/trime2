@@ -725,6 +725,14 @@ public class DoubaoRecognizer implements Recognizer {
             return openTls(addrs, net, f);
         } catch (Exception e) {
             if (!fromCache) throw e;
+            // ★★ 2026-10-29：EPERM 是「网络绑定被拒」，跟这个 IP 通不通**毫无关系**。
+            //   之前把它当成「缓存 IP 失效」去清缓存重解析，实测白花 6 秒：
+            //     19:20:54.016 connect ... EPERM
+            //     19:20:54.018 cached ip failed ..., re-resolve
+            //     19:21:00.031 dns on non-vpn net fail      ← 白等 6s
+            //   用户感受就是「说完半天不出字」。绑定失败直接抛给上层换网络重试，
+            //   缓存该留着 —— 换到默认网络后同一个 IP 立刻能连上。
+            if (isEperm(e)) throw e;
             // 缓存 IP 失效（豆包换节点 / 该 IP 不通）⇒ 清掉缓存重新解析一次
             SpeechLog.e("cached ip failed (" + e.getMessage() + "), re-resolve");
             saveHostIp("");
