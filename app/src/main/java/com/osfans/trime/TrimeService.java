@@ -611,6 +611,11 @@ public class TrimeService extends InputMethodService {
         // ★★ 2026-10-12 本地定制：按了任意键（含工具栏按钮）⇒ 收起工具栏上的剪贴板建议条，
         //   恢复正常按钮（用户要求：「如果我做了其它的点击动作比如按了按钮，内容消失」）。
         dismissClipboardSuggestion();
+        // ★★ 2026-10-29：语音那段字还带下划线挂在输入框里，用户就敲键盘了 ⇒ 先定稿。
+        //   不定稿的话，下面 commitTextAndClearComposition("2") 在 App 侧会把整个
+        //   composing 区（= 整句语音文本）替换成 "2"，用户看到的就是「一打字整框全清」。
+        //   语音键本身除外：它自己会走 start()/stop() 里的定稿逻辑。
+        if (event.getCode() != KeyEvent.KEYCODE_VOICE_ASSIST) finishVoiceOnUserInput();
         if (BuildConfig.DEBUG) android.util.Log.w(TAG, "onEvent: " + event);
         if (BuildConfig.DEBUG) android.util.Log.w(TAG, "onEvent:1 " + event.getCode());
         if (BuildConfig.DEBUG) android.util.Log.w(TAG, "onEvent:2 " + event.getMask());
@@ -765,7 +770,9 @@ public class TrimeService extends InputMethodService {
         //   文本」，会立刻把删掉的字写回来；更糟的是「输入框被改动」会被判成用户接管，
         //   收尾时把整句 composing 清掉（用户看到的就是「按删除，整句全没了」）。
         //   这里只做定稿 + 静默结束会话，**不拦截事件**，删除语义仍是删一个字。
-        if (keyCode == KeyEvent.KEYCODE_DEL) notifyVoiceUserEdit();
+        //   ★ 2026-10-29 追加：不止删除键 —— 任何按键都算「用户接管」，一律先定稿
+        //     （打字时更要，否则 commitText 会把整段 composing 替换成新打的字）。
+        finishVoiceOnUserInput();
         if (BuildConfig.DEBUG) android.util.Log.w(TAG, "onKey: " + keyCode);
         // ★★ 2026-10-10 本地定制：空格左右滑 = 移动文本光标。
         //   "Left"/"Right" → KEYCODE_DPAD_LEFT/RIGHT；原本会先被 onRimeKey 送进 RIME 引擎，
@@ -1150,6 +1157,9 @@ public class TrimeService extends InputMethodService {
     }
 
     public void commitTextAndClearComposition(CharSequence text) {
+        // ★ 2026-10-29：点候选上屏也走这条路（不经过 onEvent）——
+        //   语音下划线还挂着时同样要先把语音定稿，否则整段 composing 被替换成这个词。
+        finishVoiceOnUserInput();
         commitText(text, true, mRime.getLastRawInput());
         mRime.clearComposition();
     }
@@ -1244,6 +1254,10 @@ public class TrimeService extends InputMethodService {
         //Log.info("onKeyEvent=" + event);
         int keyCode = event.getKeyCode();
 
+        // ★ 2026-10-29：硬件键盘同样 —— 语音下划线还挂着时敲任何键，先定稿，
+        //   否则下面 commitText 会把整段 composing 替换成这一个字符。
+        finishVoiceOnUserInput();
+
         boolean ret = true;
         keyUpNeeded = isComposing();
 
@@ -1252,8 +1266,6 @@ public class TrimeService extends InputMethodService {
                     || keyCode == KeyEvent.KEYCODE_ENTER
                     || keyCode == KeyEvent.KEYCODE_ESCAPE
                     || keyCode == KeyEvent.KEYCODE_BACK) {
-                // ★ 2026-10-29：硬件键盘的删除键走这条早退分支，语音定稿要在这里补一次
-                if (keyCode == KeyEvent.KEYCODE_DEL) notifyVoiceUserEdit();
                 return false;
             }
         }/* else if (keyCode == KeyEvent.KEYCODE_BACK) {
@@ -1657,18 +1669,28 @@ public class TrimeService extends InputMethodService {
     private String mVoiceComposing = "";
 
     /**
-     * ★★ 2026-10-29：语音识别中用户按了删除键 —— 把已识别文本定稿，并静默结束本次会话。
+     * ★★ 2026-10-29：语音那段字还带下划线挂在输入框里时，用户敲了键盘 —— 先把它定稿。
      *
-     * <p>调用方**不要**拦掉这个删除事件：定稿之后输入框里是普通文本，
-     * 编辑器照常删掉一个字，手感就是「逐字删」，而不是「整句消失」。
+     * <p><b>为什么必须定稿，不能「让它挂着、正常打字」</b>：
+     * 输入框那边的 {@code BaseInputConnection.replaceText()} 是这么干活的 —— 只要
+     * composing span 还存在，{@code ic.commitText("2", 1)} 就会把<b>整个 composing 区</b>
+     * 替换成 "2"。语音的 composing 是一整句话，于是用户看到的就是
+     * <b>「打个字，前面整段全被清掉」</b>（不是删一个字，是整段替换）。
+     * 定稿之后 composing span 被移除，commitText 才是「在光标处插入」。
      *
-     * @return true 表示确实处理了一次（语音正在显示文本）
+     * <p>顺带把还在跑的语音会话静默结束：用户已经开始自己打字了，不该再往输入框里写。
+     * 走 {@link Speech#onUserEdit()} 而不是 {@link Speech#cancel()} —— 后者会把整句删掉。
+     *
+     * @return true 表示确实定稿了一次（之前有语音文本挂着）
      */
-    private boolean notifyVoiceUserEdit() {
-        if (mSpeech == null) return false;
-        if (mVoiceComposing == null || mVoiceComposing.isEmpty()) return false;  // 还没写进输入框
-        if (!mSpeech.isBusy()) return false;
-        mSpeech.onUserEdit();
+    private boolean finishVoiceOnUserInput() {
+        if (mVoiceComposing == null || mVoiceComposing.isEmpty()) return false;
+        // ① 先无条件定稿：不管会话处于什么状态，输入框里的 composing 必须先转成普通文本，
+        //    否则紧接着的 commitText 会把它整段替换掉（这正是「一打字整框全清」）。
+        //    finishComposingText 幂等，重复调无副作用。
+        finishVoiceComposing();
+        // ② 再把还在跑的会话静默结束：用户已经开始自己打字，不该再往输入框里写。
+        if (mSpeech != null && mSpeech.isBusy()) mSpeech.onUserEdit();
         return true;
     }
 
