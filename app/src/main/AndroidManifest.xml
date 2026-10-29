@@ -12,6 +12,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
     <!-- ★ 2026-10-29：语音绕开 VPN 用。bindSocket 被代理策略拒绝（bypassable=false）时，
          退到进程级绑定（ConnectivityManager.bindProcessToNetwork），需要这个普通权限。 -->
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <!-- ★ 2026-10-29：语音期间把媒体音量临时调到 0（豆包同款做法），说完还原。 -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />

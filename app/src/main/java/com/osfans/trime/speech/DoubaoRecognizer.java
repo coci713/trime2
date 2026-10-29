@@ -539,8 +539,90 @@ public class DoubaoRecognizer implements Recognizer {
         }
     }
 
+    // ---------------- 语音期间静音媒体音量（豆包同款） ----------------
+    //
+    // ★★ 2026-10-29：用户观察到豆包语音时是把音量调到 0。音频焦点只能「请求」——
+    //   碰到不理会 LOSS_TRANSIENT 的播放器就没辙（实测本机：result=1 granted，
+    //   但视频声音照旧）。豆包的做法更直接：把 STREAM_MUSIC 调到 0，说完还原。
+    //
+    //   ⚠️ 唯一风险：进程被杀会来不及还原，用户会觉得「手机没声音了」。
+    //   所以原音量**持久化到偏好**，IME 每次启动先检查有没有残留
+    //   （{@link #restoreStaleMediaVolume}）。宁可多还原一次，也不能把用户音量留在 0。
+
+    private static final String P_SAVED_MUSIC_VOL = "voice_saved_music_vol";
+    /** 本次会话被静音前的音量；-1 = 本次没动过音量。 */
+    private int mSavedMusicVolume = -1;
+
+    private void muteMediaForVoice() {
+        if (mSavedMusicVolume > 0) return;   // 已经静音过（重试路径不要重复记）
+        try {
+            android.media.AudioManager am = (android.media.AudioManager)
+                    mService.getSystemService(android.content.Context.AUDIO_SERVICE);
+            if (am == null) return;
+            int cur = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
+            if (cur <= 0) return;            // 本来就是静音，不用管
+            mSavedMusicVolume = cur;
+            // 先落盘再改：万一改完立刻被杀，下次启动还能还原
+            Function.getPref(mService).edit().putInt(P_SAVED_MUSIC_VOL, cur).apply();
+            am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, 0, 0);
+            SpeechLog.i("media volume muted " + cur + " -> 0");
+        } catch (Throwable t) {
+            mSavedMusicVolume = -1;
+            SpeechLog.e("muteMediaForVoice: " + t);
+        }
+    }
+
+    private void restoreMediaAfterVoice() {
+        int saved = mSavedMusicVolume;
+        mSavedMusicVolume = -1;
+        if (saved <= 0) return;
+        try {
+            android.media.AudioManager am = (android.media.AudioManager)
+                    mService.getSystemService(android.content.Context.AUDIO_SERVICE);
+            if (am != null) am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, saved, 0);
+            clearSavedVolume();
+            SpeechLog.i("media volume restored -> " + saved);
+        } catch (Throwable t) {
+            SpeechLog.e("restoreMediaAfterVoice: " + t);
+        }
+    }
+
+    private void clearSavedVolume() {
+        try {
+            Function.getPref(mService).edit().remove(P_SAVED_MUSIC_VOL).apply();
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /**
+     * ★★ 2026-10-29：IME 启动时检查「上次语音静音后没来得及还原」的残留音量。
+     * <p>进程被系统杀掉（vivo 很常见）时 {@link #restoreMediaAfterVoice} 跑不到，
+     * 媒体音量会一直停在 0 —— 用户会以为手机坏了。这里做兜底。
+     */
+    public static void restoreStaleMediaVolume(android.content.Context ctx) {
+        if (ctx == null) return;
+        try {
+            android.content.SharedPreferences p = Function.getPref(ctx);
+            int saved = p.getInt(P_SAVED_MUSIC_VOL, -1);
+            if (saved <= 0) return;
+            android.media.AudioManager am = (android.media.AudioManager)
+                    ctx.getSystemService(android.content.Context.AUDIO_SERVICE);
+            if (am != null) {
+                int cur = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
+                // 只在「还是 0」时才还原：用户自己调过音量就别覆盖他的选择
+                if (cur == 0) {
+                    am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, saved, 0);
+                    SpeechLog.i("restored stale media volume -> " + saved);
+                }
+            }
+            p.edit().remove(P_SAVED_MUSIC_VOL).apply();
+        } catch (Throwable ignore) {
+        }
+    }
+
     /** @return true=录音线程已正常起来；false=采集失败（调用方应直接收尾，别白等超时） */
-    private boolean startRecording(int gen) {        int minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE,
+    private boolean startRecording(int gen) {
+        int minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         int bufSize = Math.max(minBuf, CHUNK * 20);
         try {
@@ -563,8 +645,10 @@ public class DoubaoRecognizer implements Recognizer {
             return false;
         }
         mRecorder.startRecording();
-        // ★ 2026-10-29：开麦即抢占音频焦点 —— 外放的音乐/视频暂停，麦克风收不到回声。
+        // ★ 2026-10-29：开麦即抢占音频焦点 + 把媒体音量调到 0（豆包同款）——
+        //   焦点管不住的播放器（不响应 LOSS_TRANSIENT）由音量 0 兜底。
         requestVoiceAudioFocus();
+        muteMediaForVoice();
         // 初始化 Opus 编码器（复用 libvopus_v5.so）。失败则退回裸 PCM（不被识别）。
         try {
             mOpusEnc = Opus.initOpusEncoder(SAMPLE_RATE);
@@ -1787,8 +1871,9 @@ public class DoubaoRecognizer implements Recognizer {
 
     private void cleanup() {
         mRunning = false;
-        // ★ 2026-10-29：先还音频焦点 —— 音乐/视频立刻恢复，别等到 socket 关完
+        // ★ 2026-10-29：先还音频焦点 + 还原媒体音量 —— 声音立刻恢复，别等到 socket 关完
         abandonVoiceAudioFocus();
+        restoreMediaAfterVoice();
         synchronized (mPendingAudio) {
             mPendingAudio.clear(); // 会话结束：没来得及补发的音频一起丢掉
         }

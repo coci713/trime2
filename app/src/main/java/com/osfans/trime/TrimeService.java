@@ -176,6 +176,10 @@ public class TrimeService extends InputMethodService {
         super.onCreate();
         CandidatesManager.initStroke(this);
         sInstance = this;
+        // ★ 2026-10-29：兜底还原「语音静音媒体音量」的残留。
+        //   语音时会把 STREAM_MUSIC 调到 0，正常收尾会还原；但进程被系统杀掉
+        //   （vivo 很常见）就来不及 ⇒ 用户会以为手机没声音了。这里每次启动查一次。
+        com.osfans.trime.speech.DoubaoRecognizer.restoreStaleMediaVolume(this);
         // ★★ 2026-10-28 本地定制：按时间自动换主题/配色（见 ThemeSchedule）。
         //   必须在 ThemeManager.setTheme() **之前** 把「现在该用哪套」写进偏好，
         //   否则主题会先按上次的配色加载，然后才被换掉 —— 肉眼可见闪一下。
