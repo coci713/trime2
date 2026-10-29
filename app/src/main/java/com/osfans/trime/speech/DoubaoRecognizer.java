@@ -457,9 +457,88 @@ public class DoubaoRecognizer implements Recognizer {
         }
     }
 
+    // ---------------- 语音期间的音频焦点（暂停外放） ----------------
+    //
+    // ★★ 2026-10-29：用户观察到「豆包语音输入时会把扬声器的声音屏蔽掉」。这是
+    //   音频焦点（audio focus）的标准效果，不是它自己静音了谁：请求
+    //   AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE 后，系统会通知正在放音乐/视频的 App
+    //   「让一让」（它们收到 LOSS_TRANSIENT 就暂停），我们释放后它们自动恢复。
+    //
+    //   对语音识别是双赢：
+    //     ① 外放的声音不会被麦克风收进去（回声会严重干扰识别）；
+    //     ② 用户说话时不会被自己的音乐盖住。
+    //
+    //   为什么用 EXCLUSIVE 而不是 MAY_DUCK：duck 只是把音乐调小，外放依然在响、
+    //   依然会被麦克风收到；而且 EXCLUSIVE 的接收方语义仍是「短暂失去、结束后恢复」，
+    //   不是永久抢占。
+
+    /** API 26+ 的 AudioFocusRequest；低版本不用它（存 null，靠 {@link #mFocusModern} 区分）。 */
+    private Object mFocusRequest;
+    /**
+     * 请求走的是不是 API 26+ 的新接口。
+     * <p>⚠️ 不能靠 {@code instanceof AudioFocusRequest} 判断：这个类在 API 21~25 上不存在，
+     * 运行时解析它会抛 NoClassDefFoundError。必须用布尔量记住当时走的分支。
+     */
+    private boolean mFocusModern;
+
+    private static final android.media.AudioManager.OnAudioFocusChangeListener sNoopFocus =
+            focusChange -> {
+            };
+
+    private void requestVoiceAudioFocus() {
+        if (mFocusRequest != null) return;   // 已经请求过（重试路径不要重复请求）
+        try {
+            android.media.AudioManager am = (android.media.AudioManager)
+                    mService.getSystemService(android.content.Context.AUDIO_SERVICE);
+            if (am == null) return;
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                android.media.AudioFocusRequest req = new android.media.AudioFocusRequest.Builder(
+                        android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                        .setAudioAttributes(new android.media.AudioAttributes.Builder()
+                                .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build())
+                        .setWillPauseWhenDucked(false)
+                        .build();
+                mFocusRequest = req;
+                mFocusModern = true;
+                am.requestAudioFocus(req);
+            } else {
+                mFocusRequest = Boolean.TRUE;
+                mFocusModern = false;
+                am.requestAudioFocus(sNoopFocus, android.media.AudioManager.STREAM_MUSIC,
+                        android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE);
+            }
+            SpeechLog.i("audio focus: requested (pause other media during voice)");
+        } catch (Throwable t) {
+            mFocusRequest = null;
+            SpeechLog.e("requestAudioFocus: " + t);
+        }
+    }
+
+    private void abandonVoiceAudioFocus() {
+        Object req = mFocusRequest;
+        if (req == null) return;
+        boolean modern = mFocusModern;
+        mFocusRequest = null;
+        mFocusModern = false;
+        try {
+            android.media.AudioManager am = (android.media.AudioManager)
+                    mService.getSystemService(android.content.Context.AUDIO_SERVICE);
+            if (am == null) return;
+            if (modern) {
+                am.abandonAudioFocusRequest((android.media.AudioFocusRequest) req);
+            } else {
+                am.abandonAudioFocus(sNoopFocus);
+            }
+            SpeechLog.i("audio focus: abandoned (media resumes)");
+        } catch (Throwable t) {
+            SpeechLog.e("abandonAudioFocus: " + t);
+        }
+    }
+
     /** @return true=录音线程已正常起来；false=采集失败（调用方应直接收尾，别白等超时） */
-    private boolean startRecording(int gen) {
-        int minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE,
+    private boolean startRecording(int gen) {        int minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         int bufSize = Math.max(minBuf, CHUNK * 20);
         try {
@@ -482,6 +561,8 @@ public class DoubaoRecognizer implements Recognizer {
             return false;
         }
         mRecorder.startRecording();
+        // ★ 2026-10-29：开麦即抢占音频焦点 —— 外放的音乐/视频暂停，麦克风收不到回声。
+        requestVoiceAudioFocus();
         // 初始化 Opus 编码器（复用 libvopus_v5.so）。失败则退回裸 PCM（不被识别）。
         try {
             mOpusEnc = Opus.initOpusEncoder(SAMPLE_RATE);
@@ -682,11 +763,25 @@ public class DoubaoRecognizer implements Recognizer {
     //   万一绑到的物理网络本身没外网（连着的 wifi 需要认证之类）反而更慢。
 
     /**
+     * ★★ 2026-10-29：绑定被系统拒绝后的冷却截止时间。
+     *
+     * <p>实测 vivo + v2rayNG（{@code bypassable=false}）时，netd 会返回
+     * {@code EPERM: Binding socket to network 124 failed} —— 代理没开「允许绕过」，
+     * 系统就禁止任何被它覆盖的 App 绑定底层网络，这是安全设计，App 侧无解。
+     *
+     * <p>这种失败是**配置性**的（不会自己好），所以失败后冷却一段时间，
+     * 别每次点语音都白试一遍。冷却而不是永久记住：用户可能中途在代理里打开了
+     * 「允许绕过」，一分钟内就能自动生效，不用重启输入法。
+     */
+    private volatile long mBindFailUntil = 0;
+
+    /**
      * 找一个「非 VPN 且有外网」的物理网络。
      *
      * @return null = 没开 VPN（走系统默认），或找不到可用物理网络（只能继续走 VPN）
      */
     private android.net.Network pickNonVpnNetwork() {
+        if (System.currentTimeMillis() < mBindFailUntil) return null;  // 刚被拒过，别急着重试
         try {
             android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
                     mService.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
@@ -732,11 +827,33 @@ public class DoubaoRecognizer implements Recognizer {
         for (InetAddress a : addrs) {
             if (tried++ >= 2) break;
             Socket plain = null;
+            android.net.ConnectivityManager processBound = null;
             try {
-                plain = (net != null) ? net.getSocketFactory().createSocket() : new Socket();
+                if (net == null) {
+                    plain = new Socket();
+                } else {
+                    try {
+                        plain = net.getSocketFactory().createSocket();
+                    } catch (IOException be) {
+                        // net.getSocketFactory() 在 createSocket() 里就调 netd bindSocket，
+                        // 代理不开「允许绕过」时会直接 EPERM。此时退到**进程级绑定**：
+                        // bindProcessToNetwork 走的是 netd setNetworkForProcess，
+                        // 是另一条路径，不受 socket 绑定权限限制。窗口只覆盖 connect 这一下，
+                        // 结束立刻解除（不影响进程里其它网络请求）。
+                        if (!isEperm(be)) throw be;
+                        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.M) throw be;
+                        android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                                mService.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
+                        if (cm == null || !cm.bindProcessToNetwork(net)) throw be;
+                        processBound = cm;
+                        plain = new Socket();
+                        SpeechLog.i("bindSocket denied, fallback to process-level bind");
+                    }
+                }
                 plain.connect(new java.net.InetSocketAddress(a, PORT), CONNECT_TIMEOUT_MS);
                 SSLSocket s = (SSLSocket) f.createSocket(plain, WS_HOST, PORT, true);
-                SpeechLog.i("connect ok " + a.getHostAddress() + (net != null ? " (bypass vpn)" : ""));
+                SpeechLog.i("connect ok " + a.getHostAddress()
+                        + (net != null ? (processBound != null ? " (bypass vpn, process-bind)" : " (bypass vpn)") : ""));
                 return s;
             } catch (Exception e) {
                 last = e;
@@ -748,9 +865,21 @@ public class DoubaoRecognizer implements Recognizer {
                     } catch (Throwable ignore) {
                     }
                 }
+            } finally {
+                if (processBound != null) {
+                    try {
+                        processBound.bindProcessToNetwork(null);   // 立刻恢复，别影响别的请求
+                    } catch (Throwable ignore) {
+                    }
+                }
             }
         }
         throw last != null ? last : new IOException("connect failed");
+    }
+
+    private static boolean isEperm(Throwable e) {
+        String m = String.valueOf(e == null ? null : e.getMessage());
+        return m.contains("EPERM") || m.contains("Operation not permitted");
     }
 
     private void saveHostIp(String ip) {
@@ -973,7 +1102,15 @@ public class DoubaoRecognizer implements Recognizer {
             mSocket = openTls(resolveAsrHosts(nonVpn), nonVpn, f);
         } catch (Exception e) {
             if (nonVpn == null) throw e;
-            SpeechLog.e("bypass vpn failed, fallback to default: " + e.getMessage());
+            String msg = String.valueOf(e.getMessage());
+            if (msg.contains("EPERM") || msg.contains("Operation not permitted")) {
+                // 代理不允许绕过（VpnTransportInfo.bypassable=false）⇒ 系统禁止绑定底层网络。
+                // 这是配置问题，App 侧无解，冷却 60s 别再白试；用户打开「允许绕过」后自动恢复。
+                mBindFailUntil = System.currentTimeMillis() + 60_000;
+                SpeechLog.e("bypass vpn blocked by vpn policy (bypassable=false),"
+                        + " cooldown 60s; 代理 App 里打开「允许绕过 VPN」或把本应用加入直连名单");
+            }
+            SpeechLog.e("bypass vpn failed, fallback to default: " + msg);
             mSocket = openTls(resolveAsrHosts(null), null, f);
         }
         mSocket.setSoTimeout(0);
@@ -1586,6 +1723,8 @@ public class DoubaoRecognizer implements Recognizer {
 
     private void cleanup() {
         mRunning = false;
+        // ★ 2026-10-29：先还音频焦点 —— 音乐/视频立刻恢复，别等到 socket 关完
+        abandonVoiceAudioFocus();
         synchronized (mPendingAudio) {
             mPendingAudio.clear(); // 会话结束：没来得及补发的音频一起丢掉
         }
