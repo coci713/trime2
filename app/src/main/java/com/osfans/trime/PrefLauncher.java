@@ -44,6 +44,7 @@ import com.osfans.trime.dialog.SchemaDialog;
 import com.osfans.trime.dialog.SchemaGroupDialog;
 import com.osfans.trime.dialog.StyleDialog;
 import com.osfans.trime.dialog.ThemeDialog;
+import com.osfans.trime.dialog.ThemeScheduleDialog;
 
 public class PrefLauncher extends Activity implements AdapterView.OnItemClickListener {
 
@@ -74,7 +75,8 @@ public class PrefLauncher extends Activity implements AdapterView.OnItemClickLis
                 "键盘主题",
                 "颜色样式",
                 "默认键盘",
-                "虚拟键盘"   // ★ 2026-10-15 新增：同文风格的虚拟键盘设置页
+                "虚拟键盘",   // ★ 2026-10-15 新增：同文风格的虚拟键盘设置页
+                "定时换主题"  // ★ 2026-10-28 新增：按时间自动切主题/配色（不依赖系统深色模式）
         });
         ListView mListView = new ListView(this);
         // 解决内容被导航栏遮挡的关键：应用 WindowInsets
@@ -180,6 +182,10 @@ public class PrefLauncher extends Activity implements AdapterView.OnItemClickLis
             case 7:
                 // ★ 2026-10-15：虚拟键盘设置页（同文 hide_input_bar 等偏好项）
                 startActivity(new android.content.Intent(this, KeyboardPrefActivity.class));
+                break;
+            case 8:
+                // ★ 2026-10-28：定时换主题（浅色/深色两套时间 + 主题 + 配色）
+                new ThemeScheduleDialog(this).show();
                 break;
         }
     }

@@ -69,6 +69,7 @@ import com.osfans.trime.enums.WindowsPositionType;
 import com.osfans.trime.keyboard.FloatKeyboard;
 import com.osfans.trime.keyboard.ModifierState;
 import com.osfans.trime.theme.ThemeManager;
+import com.osfans.trime.theme.ThemeSchedule;
 import com.osfans.trime.util.Function;
 import com.osfans.trime.util.HttpUtil;
 import com.osfans.trime.util.SpeechLog;
@@ -175,7 +176,12 @@ public class TrimeService extends InputMethodService {
         super.onCreate();
         CandidatesManager.initStroke(this);
         sInstance = this;
+        // ★★ 2026-10-28 本地定制：按时间自动换主题/配色（见 ThemeSchedule）。
+        //   必须在 ThemeManager.setTheme() **之前** 把「现在该用哪套」写进偏好，
+        //   否则主题会先按上次的配色加载，然后才被换掉 —— 肉眼可见闪一下。
+        ThemeSchedule.applyPrefsOnly();
         ThemeManager.setTheme(Config.getTheme());
+        scheduleThemeSwitch();
         mRootInputView = new RootInputView(this);
         // ★★ 2026-10-22：InputView 在 RootInputView 构造里就把键盘载进来了（那时
         //   getRootInputView() 还是 null，InputView.syncRootKeyboardHeight() 会跳过），
@@ -439,6 +445,9 @@ public class TrimeService extends InputMethodService {
     @Override
     public void onStartInputView(EditorInfo info, boolean restarting) {
         super.onStartInputView(info, restarting);
+        // ★ 2026-10-28 本地定制：每次弹键盘便宜地比一次时段（没到切换点直接 return），
+        //   顺便重排定时器 —— 用户可能刚在设置里改过时间。
+        if (ThemeSchedule.applyIfNeeded(this, false)) scheduleThemeSwitch();
         // ★ 2026-10-19：词组提醒词库异步预热（有缓存秒开；内部只跑一次，失败静默）
         DictHint hint = DictHint.get(this);
         if (hint != null) {
@@ -1486,6 +1495,35 @@ public class TrimeService extends InputMethodService {
 
 
     // 7. 视图状态管理与更新 (View State Management)
+
+    /**
+     * ★ 2026-10-28 本地定制：定时换主题的「到点动作」。
+     *
+     * <p>键盘一直开着、跨过 20:00 这种切换点时没人调 {@link #onStartInputView}，
+     * 所以必须自己排一个闹钟。这里用的是 {@link Handler#postDelayed}（不唤醒休眠），
+     * 够用：设备睡过去的话，下次亮屏弹键盘时 {@link ThemeSchedule#applyIfNeeded} 会补上。
+     */
+    private final Runnable mThemeScheduleTick = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                ThemeSchedule.applyIfNeeded(TrimeService.this, true);
+            } catch (Throwable e) {
+                android.util.Log.w(TAG, "theme schedule tick: " + e);
+            }
+            scheduleThemeSwitch();   // 排下一个切换点
+        }
+    };
+
+    /** 按当前配置把「下一次切换」的闹钟排上（未启用 / 两时间相同则不排）。 */
+    public void scheduleThemeSwitch() {
+        mHandler.removeCallbacks(mThemeScheduleTick);
+        long delay = ThemeSchedule.millisToNextBoundary();
+        if (delay <= 0) return;
+        // +1s 余量：正好卡在边界毫秒上容易因为时钟抖动判成「还是旧时段」
+        mHandler.postDelayed(mThemeScheduleTick, delay + 1000L);
+        logTiming("theme schedule: next switch in " + (delay / 1000) + "s");
+    }
 
     public void setTheme(String theme) {
         if (Rime.isComposing()) {
