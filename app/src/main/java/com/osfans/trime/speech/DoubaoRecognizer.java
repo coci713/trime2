@@ -611,10 +611,10 @@ public class DoubaoRecognizer implements Recognizer {
      * 第一条记录 —— 拿到 AAAA 就整场连不上（实测 {@code EACCES}）。这里把 A 记录排前面，
      * 连接时按顺序逐个试。
      */
-    private java.util.List<InetAddress> resolveAsrHosts() throws IOException {
+    private java.util.List<InetAddress> resolveAsrHosts(android.net.Network net) throws IOException {
         IOException last = null;
         try {
-            InetAddress[] all = InetAddress.getAllByName(WS_HOST);
+            InetAddress[] all = dnsOn(net, WS_HOST);
             java.util.List<InetAddress> v4 = new java.util.ArrayList<>();
             java.util.List<InetAddress> v6 = new java.util.ArrayList<>();
             for (InetAddress a : all) {
@@ -641,6 +641,116 @@ public class DoubaoRecognizer implements Recognizer {
             }
         }
         throw last != null ? last : new IOException("dns failed");
+    }
+
+    /**
+     * 在指定网络上做 DNS 解析。
+     *
+     * <p>{@code Network.getAllByName()}（API 23+）会用**该网络的** DNS 服务器，
+     * 而不是系统默认那个 —— 系统默认在开代理时会被 VpnService 接管，
+     * 解析请求绕去境外（实测 {@code udp:1.1.1.1:53 [socks >> proxy]}），
+     * 既慢又容易失败。绑定到物理网络后解析直接在本地完成。
+     */
+    private InetAddress[] dnsOn(android.net.Network net, String host) throws IOException {
+        if (net != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            try {
+                InetAddress[] r = net.getAllByName(host);
+                if (r != null && r.length > 0) {
+                    SpeechLog.i("dns on non-vpn net: " + r.length + " addr");
+                    return r;
+                }
+            } catch (Throwable t) {
+                SpeechLog.e("dns on non-vpn net fail: " + t.getMessage());
+            }
+        }
+        return InetAddress.getAllByName(host);
+    }
+
+    // ---------------- 绕开 VPN（代理） ----------------
+    //
+    // ★★ 2026-10-29：用户反馈「开着代理时出字明显变慢」。豆包 ASR 是国内服务器，
+    //   走代理纯属绕远路：TUN 收包 → 代理进程判规则 → 再回内核直连；DNS 还可能被
+    //   转发到境外（实测 udp:1.1.1.1:53 [socks >> proxy]）。
+    //
+    //   Android 的 VpnService 默认接管整个设备流量，普通 App 没有「声明我不走」的开关；
+    //   但平台提供了等价能力：从 ConnectivityManager 里挑一个**非 VPN**的物理网络，
+    //   用它的 Network.getSocketFactory() 建 socket —— 该 socket 绑定在这个网络上，
+    //   内核按 wifi/蜂窝出口直接发出，完全不经过 tun。国内输入法/大厂 App 走的都是
+    //   这条 API，不是什么私有手段。
+    //
+    //   注意只在「确实有 VPN 在跑」时才这么做：没开代理时多绑一层没意义，
+    //   万一绑到的物理网络本身没外网（连着的 wifi 需要认证之类）反而更慢。
+
+    /**
+     * 找一个「非 VPN 且有外网」的物理网络。
+     *
+     * @return null = 没开 VPN（走系统默认），或找不到可用物理网络（只能继续走 VPN）
+     */
+    private android.net.Network pickNonVpnNetwork() {
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                    mService.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return null;
+            android.net.Network best = null;
+            int bestScore = 0;
+            boolean hasVpn = false;
+            for (android.net.Network n : cm.getAllNetworks()) {
+                android.net.NetworkCapabilities c = cm.getNetworkCapabilities(n);
+                if (c == null) continue;
+                if (c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                    hasVpn = true;
+                    continue;
+                }
+                if (!c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue;
+                int score;
+                if (c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) score = 4;
+                else if (c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) score = 3;
+                else if (c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) score = 2;
+                else score = 1;
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = n;
+                }
+            }
+            if (!hasVpn) return null;   // 没开代理：走默认，不折腾
+            return best;                // 可能 null：只有 VPN、没有可用的物理网络
+        } catch (Throwable t) {
+            SpeechLog.e("pickNonVpnNetwork: " + t);
+            return null;
+        }
+    }
+
+    /**
+     * 建一条到 ASR 服务器的 TLS 连接，可用 {@code net} 指定出口网络（null = 系统默认）。
+     * <p>
+     * 地址最多试 2 个：每个 4s 超时，再多就超过 12s 看门狗了（失败交给会话级重试）。
+     */
+    private SSLSocket openTls(java.util.List<InetAddress> addrs, android.net.Network net,
+                              SSLSocketFactory f) throws Exception {
+        Exception last = null;
+        int tried = 0;
+        for (InetAddress a : addrs) {
+            if (tried++ >= 2) break;
+            Socket plain = null;
+            try {
+                plain = (net != null) ? net.getSocketFactory().createSocket() : new Socket();
+                plain.connect(new java.net.InetSocketAddress(a, PORT), CONNECT_TIMEOUT_MS);
+                SSLSocket s = (SSLSocket) f.createSocket(plain, WS_HOST, PORT, true);
+                SpeechLog.i("connect ok " + a.getHostAddress() + (net != null ? " (bypass vpn)" : ""));
+                return s;
+            } catch (Exception e) {
+                last = e;
+                SpeechLog.e("connect " + a.getHostAddress() + ":" + PORT
+                        + (net != null ? " [non-vpn]" : "") + " fail: " + e.getMessage());
+                if (plain != null) {
+                    try {
+                        plain.close();
+                    } catch (Throwable ignore) {
+                    }
+                }
+            }
+        }
+        throw last != null ? last : new IOException("connect failed");
     }
 
     private void saveHostIp(String ip) {
@@ -840,6 +950,7 @@ public class DoubaoRecognizer implements Recognizer {
         String q = "device_id=" + id.deviceId + "&aid=" + AID;
         if (id.installId != null && !id.installId.isEmpty()) q += "&iid=" + id.installId;
         SSLSocketFactory f = (SSLSocketFactory) SSLSocketFactory.getDefault();
+        mSocket = null;   // 本次连接的结果只看下面；失败就保持 null（上层据此判失败）
         // ★ 2026-10-28：原来是 f.createSocket(host, 443) —— 走系统默认连接超时，实测要卡
         //   **6s 才失败**（代理 reset 时）。用户点完麦克风盯着橙色等 6 秒、期间一帧都没录。
         //   改成显式超时：连不上就 6s 内报错，Speech 那边会自动重试。
@@ -853,29 +964,18 @@ public class DoubaoRecognizer implements Recognizer {
         //   会让 JSSE 直接按 WS_HOST 做 SNI + 证书校验，行为跟原来的 createSocket(host, 443) 一致。
         // ⚠️ 之前这里把 CONNECT_TIMEOUT_MS 当成端口传进去了（连到 4000 端口），导致
         //   所有连接直接 EACCES 失败、语音完全不可用 —— 端口一律走常量 PORT。
-        final java.util.List<InetAddress> addrs = resolveAsrHosts();
-        Exception connectErr = null;
-        int tried = 0;
-        for (InetAddress a : addrs) {
-            // 最多试 2 个地址：每个 4s 超时，再多就超过 12s 看门狗了（失败交给会话级重试）
-            if (tried++ >= 2) break;
-            try {
-                Socket plain = new Socket();
-                plain.connect(new java.net.InetSocketAddress(a, PORT), CONNECT_TIMEOUT_MS);
-                mSocket = (SSLSocket) f.createSocket(plain, WS_HOST, PORT, true);
-                break;
-            } catch (Exception e) {
-                connectErr = e;
-                SpeechLog.e("connect " + a.getHostAddress() + ":" + PORT + " fail: " + e.getMessage());
-                try {
-                    if (mSocket != null) mSocket.close();
-                } catch (Throwable ignore) {
-                }
-                mSocket = null;
-            }
+        // ★★ 2026-10-29：开着代理时绕开 VPN（详见 pickNonVpnNetwork 的注释）。
+        //   绑定到物理网络建 socket ⇒ 流量不进 tun；DNS 也在该网络上解析。
+        //   万一那个物理网络没外网（连着的 wifi 需要认证之类），退回默认（走 VPN）再试一次。
+        android.net.Network nonVpn = pickNonVpnNetwork();
+        SpeechLog.i("connect: bypassVpn=" + (nonVpn != null));
+        try {
+            mSocket = openTls(resolveAsrHosts(nonVpn), nonVpn, f);
+        } catch (Exception e) {
+            if (nonVpn == null) throw e;
+            SpeechLog.e("bypass vpn failed, fallback to default: " + e.getMessage());
+            mSocket = openTls(resolveAsrHosts(null), null, f);
         }
-        if (mSocket == null)
-            throw connectErr != null ? connectErr : new IOException("connect failed");
         mSocket.setSoTimeout(0);
         OutputStream os = mSocket.getOutputStream();
         InputStream is = mSocket.getInputStream();
