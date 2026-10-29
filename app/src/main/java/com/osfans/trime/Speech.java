@@ -724,11 +724,10 @@ class Speech implements RecognitionListener, RecognizerListener {
                 //   用户点了发送 ⇒ 输入框被清空 ⇒ 不能再按整场累积文本写回去，
                 //   否则已发送的那段会跟着新内容一起又出现一遍。
                 //   连续两次判否才动手（一次可能只是 App 的刷新延迟）。
+                //   ★ 2026-10-29：这里也改用三态判断 —— 用户只是按了删除改字时，
+                //   要保留剩下的字并定稿，不能当成「已发送」收尾（否则下划线一直挂着）。
                 if (!trime.isVoiceComposingIntact()) {
-                    if (++mComposingMiss >= 2) {
-                        abortByUserTakeover();
-                        return;
-                    }
+                    if (handleComposingMismatch(trime)) return;
                     return; // 本帧先不写，下一帧再确认
                 }
                 mComposingMiss = 0;
@@ -828,11 +827,35 @@ class Speech implements RecognitionListener, RecognizerListener {
             mUi.postDelayed(mTakeoverCheck, TAKEOVER_CHECK_MS);
             return;
         }
-        if (++mComposingMiss >= 2) {
-            abortByUserTakeover();
-            return;
-        }
+        if (handleComposingMismatch(trime)) return;
         mUi.postDelayed(mTakeoverCheck, TAKEOVER_CHECK_MS);
+    }
+
+    /**
+     * ★★ 2026-10-29：输入框里的语音 composing 与我们的记录对不上了 —— 分清两种原因。
+     *
+     * <ul>
+     *   <li><b>用户改了几个字</b>（按删除改错字）：已识别的字要<b>保留并定稿</b>，
+     *       下划线消失，之后是普通文本随便改。这是 {@link #onUserEdit()}。</li>
+     *   <li><b>输入框被清空 / 换成别的内容</b>（点了发送）：一个字都不能再写，
+     *       否则已发出去的内容会被重新写一遍。这是 {@link #abortByUserTakeover(boolean)}。</li>
+     * </ul>
+     *
+     * <p>以前这里只有「在 / 不在」两种判断，一律按后者处理 ⇒ 用户按一下删除，
+     * 整句被当成「已发送」收尾，剩下的字虽然没被清掉，但下划线一直挂着、也改不了。
+     *
+     * @return true 表示已经处理过（会话已收尾），调用方应立刻 return
+     */
+    private boolean handleComposingMismatch(TrimeService trime) {
+        if (++mComposingMiss < 2) return false;   // 一次可能只是 App 的刷新延迟
+        if (trime.voiceComposingState() == TrimeService.VOICE_COMPOSING_PARTIAL) {
+            SpeechLog.i("composing partially edited by user -> keep text & finish");
+            onUserEdit();
+        } else {
+            SpeechLog.i("composing gone (sent/cleared) -> abort without touching text");
+            abortByUserTakeover(false);
+        }
+        return true;
     }
 
     @Override
@@ -869,6 +892,15 @@ class Speech implements RecognitionListener, RecognizerListener {
     @Override
     public void onEnd() {
         stopTakeoverCheck(); // 会话结束，巡查停掉（否则 Handler 会一直空转）
+        // ★★ 2026-10-29：会话结束了就把输入框里的 composing 定稿（下划线消失）。
+        //   以前这里只改状态，如果服务端只给了中间结果、没给最终结果（说完就静音、
+        //   或者被 VAD 截断），下划线会一直挂在字上 —— 用户看到的是「语音明明结束了，
+        //   字还带着横线，而且一按删除就整句没了」。
+        if (mInline && !mAborted && mLastVoiceText != null && !mLastVoiceText.isEmpty()) {
+            TrimeService t = TrimeService.getInstance();
+            if (t != null) t.finishVoiceComposing();
+            mLastVoiceText = "";
+        }
         // 自定义 recognizer（豆包/vivo）的会话**彻底结束**（cleanup 之后才调）⇒ 直接回灰。
         // 不要再走 onEndOfSpeech() 的 STATE_END（橙「正在识别」）—— 那是系统
         // SpeechRecognizer 路径 onEndOfSpeech 的语义（话音停了、结果未出）。

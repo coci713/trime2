@@ -1718,20 +1718,48 @@ public class TrimeService extends InputMethodService {
      * 拿不到文本时一律返回 true（宁可漏判，也不要误判成「被接管」把正常语音掐断）。
      */
     public boolean isVoiceComposingIntact() {
+        return voiceComposingState() == VOICE_COMPOSING_INTACT;
+    }
+
+    /** 输入框里的语音 composing 完全没被动过。 */
+    public static final int VOICE_COMPOSING_INTACT = 2;
+    /** 输入框里还剩我们文本的一部分（用户删/改了几个字）。 */
+    public static final int VOICE_COMPOSING_PARTIAL = 1;
+    /** 输入框里已经没有我们的文本了（被 App 清空 / 用户全删 / 换成别的内容）。 */
+    public static final int VOICE_COMPOSING_GONE = 0;
+
+    /**
+     * ★★ 2026-10-29：判断输入框里的语音 composing 处于哪种状态。
+     *
+     * <p>原来的 {@link #isVoiceComposingIntact()} 只有「在 / 不在」两种答案，导致
+     * 「用户按删除改了一个字」和「用户点了发送、输入框被清空」被当成同一件事 ——
+     * 前者应该<b>保留剩下的字并定稿</b>，后者<b>一个字都不能再写</b>。
+     *
+     * <p>判据用「光标前文本」与「我们记录的文本」的**最长公共前缀**：
+     * 改了几个字 ⇒ 前缀仍然很长；被清空 / 换成别的内容 ⇒ 前缀很短。
+     */
+    public int voiceComposingState() {
         String expect = mVoiceComposing == null ? "" : mVoiceComposing;
-        if (expect.isEmpty()) return true; // 还没写过东西，无从判断
+        if (expect.isEmpty()) return VOICE_COMPOSING_INTACT; // 还没写过东西，无从判断
         InputConnection ic = getCurrentInputConnection();
-        if (ic == null) return true;
-        int probe = Math.min(12, expect.length());
-        String tail = expect.substring(expect.length() - probe);
+        if (ic == null) return VOICE_COMPOSING_INTACT;
         CharSequence before;
         try {
             before = ic.getTextBeforeCursor(Math.min(expect.length(), 200), 0);
         } catch (Throwable e) {
-            return true; // 个别输入框不支持读光标前文本
+            return VOICE_COMPOSING_INTACT; // 个别输入框不支持读光标前文本
         }
-        if (before == null) return true;
-        return before.toString().endsWith(tail);
+        if (before == null) return VOICE_COMPOSING_INTACT;
+        String got = before.toString();
+        // 快速判等：尾部 12 个字一致就算没被动过
+        int probe = Math.min(12, expect.length());
+        if (got.endsWith(expect.substring(expect.length() - probe))) return VOICE_COMPOSING_INTACT;
+        int n = Math.min(got.length(), expect.length());
+        int i = 0;
+        while (i < n && got.charAt(i) == expect.charAt(i)) i++;
+        // 前缀够长就算「用户改了几个字」：短文本留 2 个字，长文本至少留一半
+        int need = Math.max(2, Math.min(8, expect.length() / 2));
+        return i >= need ? VOICE_COMPOSING_PARTIAL : VOICE_COMPOSING_GONE;
     }
 
     /**
