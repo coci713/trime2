@@ -760,6 +760,12 @@ public class TrimeService extends InputMethodService {
     public void onKey(int keyCode, int mask) {
         // ★ 2026-10-12：物理/硬件按键同样收起剪贴板建议条
         dismissClipboardSuggestion();
+        // ★★ 2026-10-29：语音识别中按删除 ⇒ 先把已识别的字定稿，再让编辑器照常删一个字。
+        //   不定稿的话，编辑器删的是 composing 里的字，而语音下一帧 partial 是「整场累积
+        //   文本」，会立刻把删掉的字写回来；更糟的是「输入框被改动」会被判成用户接管，
+        //   收尾时把整句 composing 清掉（用户看到的就是「按删除，整句全没了」）。
+        //   这里只做定稿 + 静默结束会话，**不拦截事件**，删除语义仍是删一个字。
+        if (keyCode == KeyEvent.KEYCODE_DEL) notifyVoiceUserEdit();
         if (BuildConfig.DEBUG) android.util.Log.w(TAG, "onKey: " + keyCode);
         // ★★ 2026-10-10 本地定制：空格左右滑 = 移动文本光标。
         //   "Left"/"Right" → KEYCODE_DPAD_LEFT/RIGHT；原本会先被 onRimeKey 送进 RIME 引擎，
@@ -1246,6 +1252,8 @@ public class TrimeService extends InputMethodService {
                     || keyCode == KeyEvent.KEYCODE_ENTER
                     || keyCode == KeyEvent.KEYCODE_ESCAPE
                     || keyCode == KeyEvent.KEYCODE_BACK) {
+                // ★ 2026-10-29：硬件键盘的删除键走这条早退分支，语音定稿要在这里补一次
+                if (keyCode == KeyEvent.KEYCODE_DEL) notifyVoiceUserEdit();
                 return false;
             }
         }/* else if (keyCode == KeyEvent.KEYCODE_BACK) {
@@ -1647,6 +1655,22 @@ public class TrimeService extends InputMethodService {
      * 详见 {@link #isVoiceComposingIntact()}。
      */
     private String mVoiceComposing = "";
+
+    /**
+     * ★★ 2026-10-29：语音识别中用户按了删除键 —— 把已识别文本定稿，并静默结束本次会话。
+     *
+     * <p>调用方**不要**拦掉这个删除事件：定稿之后输入框里是普通文本，
+     * 编辑器照常删掉一个字，手感就是「逐字删」，而不是「整句消失」。
+     *
+     * @return true 表示确实处理了一次（语音正在显示文本）
+     */
+    private boolean notifyVoiceUserEdit() {
+        if (mSpeech == null) return false;
+        if (mVoiceComposing == null || mVoiceComposing.isEmpty()) return false;  // 还没写进输入框
+        if (!mSpeech.isBusy()) return false;
+        mSpeech.onUserEdit();
+        return true;
+    }
 
     /** 语音实时上屏：把识别中的文本作为 composing 写进输入框（带下划线，可被后续修正版整体替换）。 */
     public void setVoiceComposingText(CharSequence text) {

@@ -745,6 +745,31 @@ class Speech implements RecognitionListener, RecognizerListener {
     }
 
     /**
+     * ★★ 2026-10-29：**用户在语音识别过程中改动了输入框**（最典型：按删除键改错字）。
+     *
+     * <p>语义：已经识别出来的字<b>全部保留并定稿</b>，本次会话静默结束；之后就是普通
+     * 已上屏文本，可以随便逐字删改、也能接着打字。
+     *
+     * <p>为什么要「定稿 + 结束」而不是「删一个字继续识别」：
+     * 识别结果是<b>整场累积文本</b>，下一帧 partial 一到达就会把整句重新写一遍，
+     * 用户刚删掉的字会立刻长回来 —— 边识别边改在协议层就不可能成立。
+     * 所以正确的做法是「你一动手，我就把这句交给你」，而不是跟用户抢输入框。
+     *
+     * <p>与 {@link #abortByUserTakeover()} 的分工：那个用于「App 把输入框清空了
+     * （点了发送）」，此刻一个字都不能再写；这里用于「用户只动了几个字」，
+     * 剩下的必须留下 —— 所以先定稿，再静默收尾。
+     */
+    public void onUserEdit() {
+        if (!isBusy()) return;
+        SpeechLog.i("user edited input box: finish composing & abort session");
+        abortByUserTakeover(true);
+    }
+
+    private void abortByUserTakeover() {
+        abortByUserTakeover(false);
+    }
+
+    /**
      * 用户在识别过程中接管了输入框（最典型的就是点了「发送」）。
      * <p>
      * 此时必须做到两件事：<b>立刻结束会话</b>（不再继续收音），
@@ -753,11 +778,24 @@ class Speech implements RecognitionListener, RecognizerListener {
      * <p>
      * 注意不能走 {@link #cancel()}：那个会 showPartial("") 把输入框清空，
      * 而此刻输入框里的内容是用户自己的（发送后可能已经开始打新字），不能动。
+     *
+     * @param keepText true = 用户只是改了几个字（按了删除），已识别的文本要**定稿保留**；
+     *                 false = App 把输入框清空了（点了发送），一个字都不能再动。
+     *                 <p>
+     *                 顺序很关键：先置 {@code mAborted} 再定稿 —— 否则定稿与 cancel 之间
+     *                 挤进一帧 partial，会把这句重新写成 composing，用户刚定稿的字又变回下划线。
      */
-    private void abortByUserTakeover() {
-        Log.i(TAG, "input box taken over by user (sent/cleared), aborting voice session");
-        mAborted = true;
+    private void abortByUserTakeover(boolean keepText) {
+        Log.i(TAG, "input box taken over by user (keepText=" + keepText + "), aborting voice session");
+        mAborted = true;          // 先掐掉后续 onPartial / onResult / onError
         stopTakeoverCheck();
+        if (keepText && mInline) {
+            TrimeService t = TrimeService.getInstance();
+            // 定稿：下划线消失 ⇒ 变成编辑器自己的普通文本，后续删除由编辑器逐字处理
+            if (t != null && mLastVoiceText != null && !mLastVoiceText.isEmpty()) {
+                t.finishVoiceComposing();
+            }
+        }
         mLastVoiceText = "";
         if (vSpeech != null) vSpeech.cancel();
         if (speech != null) speech.cancel();
@@ -916,6 +954,17 @@ class Speech implements RecognitionListener, RecognizerListener {
 
     @Override
     public void onError(String msg) {
+        // ★★ 2026-10-29：用户已经接管输入框（改了字 / 点了发送）之后，引擎收尾迟到的
+        //   onError 一律不许碰输入框。这是「语音识别中按删除，整句话全没了」的根因：
+        //   abortByUserTakeover() 会先清空 mLastVoiceText 再 cancel()，引擎随之回调
+        //   onError ⇒ 走「一个字都还没出来」的清理分支 ⇒ clearVoiceComposing() 把
+        //   用户正在改的那整句 composing 清掉。onPartial / onResult 早有守卫，这里漏了。
+        if (mAborted) {
+            SpeechLog.i("onError ignored: session aborted by user takeover");
+            stopTakeoverCheck();
+            setState(STATE_DONE);
+            return;
+        }
         stopTakeoverCheck();
         // ★ 2026-10-28：一帧都没采到就失败 ⇒ 会走自动重连（maybeRetryAfterEarlyError）。
         //   这期间**不弹错误提示、不放错误音**：用户只点了一下麦克风，
