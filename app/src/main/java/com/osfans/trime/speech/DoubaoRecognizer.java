@@ -502,12 +502,14 @@ public class DoubaoRecognizer implements Recognizer {
                         .build();
                 mFocusRequest = req;
                 mFocusModern = true;
-                am.requestAudioFocus(req);
+                int r = am.requestAudioFocus(req);
+                SpeechLog.i("audio focus: requested result=" + r + " (1=granted, 0=failed)");
             } else {
                 mFocusRequest = Boolean.TRUE;
                 mFocusModern = false;
-                am.requestAudioFocus(sNoopFocus, android.media.AudioManager.STREAM_MUSIC,
+                int r = am.requestAudioFocus(sNoopFocus, android.media.AudioManager.STREAM_MUSIC,
                         android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE);
+                SpeechLog.i("audio focus: requested (legacy) result=" + r + " (1=granted)");
             }
             SpeechLog.i("audio focus: requested (pause other media during voice)");
         } catch (Throwable t) {
@@ -680,6 +682,57 @@ public class DoubaoRecognizer implements Recognizer {
 
     // ---------------- 域名解析（带 IP 缓存） ----------------
     /**
+     * 上一次成功连上的 IP（可能为 null）。
+     *
+     * <p>★★ 2026-10-29：**先看缓存再解析**。实测开代理时 DNS 会连卡两次 6 秒
+     * （`net.getAllByName` 失败 + 系统解析失败），日志是
+     * <pre>
+     * 19:16:17.722  audio focus: requested
+     * 19:16:23.746  E dns on non-vpn net fail: No address associated with hostname   ← 6s
+     * 19:16:29.756  E dns fail: No address associated with hostname                  ← 再 6s
+     * 19:16:29.760  dns fallback to cached ip 121.30.176.214
+     * 19:16:30.097  ws connected
+     * </pre>
+     * 缓存里明明有可用 IP，却先白等 12 秒才用它 —— 用户看到的就是「说完半天不出字」。
+     * 豆包 LB 的 IP 变动很慢，先用缓存直连完全够用（TLS 仍按域名做 SNI + 证书校验，
+     * 安全性不变）；连不上再清缓存重新解析（见 {@link #connectAny}）。
+     */
+    private java.util.List<InetAddress> cachedAddrs() {
+        String ip = loadHostIp();
+        if (ip == null || ip.isEmpty()) return null;
+        try {
+            java.util.List<InetAddress> one = new java.util.ArrayList<>(1);
+            one.add(InetAddress.getByName(ip));   // 纯 IP 字面量，不会再查 DNS
+            return one;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 建 TLS 连接：**缓存 IP 优先**，缓存连不上才重新解析一次。
+     */
+    private SSLSocket connectAny(android.net.Network net, SSLSocketFactory f) throws Exception {
+        java.util.List<InetAddress> addrs = cachedAddrs();
+        boolean fromCache = addrs != null;
+        if (fromCache) {
+            SpeechLog.i("dns: use cached ip " + addrs.get(0).getHostAddress());
+        } else {
+            SpeechLog.i("dns: no cache, resolving");
+            addrs = resolveAsrHosts(net);
+        }
+        try {
+            return openTls(addrs, net, f);
+        } catch (Exception e) {
+            if (!fromCache) throw e;
+            // 缓存 IP 失效（豆包换节点 / 该 IP 不通）⇒ 清掉缓存重新解析一次
+            SpeechLog.e("cached ip failed (" + e.getMessage() + "), re-resolve");
+            saveHostIp("");
+            return openTls(resolveAsrHosts(net), net, f);
+        }
+    }
+
+    /**
      * 解析 ASR 服务端地址，**IPv4 优先**，DNS 失败时回退到上次成功解析到的 IP。
      *
      * <p>为什么要这套东西：本机 DNS（1.1.1.1:53）是走代理转发的（v2ray 日志
@@ -844,7 +897,10 @@ public class DoubaoRecognizer implements Recognizer {
                         if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.M) throw be;
                         android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
                                 mService.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
-                        if (cm == null || !cm.bindProcessToNetwork(net)) throw be;
+                        if (cm == null || !cm.bindProcessToNetwork(net)) {
+                            SpeechLog.e("bindProcessToNetwork failed (cm=" + (cm != null) + ")");
+                            throw be;
+                        }
                         processBound = cm;
                         plain = new Socket();
                         SpeechLog.i("bindSocket denied, fallback to process-level bind");
@@ -1099,7 +1155,7 @@ public class DoubaoRecognizer implements Recognizer {
         android.net.Network nonVpn = pickNonVpnNetwork();
         SpeechLog.i("connect: bypassVpn=" + (nonVpn != null));
         try {
-            mSocket = openTls(resolveAsrHosts(nonVpn), nonVpn, f);
+            mSocket = connectAny(nonVpn, f);
         } catch (Exception e) {
             if (nonVpn == null) throw e;
             String msg = String.valueOf(e.getMessage());
@@ -1111,7 +1167,7 @@ public class DoubaoRecognizer implements Recognizer {
                         + " cooldown 60s; 代理 App 里打开「允许绕过 VPN」或把本应用加入直连名单");
             }
             SpeechLog.e("bypass vpn failed, fallback to default: " + msg);
-            mSocket = openTls(resolveAsrHosts(null), null, f);
+            mSocket = connectAny(null, f);
         }
         mSocket.setSoTimeout(0);
         OutputStream os = mSocket.getOutputStream();
