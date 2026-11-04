@@ -143,17 +143,6 @@ public class SmsCodeReader {
         }
     }
 
-    /** ★ 2026-11-03：是否已授予 {@code RECEIVE_SMS}（广播通道，vivo 上免无障碍的关键）。 */
-    public static boolean isReceivePermitted(Context ctx) {
-        if (ctx == null) return false;
-        try {
-            return ctx.checkSelfPermission(Manifest.permission.RECEIVE_SMS)
-                    == PackageManager.PERMISSION_GRANTED;
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
     public boolean isRunning() {
         return mObserver != null;
     }
