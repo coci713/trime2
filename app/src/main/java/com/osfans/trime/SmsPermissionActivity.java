@@ -42,7 +42,11 @@ public class SmsPermissionActivity extends Activity {
             return;
         }
         try {
-            requestPermissions(new String[]{Manifest.permission.READ_SMS}, REQ);
+            // ★ 2026-11-03：同时申请 READ_SMS（读库，非 vivo 有效）和 RECEIVE_SMS（广播，vivo 有效）。
+            //   任一授予即算开启；两条都会写进 result，下方分别判定。
+            requestPermissions(new String[]{
+                    Manifest.permission.READ_SMS,
+                    Manifest.permission.RECEIVE_SMS}, REQ);
         } catch (Throwable t) {
             finish();
         }
@@ -52,8 +56,14 @@ public class SmsPermissionActivity extends Activity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode != REQ) return;
-        boolean ok = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-        if (ok) {
+        boolean readOk = false;
+        boolean receiveOk = false;
+        for (int i = 0; i < permissions.length; i++) {
+            boolean g = grantResults.length > i && grantResults[i] == PackageManager.PERMISSION_GRANTED;
+            if (Manifest.permission.READ_SMS.equals(permissions[i])) readOk = g;
+            if (Manifest.permission.RECEIVE_SMS.equals(permissions[i])) receiveOk = g;
+        }
+        if (readOk || receiveOk) {
             Toast.makeText(this, "已开启验证码读取", Toast.LENGTH_SHORT).show();
             // 立刻把监听挂上，不用等下次切输入框
             SmsCodeReader.get().start(this, sms -> {
@@ -68,7 +78,8 @@ public class SmsPermissionActivity extends Activity {
             Toast.makeText(this, "未授予读取短信权限，验证码功能不可用", Toast.LENGTH_LONG).show();
             // 勾了「不再询问」⇒ 系统不会再弹，只能去设置页手动开
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
-                    && !shouldShowRequestPermissionRationale(Manifest.permission.READ_SMS)) {
+                    && !shouldShowRequestPermissionRationale(Manifest.permission.READ_SMS)
+                    && !shouldShowRequestPermissionRationale(Manifest.permission.RECEIVE_SMS)) {
                 try {
                     startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                             Uri.fromParts("package", getPackageName(), null)));
