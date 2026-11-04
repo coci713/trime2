@@ -38,12 +38,18 @@ import com.osfans.trime.theme.KeyStyle;
 import com.osfans.trime.theme.Style;
 import com.osfans.trime.theme.ThemeManager;
 import com.osfans.trime.util.Function;
+import com.osfans.trime.KeyboardPrefs;
 
 import org.luaj.LuaTable;
 import org.luaj.LuaValue;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 public class ToolbarView extends LinearLayout implements View.OnClickListener {
     private final TrimeService mTrime;
@@ -99,8 +105,9 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
     //        显示时 mListView(GONE) ↔ mClipBar(VISIBLE) 互换，mRoot/mHide 不动。
     // ══════════════════════════════════════════════════════════════════════════
     private LinearLayout mRoot;
-    /** 中间那块「键组」（可滚动）—— 显示剪贴板建议时整块让位给 mClipBar。 */
-    private HorizontalScrollView mListView;
+    /** 中间那块「键组」（★ 2026-11-02：由 HorizontalScrollView 改为 LinearLayout，
+     *  以便图标按 weight=1 等宽铺满；实际只用于 setClipChildren / 显隐切换，无 scroll API）。 */
+    private LinearLayout mListView;
     private LinearLayout mClipBar;
     private TextView mClipText;
     /** 完整内容（显示时截断到 42 字，粘贴时上屏完整内容）。 */
@@ -192,9 +199,12 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         mRoot.setClipChildren(false);
         addView(root, lp);
 
-        mListView = new HorizontalScrollView(getContext());
-        mListView.setHorizontalScrollBarEnabled(false); // 禁止水平滚动条
-        mListView.setVerticalScrollBarEnabled(false);
+        // ★ 2026-11-02：mListView 由 HorizontalScrollView 改为 LinearLayout。
+        //   等宽铺满需要子项按 weight=1 均分，而 HorizontalScrollView 子项宽度是 UNSPECIFIED、
+        //   weight 不生效 ⇒ 必须换成 LinearLayout。它实际只用于 setClipChildren / 显隐切换
+        //   （没有任何 scroll API 被调用），换成 LinearLayout 不丢功能、反而让等宽成立。
+        mListView = new LinearLayout(getContext());
+        mListView.setOrientation(LinearLayout.HORIZONTAL);
         // ★ 2026-10-16：工具栏键长按弹出的菜单（FloatKeyboard）是**加在 KeyView 自己身上**、
         //    用 translationY(-高) 画到工具栏**上方**的 ⇒ 必须让 mListView / itemsLayout /
         //    mRoot 都不裁切子 View，否则弹窗会被裁在工具栏那一行里看不见。
@@ -253,7 +263,7 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                         }
                     });
                     key.setText(aSwitch.getState());
-                    itemsLayout.addView(key, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                    itemsLayout.addView(key, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
                     key.setMinimumWidth(keyMinWidth);
                     mKeys.add(key);
                     Rime.setRimeOption(aSwitch.getName(), aSwitch.getReset() != 0);
@@ -264,9 +274,10 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         }
 
         LuaValue keys = mToolbarStyle.get("keys").opttable(new LuaTable());
-        int len = keys.length();
-        for (int i = 0; i < len; i++) {
-            LuaValue o = keys.get(i + 1);
+        // ★ 2026-11-02：按「用户设置的顺序」重排可配置图标（⊞菜单仍最左、收起键固定最右），
+        //   渲染列表已处理显隐，故循环里不再判 toolbarKeyVisible。
+        List<LuaValue> renderList = buildToolbarRenderList(keys);
+        for (LuaValue o : renderList) {
             if (o.istable()) {
                 LuaValue s = o.get("style");
                 KeyStyle style = mKeyStyle;
@@ -311,8 +322,7 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                         }
                     });
                     key.setText(aSwitch.getState());
-                    itemsLayout.addView(key, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                    key.setMinimumWidth(keyMinWidth);
+                    itemsLayout.addView(key, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
                     mKeys.add(key);
                 } else {
                     // ★ 2026-10-12：记住语音键，语音输入过程中给它变色 ⇒ 用户能看到「正在听 / 正在识别」
@@ -324,8 +334,7 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                     //   ④ long_click: VOICE_ASSIST（如 main.lua 的 VOICE_ASSIST 预设写法）
                     Key keyObj = o.get("click").isnil() ? new Key(new Event(o)) : new Key(o);
                     KeyView key = new KeyView(getContext(), keyObj, style);
-                    itemsLayout.addView(key, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                    key.setMinimumWidth(keyMinWidth);
+                    itemsLayout.addView(key, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
                     mKeys.add(key);
                     if (isVoiceClick(o)) {
                         mVoiceKey = key;
@@ -343,16 +352,14 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                     KeyView speedKey = new KeyView(getContext(), mKeyStyle);
                     speedKey.setText(SPEED_PLACEHOLDER);
                     speedKey.setContentDescription("打字速度");
-                    itemsLayout.addView(speedKey, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                    speedKey.setMinimumWidth(keyMinWidth);
+                    itemsLayout.addView(speedKey, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
                     mKeys.add(speedKey);
                     mSpeedKey = speedKey;
                     continue;
                 }
                 Key keyObj = new Key(keyName);
                 KeyView key = new KeyView(getContext(), keyObj, mKeyStyle);
-                itemsLayout.addView(key, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                key.setMinimumWidth(keyMinWidth);
+                itemsLayout.addView(key, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
                 mKeys.add(key);
                 // ★ 2026-10-12：记住语音键，语音输入过程中给它变色 ⇒ 用户能看到「正在听 / 正在识别」
                 if ("VOICE_ASSIST".equals(keyName)) {
@@ -395,7 +402,22 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         ViewGroup parent = (ViewGroup) first.getParent();
         if (parent == null) return;
         parent.removeView(first);
-        mRoot.addView(first, 0, new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, height));
+        // ★ 2026-11-02：田字（⊞）菜单键的两个间距问题一起修：
+        //   ① 原贴屏幕左边缘（WRAP_CONTENT + min_width，零间距）⇒ 加 4dp 左边距稍往右；
+        //   ② ⊞ 图标被特意放大（toolbar_win.text_size=24，其余键 20），键宽却同为 min_width，
+        //      于是它左右留白各比别的键少 2dp，视觉上「⊞↔undo」比「undo↔redo」挤。
+        //      ⇒ 键宽补 4dp（24-20），留白回到与其它键一致的 8dp，间距自然对齐。
+        //   ⚠️ 只动 ⊞ 这一个键：中间图标组由 mListView(weight=1) 自动吸收，右侧收起键位置不变。
+        int keyMinWidth = mKeyStyle.getSize("min_width", height);
+        int iconGrow = ThemeManager.dp2px(4);   // 24 - 20 = 4dp
+        LayoutParams firstLp = new LayoutParams(keyMinWidth + iconGrow, height);
+        // ★ 2026-11-03：leftMargin 从 4dp 改成 0。
+        //   算一下两端的「图标到屏幕边缘」距离（density 3.5）：
+        //     ⊞：键宽 36+4=40，图标 24 ⇒ 内边距 (40-24)/2 = 8dp，原 + leftMargin 4 = 12dp；
+        //     ⌨（收起键）：键宽 max(36,20)=36，图标 20 ⇒ 内边距 (36-20)/2 = 8dp，右边距 0 = 8dp。
+        //   ⇒ 左边比右边多 4dp（用户反馈「离左边空间大了一点点」）。去掉 leftMargin 后两端都是 8dp。
+        firstLp.leftMargin = 0;
+        mRoot.addView(first, 0, firstLp);
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -1065,6 +1087,152 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
             if ("VOICE_ASSIST".equals(click.get("action").optjstring(""))) return true;
         }
         return "VOICE_ASSIST".equals(o.get("long_click").optjstring(""));
+    }
+
+    /**
+     * ★ 2026-11-02：从 toolbar.keys 的表项/字符串里取出「图标 id」。
+     * 表项优先看 click 字段（可能是字符串，也可能是 {send=...} 表）；
+     * 字符串表项直接就是 id 本身（如 "TB_speed" / "VOICE_ASSIST"）。
+     * 取不到返回空串。
+     */
+    private static String toolbarKeyId(LuaValue o) {
+        if (o == null) return "";
+        // ★ 绝不能抛：调用方（buildToolbarRenderList / getToolbarIconIds）是顺序循环，
+        //   这里抛一次就会把后面所有图标一起丢掉（真机实测「工具栏只剩前 4 个」的根因）。
+        try {
+            if (o.istable()) {
+                LuaValue click = o.get("click");
+                if (click.istable()) {
+                    return click.get("send").optjstring("");
+                }
+                return click.optjstring("");
+            } else if (o.isstring()) {
+                return o.tojstring();
+            }
+        } catch (Throwable t) {
+            Log.w("ToolbarView", "toolbarKeyId failed: " + t);
+        }
+        return "";
+    }
+
+    /**
+     * ★ 2026-11-02：读取「当前主题」toolbar.keys 里实际存在的图标 id（按主题顺序，
+     * 去掉固定常驻的 ⊞ 菜单），供设置页动态生成多选列表用。
+     * 每个主题返回的是它自己的清单（Q40 有 TB_undo/TB_word…，小鹤有 TB_calc…）。
+     */
+    public static List<String> getToolbarIconIds() {
+        List<String> ids = new ArrayList<>();
+        try {
+            LuaValue keys = ThemeManager.getStyle().getStyle("toolbar")
+                    .get("keys").opttable(new LuaTable());
+            int len = keys.length();
+            for (int i = 1; i <= len; i++) {
+                // ★ 逐项 try/catch：某一项解析失败只跳过它自己。
+                //   原来整个循环共用一个 catch，第 N 项抛异常会**截断**清单
+                //   （真机上只剩前 4 个 ⇒ 键盘工具栏也跟着只剩 4 个图标）。
+                try {
+                    String id = toolbarKeyId(keys.get(i));
+                    if (id.isEmpty()) continue;
+                    if ("TB_menu".equals(id)) continue;         // ⊞ 菜单固定常驻，不进开关列表
+                    if (!ids.contains(id)) ids.add(id);
+                } catch (Throwable t) {
+                    Log.w("ToolbarView", "getToolbarIconIds item " + i + " failed: " + t);
+                }
+            }
+        } catch (Throwable t) {
+            Log.w("ToolbarView", "getToolbarIconIds failed: " + t);
+        }
+        return ids;
+    }
+
+    /**
+     * ★ 2026-11-02：计算「当前主题」下应该显示、且按用户设置的顺序排列的图标 id 列表。
+     * <p>
+     * 逻辑：
+     * ① 以 {@link KeyboardPrefs#toolbarIconOrder(String)} 存的用户顺序为主；
+     * ② 只保留「主题里真实存在 且 用户勾选了显示」的 id；
+     * ③ 主题里新增、但没出现在用户顺序里的图标（如换主题后多出来的），按主题原顺序补到末尾；
+     * ④ 用户没存过顺序 ⇒ 直接返回主题原顺序（含全部已勾选图标）。
+     * 该列表不含 ⊞ 菜单（固定最左，不参与排序）。
+     */
+    public static List<String> getToolbarVisibleOrderedIds() {
+        List<String> themeIds = getToolbarIconIds();   // 主题顺序、可配置、不含 ⊞
+        List<String> order = KeyboardPrefs.toolbarIconOrder(Config.getTheme());
+        Set<String> enabled = KeyboardPrefs.toolbarIconsEnabled(Config.getTheme());
+        if (enabled == null) enabled = new HashSet<>(themeIds);
+
+        List<String> result = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (String id : order) {
+            if (themeIds.contains(id) && enabled.contains(id) && !seen.contains(id)) {
+                result.add(id);
+                seen.add(id);
+            }
+        }
+        for (String id : themeIds) {
+            if (enabled.contains(id) && !seen.contains(id)) {
+                result.add(id);
+                seen.add(id);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * ★ 2026-11-02：把主题 toolbar.keys 的 Lua 表，按「用户设置的顺序」组装成最终渲染列表。
+     * <ul>
+     *   <li>⊞ 菜单（TB_menu）永远排最前（之后由 hoistFirstKey 提到最左常驻）；</li>
+     *   <li>可配置图标按 {@link #getToolbarVisibleOrderedIds()} 的顺序；</li>
+     *   <li>主题里其余「无 id / 未知形态」的键按主题原顺序追加在最后。</li>
+     * </ul>
+     * 收起键（mHide）不在此列表里，由 initView 另外固定在最右。
+     */
+    private List<LuaValue> buildToolbarRenderList(LuaValue keys) {
+        List<String> visibleOrdered = getToolbarVisibleOrderedIds();
+        LinkedHashMap<String, LuaValue> byId = new LinkedHashMap<>();
+        LuaValue tbMenu = null;
+        List<LuaValue> others = new ArrayList<>();
+        int len = keys.length();
+        for (int i = 1; i <= len; i++) {
+            // ★ 逐项 try/catch：某项 id 解析失败就当「无 id」处理（原样追加），
+            //   绝不让一个坏表项把整条工具栏截断（曾导致只剩前 4 个键）。
+            String id;
+            LuaValue o;
+            try {
+                o = keys.get(i);
+                id = toolbarKeyId(o);
+            } catch (Throwable t) {
+                Log.w("ToolbarView", "buildToolbarRenderList item " + i + " failed: " + t);
+                continue;
+            }
+            if (id.isEmpty()) {            // schema switch / 未知形态 → 不参与排序，原样追加
+                others.add(o);
+                continue;
+            }
+            if ("TB_menu".equals(id)) {    // ⊞ 固定最左，不参与排序
+                tbMenu = o;
+                continue;
+            }
+            byId.put(id, o);
+        }
+        List<LuaValue> result = new ArrayList<>();
+        Set<String> added = new HashSet<>();
+        if (tbMenu != null) result.add(tbMenu);
+        for (String id : visibleOrdered) {
+            LuaValue o = byId.get(id);
+            if (o != null && added.add(id)) result.add(o);
+        }
+        // ★ 兜底：排序/启用清单万一残缺（例如 getToolbarIconIds 曾只返回 4 个），
+        //   主题里其余「没被用户显式关掉」的图标补在末尾 —— 宁可顺序不完美，也不能少图标。
+        Set<String> enabled = KeyboardPrefs.toolbarIconsEnabled(Config.getTheme());
+        for (Map.Entry<String, LuaValue> e : byId.entrySet()) {
+            if (added.contains(e.getKey())) continue;
+            if (enabled != null && !enabled.contains(e.getKey())) continue;
+            result.add(e.getValue());
+            added.add(e.getKey());
+        }
+        result.addAll(others);
+        return result;
     }
 
     /**

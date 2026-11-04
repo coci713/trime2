@@ -56,6 +56,8 @@ public class KeyboardPrefFragment extends PreferenceFragmentCompat
         // 先迁移旧布尔开关（振动/声音 → 三态），必须在 setPreferencesFromResource 之前
         KeyboardPrefs.migrateFeedbackModes();
         setPreferencesFromResource(R.xml.keyboard_prefs, rootKey);
+        // ★ 2026-11-02：工具栏图标开关 —— 清单按「当前主题」动态生成（不同主题图标不同）
+        setupToolbarIcons();
 
         // 滑杆的 0 值映射为「跟随」，其余显示实际值
         mapSeek(KeyboardPrefs.KEY_SOUND_VOLUME, "系统音量", 0);
@@ -76,6 +78,56 @@ public class KeyboardPrefFragment extends PreferenceFragmentCompat
 
         // ★ 2026-10-27 短信验证码：授权入口 + 关掉时立刻停监听
         setupSmsCode();
+    }
+
+    /**
+     * ★ 2026-11-02：工具栏图标开关。
+     *
+     * <p>清单来自「当前主题」的 {@code toolbar.keys}（Q40 / 小鹤 各自不同），
+     * 勾选结果按 {@code toolbar_icons_enabled_<主题>} 分别落库。这样小鹤主题不会再出现
+     * 「设置里有、主题里却没有」的图标，主题自定义的图标（如小鹤的 TB_calc）也能正常开关。</p>
+     */
+    private void setupToolbarIcons() {
+        androidx.preference.MultiSelectListPreference pref =
+                findPreference("toolbar_icons_enabled");
+        if (pref == null) return;
+        final String theme = Config.getTheme();
+        final java.util.List<String> ids = com.osfans.trime.candidate.ToolbarView.getToolbarIconIds();
+        if (ids.isEmpty()) {
+            pref.setEnabled(false);
+            pref.setSummary("暂时读不到主题工具栏（请先弹一次键盘，再进这里）");
+            return;
+        }
+        CharSequence[] entries = new CharSequence[ids.size()];
+        CharSequence[] values = new CharSequence[ids.size()];
+        for (int i = 0; i < ids.size(); i++) {
+            entries[i] = KeyboardPrefs.toolbarIconName(ids.get(i));
+            values[i] = ids.get(i);
+        }
+        pref.setKey(KeyboardPrefs.toolbarIconsKey(theme));
+        pref.setEntries(entries);
+        pref.setEntryValues(values);
+        pref.setTitle("工具栏图标（" + theme + "）");
+        // 首次：该主题现有的图标全部勾上（与默认「全显示」一致）
+        KeyboardPrefs.ensureToolbarIconsDefault(theme, new java.util.HashSet<>(ids));
+        java.util.Set<String> enabled = KeyboardPrefs.toolbarIconsEnabled(theme);
+        pref.setValues(enabled != null ? new java.util.HashSet<>(enabled)
+                : new java.util.HashSet<>(ids));
+
+        // ★ 2026-11-02：排序入口 —— 进入拖动排序页（顺序按当前主题分别存）
+        androidx.preference.Preference orderPref = findPreference("toolbar_icons_order");
+        if (orderPref != null) {
+            orderPref.setOnPreferenceClickListener(p -> {
+                try {
+                    startActivity(new android.content.Intent(requireContext(),
+                            ToolbarIconOrderActivity.class));
+                } catch (Throwable t) {
+                    android.widget.Toast.makeText(requireContext(),
+                            "无法打开排序页：" + t, android.widget.Toast.LENGTH_SHORT).show();
+                }
+                return true;
+            });
+        }
     }
 
     /**
@@ -285,7 +337,7 @@ public class KeyboardPrefFragment extends PreferenceFragmentCompat
         if (c == null) return;
         p.setSummary(SmsNotificationListener.isEnabled(c)
                 ? "已开启。读库拿不到验证码时（vivo 等机型），改从短信通知里取"
-                : "未开启 —— 点这里去系统设置里勾选「中文2」。vivo 等机型不开这个功能不工作");
+                : "未开启 —— 点这里去系统设置里勾选「中文兔」。vivo 等机型不开这个功能不工作");
     }
 
     /** 权限状态直接写进 summary（Preference.notifyChanged 是 protected，用不了 provider 那条路）。 */
@@ -310,13 +362,21 @@ public class KeyboardPrefFragment extends PreferenceFragmentCompat
     @Override
     public void onSharedPreferenceChanged(SharedPreferences sp, String key) {
         // 需要重建输入视图的项：键盘没弹起来就跳过，下次弹键盘自然按新值生效
+        boolean recreate = false;
         for (String k : KeyboardPrefs.RECREATE_KEYS) {
             if (k.equals(key)) {
-                TrimeService service = TrimeService.getInstance();
-                if (service != null && service.getRootInputView() != null) {
-                    service.getRootInputView().setTheme(Config.getTheme());
-                }
+                recreate = true;
                 break;
+            }
+        }
+        // ★ 2026-11-02：工具栏图标按主题动态键（toolbar_icons_enabled_<主题>），前缀匹配
+        if (!recreate && key != null && key.startsWith(KeyboardPrefs.TOOLBAR_ICONS_PREFIX)) {
+            recreate = true;
+        }
+        if (recreate) {
+            TrimeService service = TrimeService.getInstance();
+            if (service != null && service.getRootInputView() != null) {
+                service.getRootInputView().setTheme(Config.getTheme());
             }
         }
     }
