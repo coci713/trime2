@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  中文2「虚拟键盘」设置页（2026-10-15 新增，搬自同文 osfans/trime 的虚拟键盘偏好页）。
+  中文兔「虚拟键盘」设置页（2026-10-15 新增，搬自同文 osfans/trime 的虚拟键盘偏好页）。
 
-  只收录**已接上真实行为**的项；同文原页中在中文2 无底层支撑的开关（朗读字符、
+  只收录**已接上真实行为**的项；同文原页中在中文兔 无底层支撑的开关（朗读字符、
   按键弹窗、按键范围扩展、滑动手势速度、双击超时、滑动步长、横向候选、每行候选数、
   横屏模式、分割比例、预编辑光标、自定义音效、松开时振动、振动时长/强度、隐藏键面符号）
   暂不上页——避免出现“假开关”。其中“隐藏键面符号/提示”已由 Rime 方案选项
   （_hide_key_hint / _hide_comment，⊞ 开关板里可切）提供，不重复做。
 
-  滑杆类 0 值 = 跟随主题样式（用了就恢复中文2 原有手感）。
+  滑杆类 0 值 = 跟随主题样式（用了就恢复中文兔 原有手感）。
 -->
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
@@ -81,6 +81,42 @@
             app:showSeekBarValue="false"
             android:title="滑动手势触发距离（dp）"
             android:summary="拖动调整 6～60dp" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="横屏键盘">
+
+        <ListPreference
+            android:defaultValue="1"
+            android:entries="@array/keyboard__landscape_mode_entries"
+            android:entryValues="@array/keyboard__landscape_mode_values_int"
+            android:key="keyboard_landscape_mode"
+            android:title="横屏模式"
+            android:summary="横屏时把键盘分成左右两半、中间留一道缝（双手拇指操作）。可在横屏/宽屏/始终 间切换" />
+
+        <SeekBarPreference
+            android:defaultValue="100"
+            android:key="keyboard_split_space"
+            android:min="0"
+            android:max="300"
+            app:showSeekBarValue="true"
+            android:title="自动分割键盘比例"
+            android:summary="中缝宽度（dp）：0=不分体，越大缝越宽" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="工具栏">
+
+        <!-- ★ 2026-11-02：entries / entryValues / key 全部由 KeyboardPrefFragment.setupToolbarIcons()
+             按「当前主题的 toolbar.keys」动态生成（Q40 与小鹤 图标不同），故这里不再写死。
+             ⊞菜单 与 收起键固定显示，不在列表内。 -->
+        <MultiSelectListPreference
+            android:key="toolbar_icons_enabled"
+            android:title="工具栏图标"
+            android:summary="勾选要在工具栏显示的图标（按当前主题）。⊞菜单 与 收起键固定显示" />
+
+        <Preference
+            android:key="toolbar_icons_order"
+            android:title="工具栏图标排序"
+            android:summary="按住拖动调整图标先后（⊞菜单 与 收起键固定不动）" />
     </PreferenceCategory>
 
     <PreferenceCategory android:title="Shift 行为">

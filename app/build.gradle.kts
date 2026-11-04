@@ -15,6 +15,7 @@ plugins {
     id("com.osfans.trime.opencc-data")
     alias(libs.plugins.aboutlibraries)
     alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.kotlin.parcelize)
     alias(libs.plugins.ksp)
@@ -107,6 +108,8 @@ android {
     buildFeatures {
         buildConfig = true
         viewBinding = true
+        // ★ 2026-11-03：设置菜单 Compose 化（参照 Xime）
+        compose = true
     }
 
     compileOptions {
@@ -198,6 +201,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines)
     //implementation(libs.kotlinx.serialization.json)
     implementation(libs.androidx.activity)
+    implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.autofill)
     implementation(libs.androidx.constraintlayout)
@@ -234,6 +238,14 @@ dependencies {
     //}
     implementation("com.squareup.okhttp3:okhttp:4.9.1")
     implementation("com.google.code.gson:gson:2.8.6")
+    // ★ 2026-11-03：设置菜单 Compose 化（参照 Xime）
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.ui.graphics)
+    implementation(libs.androidx.compose.ui.tooling.preview)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.material.icons.extended)
+    debugImplementation(libs.androidx.compose.ui.tooling)
     // Testing
     //testImplementation(libs.junit)
     //testImplementation(libs.kotest.runner.junit5)

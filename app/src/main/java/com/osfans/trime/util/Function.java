@@ -583,8 +583,22 @@ public class Function {
         return s;
     }
 
-    public static void showPrefDialog(Context trimeService) {
-
+    /**
+     * 打开设置首页（{@link com.osfans.trime.PrefLauncher}）。
+     *
+     * <p>★ 2026-11-04：原来是个空方法，导致 ⊞ 面板里的「设置」格点了完全没反应
+     * （用户反馈「做了设置，但是没有关联」）。这里直接拉起设置 Activity，
+     * 输入法窗口里调用必须带 NEW_TASK。</p>
+     */
+    public static void showPrefDialog(Context context) {
+        if (context == null) return;
+        try {
+            Intent it = new Intent(context, com.osfans.trime.PrefLauncher.class);
+            it.addFlags(FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(it);
+        } catch (Exception e) {
+            Log.w("Function", "showPrefDialog failed: " + e);
+        }
     }
 
     public static void saveString(Context context, String id, String s) {

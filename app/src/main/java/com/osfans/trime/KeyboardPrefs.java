@@ -7,6 +7,12 @@ package com.osfans.trime;
 import android.content.SharedPreferences;
 
 import com.osfans.trime.theme.ThemeManager;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import com.osfans.trime.util.Function;
 
 /**
@@ -91,6 +97,32 @@ public class KeyboardPrefs {
     public static final String MAX_SPAN_COUNT = "max_span_count";
     public static final String MAX_SPAN_COUNT_LANDSCAPE = "max_span_count_landscape";
 
+    /**
+     * ★ 2026-11-02 工具栏图标可开关（**按主题分别存**）。
+     * 不同主题的 toolbar.keys 不一样（Q40 有 TB_word/TB_undo…，小鹤有 TB_calc…），
+     * 所以不能写死一份全局清单 —— 清单由「当前主题」的 toolbar.keys 动态得出，
+     * 勾选结果按 {@code toolbar_icons_enabled_<主题名>} 分别落库。
+     */
+    public static final String TOOLBAR_ICONS_PREFIX = "toolbar_icons_enabled_";
+    /** ★ 2026-11-02 工具栏图标顺序：逗号分隔的 id 串，按主题存（toolbar_icons_order_<主题>）。 */
+    public static final String TOOLBAR_ORDER_PREFIX = "toolbar_icons_order_";
+
+    /** 图标 id → 中文显示名（设置页多选列表用）。未知 id 回退显示 id 本身。 */
+    private static final java.util.Map<String, String> TOOLBAR_ICON_NAMES = new java.util.HashMap<>();
+    static {
+        TOOLBAR_ICON_NAMES.put("TB_undo", "撤销");
+        TOOLBAR_ICON_NAMES.put("TB_redo", "重做");
+        TOOLBAR_ICON_NAMES.put("TB_editor", "编辑");
+        TOOLBAR_ICON_NAMES.put("TB_clipboard", "剪贴板");
+        TOOLBAR_ICON_NAMES.put("TB_word", "词库");
+        TOOLBAR_ICON_NAMES.put("TB_calc", "计算器");
+        TOOLBAR_ICON_NAMES.put("TB_emoji", "表情");
+        TOOLBAR_ICON_NAMES.put("TB_IME_switch", "输入法切换");
+        TOOLBAR_ICON_NAMES.put("TB_stats", "打字统计");
+        TOOLBAR_ICON_NAMES.put("VOICE_ASSIST", "语音");
+        TOOLBAR_ICON_NAMES.put("TB_speed", "打字速度");
+    }
+
     public static final String HOOK_CTRL_A = "hook_ctrl_a";
     public static final String HOOK_CTRL_CV = "hook_ctrl_cv";
     public static final String HOOK_CTRL_LR = "hook_ctrl_lr";
@@ -106,7 +138,7 @@ public class KeyboardPrefs {
     public static final int DEF_VIBRATION_DURATION = -1;
     public static final int DEF_VIBRATION_AMPLITUDE = -1;
     /**
-     * 默认值。同文给的是固定值（如长按 300ms），但中文2 的主题样式本身已带一套参数
+     * 默认值。同文给的是固定值（如长按 300ms），但中文兔 的主题样式本身已带一套参数
      * （样式级 long_click_time=1000 / repeat_click_time=200 / 滑动手势阈值 12dp），
      * 无脑改成同文的固定值会改变既有手感 ⇒ 这些项默认 **-1 = 跟随主题样式**，
      * 用户在设置页显式调整后才覆盖。布尔开关（声音/振动）同理：关=跟随样式，开=强制启用。
@@ -114,7 +146,7 @@ public class KeyboardPrefs {
     public static final int DEF_LONG_PRESS_TIMEOUT = -1; // 跟随样式
     public static final int DEF_REPEAT_INTERVAL = -1; // 跟随样式
     public static final int DEF_SWIPE_TRAVEL = -1; // 跟随代码默认 12dp
-    public static final int DEF_SWIPE_VELOCITY = -1; // 禁用（中文2 无速度判定）
+    public static final int DEF_SWIPE_VELOCITY = -1; // 禁用（中文兔 无速度判定）
     public static final int DEF_DOUBLE_TAP_TIMEOUT = -1; // 无落点
     public static final int DEF_SLIDE_STEP_SIZE = -1; // 无落点
     public static final int DEF_MAX_SPAN_COUNT = 6;
@@ -150,7 +182,60 @@ public class KeyboardPrefs {
         KEY_SLIDE_STEP_SIZE,
         LANDSCAPE_MODE,
         SPLIT_SPACE_PERCENT,
+        // ★ 2026-11-02：工具栏图标按主题动态键（toolbar_icons_enabled_<主题>），
+        //   由 KeyboardPrefFragment.onSharedPreferenceChanged 里 startsWith 判断触发重建，
+        //   故不放进这个精确匹配数组。
     };
+
+    // ---- ★ 2026-11-02 工具栏图标开关（按主题） ----
+    public static String toolbarIconsKey(String theme) {
+        return TOOLBAR_ICONS_PREFIX + theme;
+    }
+
+    /** 该主题下勾选要显示的图标 id 集合；返回 null 表示「该主题还没配过 → 全部显示」。 */
+    public static Set<String> toolbarIconsEnabled(String theme) {
+        return pref().getStringSet(toolbarIconsKey(theme), null);
+    }
+
+    /** 首次进入设置页时把「该主题现有的全部图标」落库，使多选列表初始全勾。 */
+    public static void ensureToolbarIconsDefault(String theme, Set<String> allIds) {
+        if (!pref().contains(toolbarIconsKey(theme))) {
+            pref().edit().putStringSet(toolbarIconsKey(theme), new HashSet<>(allIds)).apply();
+        }
+    }
+
+    /** 图标 id 的中文显示名（设置页多选列表用）。 */
+    public static String toolbarIconName(String id) {
+        String n = TOOLBAR_ICON_NAMES.get(id);
+        return n != null ? n : id;
+    }
+
+    // ---- ★ 2026-11-02 工具栏图标顺序（按主题，逗号分隔的有序 id 串） ----
+    public static String toolbarOrderKey(String theme) {
+        return TOOLBAR_ORDER_PREFIX + theme;
+    }
+
+    /** 该主题下用户设置的图标顺序；空列表表示未设置（→ 用主题原顺序）。 */
+    public static List<String> toolbarIconOrder(String theme) {
+        String s = pref().getString(toolbarOrderKey(theme), null);
+        List<String> list = new ArrayList<>();
+        if (s == null || s.isEmpty()) return list;
+        for (String id : s.split(",")) {
+            id = id.trim();
+            if (!id.isEmpty()) list.add(id);
+        }
+        return list;
+    }
+
+    /** 保存该主题下的图标顺序（逗号分隔）。 */
+    public static void setToolbarIconOrder(String theme, List<String> ids) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < ids.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(ids.get(i));
+        }
+        pref().edit().putString(toolbarOrderKey(theme), sb.toString()).apply();
+    }
 
     private KeyboardPrefs() {}
 
@@ -187,13 +272,28 @@ public class KeyboardPrefs {
 
     // ============================ 访问器 ============================
 
-    // 启用横屏模式 / 自动分割键盘比例 暂由字符串存（同文是枚举）
+    // 启用横屏模式 / 自动分割键盘比例 暂由字符串存（同文是枚举）。
+    // ListPreference 只能存字符串，所以这里按字符串读写再转 int，避免 getInt 在已写入后抛 ClassCastException。
     public static int landscapeMode() {
-        return getInt(LANDSCAPE_MODE, 0);
+        // ★ 2026-11-02：兼容旧的 int 存值 —— 若历史版本用 putInt 存过，getString 会抛
+        //   ClassCastException（连 ListPreference 都可能因此崩）。这里读原始值并按需迁移成字符串。
+        Object raw = pref().getAll().get(LANDSCAPE_MODE);
+        if (raw instanceof Integer) {
+            int v = (Integer) raw;
+            pref().edit().putString(LANDSCAPE_MODE, String.valueOf(v)).apply();
+            return v;
+        }
+        if (raw instanceof String) {
+            try {
+                return Integer.parseInt((String) raw);
+            } catch (Exception ignored) {
+            }
+        }
+        return 1; // 默认「只在横屏时」分体
     }
 
     public static void landscapeMode(int v) {
-        putInt(LANDSCAPE_MODE, v);
+        pref().edit().putString(LANDSCAPE_MODE, String.valueOf(v)).apply();
     }
 
     public static int splitSpacePercent() {
@@ -679,7 +779,7 @@ public class KeyboardPrefs {
 
     /**
      * 同文 hookShiftLock：true=**允许**双击 Shift 锁定大写；false=禁用双击锁定。
-     * 中文2 里 Shift 的双击锁定本就由主题键的 {@code shift_lock: "double"} 驱动
+     * 中文兔 里 Shift 的双击锁定本就由主题键的 {@code shift_lock: "double"} 驱动
      * （同文 KeyView.kt:243 的语义同样如此），所以这里默认 true 以保持既有行为不变。
      */
     public static boolean hookShiftLock() {
