@@ -156,6 +156,28 @@ public class Config {
         return list;
     }
 
+    /**
+     * ★ 2026-11-03：读<b>指定主题</b>的样式列表（配色 = 主题绑定）。
+     * 「主题与定制」页选主题时，用这个读该主题自己的 styles 目录。
+     */
+    public static String[] getStyles(String themeId) {
+        File dir = new File(getThemeDir(themeId), "styles");
+        String[] list = dir.list(new FilenameFilter() {
+            @Override
+            public boolean accept(File dir, String name) {
+                return new File(dir, name + "/main.lua").exists();
+            }
+        });
+        if (list == null)
+            list = new String[0];
+        return list;
+    }
+
+    /** ★ 2026-11-03：指定主题的样式文件路径（如 main.lua）。 */
+    public static String getStylePath(String themeId, String styleId, String file) {
+        return new File(getThemeDir(themeId), "styles/" + styleId + "/" + file).getAbsolutePath();
+    }
+
     public static String getStyleKey(String s) {
         if ((LuaApplication.getInstance().getResources().getConfiguration().uiMode & UI_MODE_NIGHT_MASK) == UI_MODE_NIGHT_YES) {
             return s + "_style_night";
@@ -315,11 +337,17 @@ public class Config {
     // 现在改成读缓存：启动/部署结束后在引擎线程上刷新一次，之后由 OptionMessage 增量更新。
     private static volatile boolean sSmallModeCached = false;
     private static volatile boolean sFloatModeCached = false;
+    private static volatile boolean sFloatModeLoaded = false;
 
     /** 部署/重建 session 后，运行时 option 回到默认值 false。 */
     public static void resetCachedOptions() {
         sSmallModeCached = false;
-        sFloatModeCached = false;
+        // ★ 2026-11-04：float_mode 是程序侧模式（TrimeService 直接 setFloatMode），
+        //   不走 Rime option ⇒ 没有 OptionMessage 回调来恢复。进程重启后 sFloatModeCached
+        //   会丢回默认 false，导致悬浮态丢失（用户反馈"键盘没缩小"，实际是回到非悬浮了）。
+        //   这里从 preference 恢复，而不是直接置 false。
+        sFloatModeCached = Function.getPref(LuaApplication.getInstance()).getBoolean("float_mode", false);
+        sFloatModeLoaded = true;
     }
 
     /** 收到 OptionMessage 时增量更新缓存（不需要 JNI）。 */
@@ -328,6 +356,7 @@ public class Config {
             sSmallModeCached = value;
         } else if ("float_mode".equals(name)) {
             sFloatModeCached = value;
+            sFloatModeLoaded = true;
         }
     }
 
@@ -351,10 +380,17 @@ public class Config {
 
     public static void setFloatMode(boolean b) {
         sFloatModeCached = b;
+        sFloatModeLoaded = true;
         Function.getPref(LuaApplication.getInstance()).edit().putBoolean("float_mode", b).commit();
     }
 
     public static boolean isFloatMode() {
+        // ★ 2026-11-04：进程重启后静态缓存丢回 false；float_mode 不走 Rime option，
+        //   没有 OptionMessage 恢复。首次调用时从 preference 加载兜底。
+        if (!sFloatModeLoaded) {
+            sFloatModeCached = Function.getPref(LuaApplication.getInstance()).getBoolean("float_mode", false);
+            sFloatModeLoaded = true;
+        }
         return sFloatModeCached;
     }
 
@@ -372,6 +408,15 @@ public class Config {
 
     public static float getFloatModeY() {
         return Function.getPref(LuaApplication.getInstance()).getFloat(getKey("float_mode_y"), Function.getPref(LuaApplication.getInstance()).getFloat("float_mode_y", 0));
+    }
+
+    // ★ 2026-11-04：悬浮键盘整体缩放比例（0.4~1.0，默认 0.85）。
+    //   悬浮模式之前只做了位置拖动，键盘主体没缩小 ⇒ 用户反馈"只有 toolbar 变小，键盘没缩"。
+    //   像单手模式一样对 mRoot 等比缩放，键盘才会真正变小浮起。
+    //   2026-11-04 15:10 用户反馈"悬浮键盘稍微有点小" ⇒ 默认从 0.75 调到 0.85
+    //   （且 getWidth() 在 floatMode 已改为返回 maxWidth，不再叠加 0.8 的缩窄，视觉更接近预期）。
+    public static float getFloatScale() {
+        return Function.getPref(LuaApplication.getInstance()).getFloat("float_scale", 0.85f);
     }
 
     public static void setKeyboardHeightScale(float height) {

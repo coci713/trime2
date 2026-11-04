@@ -17,6 +17,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
@@ -112,7 +113,72 @@ public class RootInputView extends FrameLayout {
         // if (mSymbolsKeyboardView == null) { /* 保留已有实例 */ } else { mSymbolsKeyboardView = null; }
         TrimeService trime = TrimeService.getInstance();
 
-        mRoot = new LinearLayout(context);
+        // ★ 2026-11-04：浮动态下候选栏整条可拖（用户：只有收起键能拖，其他地方不行）。
+        //   用 onInterceptTouchEvent 在候选栏区域（顶部 candidateHeight）检测：按下移动超过
+        //   touch slop 才拦截（拖动），否则不拦截（候选词选词/按钮点击正常）。
+        //   按键区（y > candidateHeight）一律不拦截 ⇒ 滑动上符/打字不受影响。
+        //   ⚠️ 收起键自己的 onTouch 在 floatMode 下已让路（onTouch 开头 return false），
+        //     拖动统一由这里接管，避免两套拖动逻辑打架。
+        mRoot = floatMode ? new LinearLayout(context) {
+            private float mDownX, mDownY, mLastX, mLastY, mStartTX, mStartTY;
+            private boolean mDragging = false;
+            private final int mSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+
+            @Override
+            public boolean onInterceptTouchEvent(MotionEvent ev) {
+                if (!Config.isFloatMode()) return super.onInterceptTouchEvent(ev);
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        mDragging = false;
+                        mDownX = ev.getRawX();
+                        mDownY = ev.getRawY();
+                        if (ev.getY() <= ThemeManager.getCandidateHeight()) {
+                            mLastX = mDownX;
+                            mLastY = mDownY;
+                            mStartTX = getTranslationX();
+                            mStartTY = getTranslationY();
+                        } else {
+                            mDownY = -1; // 非候选栏区域：不参与拖动
+                        }
+                        return false;
+                    case MotionEvent.ACTION_MOVE:
+                        if (mDownY < 0) return false;
+                        if (!mDragging) {
+                            float dx = ev.getRawX() - mDownX;
+                            float dy = ev.getRawY() - mDownY;
+                            if (Math.abs(dx) > mSlop || Math.abs(dy) > mSlop) {
+                                mDragging = true;
+                                mLastX = ev.getRawX();
+                                mLastY = ev.getRawY();
+                                return true; // 开始拦截，交给 onTouchEvent 拖动
+                            }
+                            return false;
+                        }
+                        return true;
+                }
+                return super.onInterceptTouchEvent(ev);
+            }
+
+            @Override
+            public boolean onTouchEvent(MotionEvent ev) {
+                if (mDragging) {
+                    switch (ev.getActionMasked()) {
+                        case MotionEvent.ACTION_MOVE:
+                            setTranslationX(mStartTX + ev.getRawX() - mLastX);
+                            setTranslationY(mStartTY + ev.getRawY() - mLastY);
+                            return true;
+                        case MotionEvent.ACTION_UP:
+                        case MotionEvent.ACTION_CANCEL:
+                            Config.setFloatModeX((int) getTranslationX());
+                            Config.setFloatModeY((int) getTranslationY());
+                            mDragging = false;
+                            mDownY = -1;
+                            return true;
+                    }
+                }
+                return super.onTouchEvent(ev);
+            }
+        } : new LinearLayout(context);
 
         mRoot.setClipChildren(false);
         mRoot.setClipToPadding(false);
@@ -449,86 +515,49 @@ public class RootInputView extends FrameLayout {
             hide.setOnLongClickListener(new OnLongClickListener() {
                 @Override
                 public boolean onLongClick(View v) {
+                    // ★ 2026-11-04：拖动已由 mRoot 的 onInterceptTouchEvent 接管（候选栏整条可拖），
+                    //   这里只保留长按选中态（mPreedit 的 isSelected 判断会用到）。
+                    //   原 `if (!floatMode) { 显示"默认高度" }` 分支在 floatMode 分支内恒不成立，已删。
                     setSelected(true);
-                    if (!floatMode) {
-                        mPreedit.setVisibility(View.VISIBLE);
-                        mPreedit.setText("默认高度");
-                        mPreedit.setY(getHeight() - ThemeManager.getRawContentHeight() - mPreedit.getHeight());
-                    }
                     return true;
                 }
             });
-            hide.setOnTouchListener(new OnTouchListener() {
-                private float mWidth;
-                private int mLastW;
-                private int mLastH;
-                private float mX;
-                private float mY;
-                private float mLastX;
-                private float mLastY;
-
-                @Override
-                public boolean onTouch(View v, MotionEvent event) {
-                    switch (event.getActionMasked()) {
-                        case MotionEvent.ACTION_DOWN:
-                            mLastX = event.getRawX();
-                            mLastY = event.getRawY();
-                            mLastH = mInputView.getHeight();
-                            mLastW = mCenterLayout.getWidth();
-                            mX = mRoot.getTranslationX();
-                            mY = mRoot.getTranslationY();
-                            break;
-                        case MotionEvent.ACTION_MOVE:
-                            if (isSelected()) {
-                                if (Config.isSmallMode()) {
-                                    float y = event.getRawY();
-                                    float mHeight = (mLastH + (mLastY - y));
-                                    mInputView.setScaleY(mHeight / mLastH);
-                                    mInputView.setTranslationY((mLastH - mHeight) / 2);
-                                    mCandidateView.setTranslationY((mLastH - mHeight));
-                                    float x = event.getRawX();
-                                    mWidth = (mLastW + (x - mLastX));
-                                    mCenterLayout.setScaleX(mWidth / mLastW);
-                                    mCenterLayout.setTranslationX((mWidth - mLastW) / 2);
-                                    mRightButton.setTranslationX((mWidth - mLastW));
-                                } else {
-                                    mRoot.setTranslationX(mX + event.getRawX() - mLastX);
-                                    mRoot.setTranslationY(mY + event.getRawY() - mLastY);
-                                }
-                            }
-                            break;
-                        case MotionEvent.ACTION_UP:
-                        case MotionEvent.ACTION_CANCEL:
-                            if (isSelected()) {
-                                if (Config.isSmallMode()) {
-                                    Config.setKeyboardHeightScale(mInputView.getScaleY());
-                                    Config.setSmallModeWidth((int) mWidth);
-                                } else {
-                                    Config.setFloatModeX((int) mRoot.getTranslationX());
-                                    Config.setFloatModeY((int) mRoot.getTranslationY());
-                                }
-                                setSelected(false);
-                                setTheme(Config.getTheme());
-                            }
-                            break;
-                    }
-                    return false;
-                }
-            });
+            // ★ 2026-11-04：悬浮键盘整体等比缩小（像单手模式那样键盘变小）。
+            //   floatMode 之前只改了 WRAP_CONTENT + 位置拖动，键盘主体没缩放 ⇒
+            //   用户反馈"只有 toolbar 变小，键盘没有"。这里对 mRoot 整体缩放：
+            //   pivot 顶部中心（pivotY=0），缩放后键盘从顶部向下收窄、宽度居中收窄，
+            //   底部浮起，视觉上就是一整块变小悬浮的键盘，可继续按住收起键拖动。
+            {
+                float scale = Config.getFloatScale();
+                mRoot.setPivotX(trime.getWidth() / 2f);
+                mRoot.setPivotY(0);
+                mRoot.setScaleX(scale);
+                mRoot.setScaleY(scale);
+            }
             mRoot.setX(Config.getFloatModeX());
-            if (mRoot.getX() < 0) {
-                mRoot.setX(0);
+            // ★ 2026-11-04：位置限制改用**视觉尺寸**（缩放后）并补偿 pivot 偏移。
+            //   之前用 trime.getWidth()（floatMode 下 = maxWidth 未缩放）做限制，而缩放 pivot
+            //   是顶部中心 ⇒ 任何非零 getX 都被压回 0，键盘只能居中 ⇒ 用户拖到靠边又弹回中间。
+            //   pivot 顶部中心时视觉左上角 x = maxWidth/2*(1-scale) + tx，视觉宽 = maxWidth*scale；
+            //   允许 tx ∈ [-halfX, +halfX]，视觉键盘正好可左右贴边，不再弹回。
+            {
+                float scale = Config.getFloatScale();
+                int maxW = trime.getMaxWidth();
+                float halfX = (maxW * (1 - scale)) / 2f;
+                if (mRoot.getX() < -halfX) mRoot.setX(-halfX);
+                if (mRoot.getX() > halfX) mRoot.setX(halfX);
             }
-            if (mRoot.getX() + trime.getWidth() > trime.getMaxWidth()) {
-                mRoot.setX(trime.getMaxWidth() - trime.getWidth());
-            }
-
             mRoot.setY(Config.getFloatModeY());
-            if (mRoot.getY() < ThemeManager.getHeight() - trime.getHeight() + ThemeManager.getCandidateHeight()) {
-                mRoot.setY(ThemeManager.getHeight() - trime.getHeight() + ThemeManager.getCandidateHeight());
-            }
-            if (mRoot.getY() > 0) {
-                mRoot.setY(0);
+            // Y 同理：pivotY=0 ⇒ 视觉左上 y = ty（相对 mRoot 顶，mRoot 顶位于屏幕底 - kbH 处）。
+            //   视觉键盘高 = kbH*scale。允许上浮（ty<0）到屏幕 25% 处，下限防键盘底超屏底。
+            {
+                float scale = Config.getFloatScale();
+                float kbH = ThemeManager.getHeight();
+                float screenH = trime.getHeight();
+                float minY = kbH - screenH * 0.75f;   // 视觉顶部最上：屏幕 25% 处
+                float maxY = kbH * (1 - scale);        // 视觉底部最下：贴屏底
+                if (mRoot.getY() < minY) mRoot.setY(minY);
+                if (mRoot.getY() > maxY) mRoot.setY(maxY);
             }
         } else {
             KeyView hide = mCandidateView.getToolbar().getHide();

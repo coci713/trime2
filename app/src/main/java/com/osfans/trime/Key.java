@@ -197,6 +197,26 @@ public class Key {
             else if (i == KeyEventType.CLICK.ordinal())
                 events[i] = new Event("");*/
         }
+        // ★ 2026-11-04：表项 click 是 preset 名（如 "TB_stats"）时，把 preset 里**表项未显式覆盖**
+        //   的事件（long_click / swipe_*）继承进来。这样 45 个样式里的 `{ click = "TB_stats" }`
+        //   自动获得 main.lua preset 定义的长按（如悬浮），不必每个样式重复写 long_click。
+        //   语义与 Key(String) 查预设一致；表项显式写了 long_click 仍优先（events[i] != null 即跳过）。
+        LuaValue clickV = mk.get("click");
+        if (clickV.isstring()) {
+            LuaValue preset = presetKeys.get(clickV.tojstring());
+            if (preset != null && preset.istable()) {
+                KeyEventType[] types = KeyEventType.values();
+                for (int i = 1; i < EVENT_NUM && i < types.length; i++) {
+                    if (events[i] != null) continue; // 表项已显式设置，不覆盖
+                    String field = types[i].name().toLowerCase(java.util.Locale.US);
+                    LuaValue o = preset.get(field);
+                    if (o == null || o.isnil()) continue;
+                    if (i >= 2) mHasSwipeEvent = true;
+                    if (o.istable()) events[i] = new Event(o);
+                    else if (o.isstring()) events[i] = new Event(o.toString());
+                }
+            }
+        }
         s = mk.get("composing").optjstring("");
         if (!TextUtils.isEmpty(s)) composing = new Event(s);
 
@@ -294,6 +314,23 @@ public class Key {
         events[0] = new Event(s);
         if (s.length() == 1 && Character.isLetter(s.charAt(0)))
             events[0].setCommit(s);
+        // ★★ 2026-11-01 本地定制：预设键名（如 "TB_IME_switch"）以**字符串**形式使用时，
+        //   上游只建了 click，预设表里的 long_click / swipe_* 全部丢掉 ⇒
+        //   工具栏键「长按切输入法」怎么配都不生效（KeyView 判断 getLongClick() == null，
+        //   连长按定时器都不会 post）。这里把预设表其余事件补齐。
+        LuaValue preset = presetKeys.get(s);
+        if (preset != null && preset.istable()) {
+            // 字段名由枚举派生（LONG_CLICK → "long_click"），避免硬编码数组与 EVENT_NUM 不一致而越界
+            KeyEventType[] types = KeyEventType.values();
+            for (int i = 1; i < EVENT_NUM && i < types.length; i++) {
+                String field = types[i].name().toLowerCase(java.util.Locale.US);
+                LuaValue o = preset.get(field);
+                if (o == null || o.isnil()) continue;
+                if (i >= 2) mHasSwipeEvent = true;
+                if (o.istable()) events[i] = new Event(o);
+                else if (o.isstring()) events[i] = new Event(o.toString());
+            }
+        }
     }
 
     public Key(Event e) {

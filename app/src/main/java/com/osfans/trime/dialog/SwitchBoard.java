@@ -98,8 +98,13 @@ public class SwitchBoard {
     //   要恢复：把对应常量改成 false 即可（其余代码无需改动）。
     /** 是否隐藏「中英文」开关格（ascii_mode）。 */
     private static final boolean HIDE_ASCII_MODE = true;
-    /** 是否隐藏「设置」功能格。 */
-    private static final boolean HIDE_SETTINGS_CELL = true;
+    /**
+     * 是否隐藏「设置」功能格。
+     *
+     * ★ 2026-11-04 用户要求恢复：⊞ 面板里加回「设置」，位置在开关格之前
+     *   （与「方案」「更新配置」同属功能格，排在所有 switch 前面）。点它直接进设置首页。
+     */
+    private static final boolean HIDE_SETTINGS_CELL = false;
     /** 判定「中英文」开关：名字是 ascii_mode，或状态恰为 中/英（含 En/英 等常见写法）。 */
     private static boolean isAsciiModeSwitch(RimeSchema.Switch sw) {
         String name = sw.getName();
@@ -331,7 +336,7 @@ public class SwitchBoard {
                         svc.sendMsg("正在更新配置…");
                     }
                 }));
-        // ★「设置」格暂时隐藏（见 HIDE_SETTINGS_CELL）
+        // ★「设置」格：2026-11-04 恢复显示，排在开关格之前
         if (!HIDE_SETTINGS_CELL) {
             cells.add(buildStaticCell("设置", R.drawable.ic_sw_settings,
                     () -> {
@@ -471,6 +476,9 @@ public class SwitchBoard {
             TrimeService svc = TrimeService.getInstance();
             // 开启时沿用上次的手向（默认左手）；换手点键盘空侧的箭头图标
             svc.setOneHand(!on ? svc.getOneHandLastHand() : "");
+            // ★ 2026-11-04：点击单手开关后立即关闭菜单（跟「键盘样式/方案」等功能格一致，
+            //   原来点了只 setOneHand 不 dismiss，面板留着要用户再手动关）。
+            dismiss();
         });
     }
 

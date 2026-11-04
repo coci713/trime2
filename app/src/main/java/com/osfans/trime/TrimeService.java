@@ -68,6 +68,7 @@ import com.osfans.trime.enums.InlineModeType;
 import com.osfans.trime.enums.WindowsPositionType;
 import com.osfans.trime.keyboard.FloatKeyboard;
 import com.osfans.trime.keyboard.ModifierState;
+import com.osfans.trime.KeyboardPrefs;
 import com.osfans.trime.theme.ThemeManager;
 import com.osfans.trime.theme.ThemeSchedule;
 import com.osfans.trime.util.Function;
@@ -274,6 +275,8 @@ public class TrimeService extends InputMethodService {
 
     @Override
     public void onDestroy() {
+        // ★ 2026-11-02：打字统计的合并写盘可能还挂着，销毁前兜底落盘，防丢最后几字
+        TypingStats.flushIfLoaded();
         unregisterClipEvents();
         ClipSyncManager.destroy();
         mHandler.removeCallbacksAndMessages(null);
@@ -306,6 +309,8 @@ public class TrimeService extends InputMethodService {
     @Override
     public void onFinishInput() {
         Log.w(TAG, "onFinishInput: " + Rime.isComposing());
+        // ★ 2026-11-02：离开输入框时把合并中的打字统计落盘（频率低，不影响手感）
+        TypingStats.flushIfLoaded();
         if (Rime.isComposing()) {
             onKey(KeyEvent.KEYCODE_ESCAPE, 0);
             mRime.clearComposition();
@@ -373,6 +378,9 @@ public class TrimeService extends InputMethodService {
             // Clear composing text and candidates for orientation change.
             escape();
             orientation = newConfig.orientation;
+            // ★ 2026-11-02：清符号/表情面板缓存 —— 修复横屏后「列数/间距错乱、重启才正常」
+            //   （SymbolsKeyboardView 在静态缓存里，旋转时不失效就会沿用竖屏宽度算的列数）
+            InputView.clearSymbolsViewCache();
             mRootInputView.setTheme(Config.getTheme());
         }
         if (uiMode != newConfig.uiMode) {
@@ -385,6 +393,30 @@ public class TrimeService extends InputMethodService {
 
     public boolean isLandscape() {
         return orientation == Configuration.ORIENTATION_LANDSCAPE;
+    }
+
+    /**
+     * 是否应在当前状态下启用横屏分体键盘（Gboard 式：每行中间留一条中缝，双手拇指分左右操作）。
+     * 对应设置「横屏模式」(keyboard_landscape_mode)：
+     *   0 = NEVER   永远不分体
+     *   1 = LANDSCAPE  仅设备处于横屏时
+     *   2 = AUTO    横屏或宽屏（平板/折叠屏，smallestScreenWidthDp≥600）时
+     *   3 = ALWAYS  始终分体
+     */
+    public static boolean shouldSplitKeyboard() {
+        int mode = KeyboardPrefs.landscapeMode();
+        if (mode <= 0) return false;            // NEVER
+        if (mode >= 3) return true;             // ALWAYS
+        TrimeService s = TrimeService.getInstance();
+        boolean landscape = (s != null) && s.isLandscape();
+        if (mode == 1) return landscape;        // 只在横屏
+        // mode == 2 AUTO：横屏或宽屏
+        if (landscape) return true;
+        if (s != null) {
+            Configuration cfg = s.getResources().getConfiguration();
+            if (cfg.smallestScreenWidthDp >= 600) return true;
+        }
+        return false;
     }
 
 
@@ -639,10 +671,23 @@ public class TrimeService extends InputMethodService {
             switch (code) {
                 case KeyEvent.KEYCODE_SWITCH_CHARSET:
                     commitText();
-                    mRime.toggleRuntimeOption(event.getToggle());
+                    // ★ 2026-11-04：float_mode 是程序侧运行时模式。Rime 不注册这个 option（default.yaml、
+                    //   各方案 switches 里都没有）⇒ toggleRuntimeOption 不会回调 OptionMessage ⇒ 原来 Mode_float
+                    //   键点了没反应。改成直接走程序侧（跟单手 ⊞ 开关一致），并同步 setRuntimeOption 让键帽
+                    //   states（"固定"/"悬浮"）显示跟随。small_mode 保持原 Rime option 路径不动。
+                    if ("float_mode".equals(event.getToggle())) {
+                        boolean v = !Config.isFloatMode();
+                        mRootInputView.setFloatMode(v);
+                        mRime.setRuntimeOption("float_mode", v);
+                    } else {
+                        mRime.toggleRuntimeOption(event.getToggle());
+                    }
                     break;
                 case KeyEvent.KEYCODE_EISU:
-                    setKeyboard(event.getSelect());
+                    // ★ 2026-11-01：改成 toggle —— 已经在编辑键盘上再点「编辑键」就回默认键盘。
+                    //   上游是 setKeyboard(select)，而 InputView.setKeyboard 遇到相同 id 直接 return
+                    //   ⇒ 编辑面板打开后再点一下毫无反应，用户只能靠别的键逃出去。
+                    toggleKeyboard(event.getSelect());
                     break;
                 case KeyEvent.KEYCODE_LANGUAGE_SWITCH:
                     IBinder imeToken = getToken();
@@ -891,7 +936,21 @@ public class TrimeService extends InputMethodService {
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) ic.commitText(text, 1);
         recordTypingSpeed(text);
+        // ★ 2026-11-01 打字统计：正常上屏计入字数/提交次数
+        try { TypingStats.get(this).onCommit(text, false); } catch (Exception ignored) {}
         if (checkDict) checkDictHint(text, rawInput);
+    }
+
+    /**
+     * ★ 2026-11-01 打字统计：粘贴性质上屏（剪贴板点选、词库/面板提交）。
+     * 只把文本送进输入框，**不计入**打字字数与提交次数，也不更新速度。
+     * 主题脚本（clip.lua / clip_paste.lua）应改调本方法而非 {@link #commitText(CharSequence)}。
+     */
+    public void commitTextAsPaste(CharSequence text) {
+        if (TextUtils.isEmpty(text)) return;
+        lastCommittedText = text;
+        InputConnection ic = getCurrentInputConnection();
+        if (ic != null) ic.commitText(text, 1);
     }
 
     /**
@@ -1634,8 +1693,49 @@ public class TrimeService extends InputMethodService {
         mClipboardSize = size;
     }
 
+    /**
+     * ★★ 2026-11-01 本地定制：当前 {@link #showCustomView} 里显示的是哪块面板。
+     *
+     * <p>主题脚本（scripts/clip.lua 等）用它实现「<b>再点一次同一个工具栏按钮 = 关闭面板</b>」：
+     * 脚本一进来先问 {@link #getCustomViewTag()} 是不是自己，是就直接关掉返回，
+     * 不再重建一遍面板（以前重建出来长得一模一样，用户以为「点了没反应」）。
+     *
+     * <p>空串 = 没有自定义面板（显示的是正常键盘）。
+     */
+    private String mCustomViewTag = "";
+
+    public String getCustomViewTag() {
+        return mCustomViewTag == null ? "" : mCustomViewTag;
+    }
+
+    public void setCustomViewTag(String tag) {
+        mCustomViewTag = tag == null ? "" : tag;
+    }
+
     public void showCustomView(View keyboardView) {
+        // 面板被关掉时自动清标识，脚本那边不用记着清
+        if (keyboardView == null) mCustomViewTag = "";
         mRootInputView.showCustomView(keyboardView);
+    }
+
+    /**
+     * ★★ 2026-11-01 本地定制：再点一次同一个「切键盘」键 = 回默认键盘。
+     *
+     * <p>上游 {@link InputView#setKeyboard} 第一句就是
+     * {@code if (id.equals(mCurrentSchemaId)) return;} —— 已经在编辑键盘上再点「编辑键」，
+     * 什么都不会发生，用户只能靠别的键逃出去。工具栏的编辑键 / 123 键都有这个毛病。
+     *
+     * <p>{@code .default / .next / .last} 这类是相对指令，不参与 toggle，原样透传。
+     */
+    public void toggleKeyboard(String id) {
+        if (mRootInputView == null || TextUtils.isEmpty(id)) return;
+        if (id.startsWith(".")) {
+            setKeyboard(id);
+            return;
+        }
+        InputView iv = mRootInputView.getInputView();
+        String cur = iv == null ? "" : iv.getCurrentKeyboardId();
+        setKeyboard(id.equals(cur) ? ".default" : id);
     }
 
     private void updateCandidate() {
@@ -1688,14 +1788,25 @@ public class TrimeService extends InputMethodService {
      * @return true 表示确实定稿了一次（之前有语音文本挂着）
      */
     private boolean finishVoiceOnUserInput() {
-        if (mVoiceComposing == null || mVoiceComposing.isEmpty()) return false;
-        // ① 先无条件定稿：不管会话处于什么状态，输入框里的 composing 必须先转成普通文本，
-        //    否则紧接着的 commitText 会把它整段替换掉（这正是「一打字整框全清」）。
-        //    finishComposingText 幂等，重复调无副作用。
-        finishVoiceComposing();
-        // ② 再把还在跑的会话静默结束：用户已经开始自己打字，不该再往输入框里写。
-        if (mSpeech != null && mSpeech.isBusy()) mSpeech.onUserEdit();
-        return true;
+        boolean had = mVoiceComposing != null && !mVoiceComposing.isEmpty();
+        boolean busy = mSpeech != null && mSpeech.isBusy();
+        SpeechLog.i("finishVoiceOnUserInput: had=" + had + " busy=" + busy);
+        // ① 有语音 composing 就先定稿（转成普通文本，去掉下划线）。
+        //    finishVoiceComposing() 已做成幂等，重复调无副作用。
+        if (had) finishVoiceComposing();
+        // ② 只要这一场语音**还没彻底交账**，用户一按键就把它标记为「已被接管」。
+        //   ★★ 2026-10-30：判据从「isBusy()」放宽到「isBusy() || had」，这是
+        //   「末尾按退格 ⇒ 整句重复上屏」的真正根因：
+        //     豆包 VAD 一判说完，onEnd 立刻 setState(DONE) ⇒ isBusy() 变 false，
+        //     但服务端的**最终结果还要 ~0.8s 才到**（实测 13.971 DONE → 14.775 result）。
+        //     用户恰在这 1s 里按退格：定稿成功、mVoiceComposing 清空，可因为 busy=false
+        //     这里没调 onUserEdit ⇒ mAborted 未置位 ⇒ 迟到的 onResult 见
+        //     voiceComposingState() 因「记录为空」返回 INTACT，就把整句 setComposingText
+        //     又写一遍 ⇒ 用户看到「已经上屏的那句又出现一次」。
+        //   句中删除不复现：那时会话还在跑，busy=true，mAborted 正常置位，迟到结果被丢。
+        //   所以 had=true 也必须收尾 —— 有待定稿的语音文本，就说明这场还没交账。
+        if (mSpeech != null && (busy || had)) mSpeech.onUserEdit();
+        return had;
     }
 
     /** 语音实时上屏：把识别中的文本作为 composing 写进输入框（带下划线，可被后续修正版整体替换）。 */
@@ -1708,6 +1819,20 @@ public class TrimeService extends InputMethodService {
 
     /** 语音定稿：把输入框里的 composing 转成正式文本（去掉下划线）。 */
     public void finishVoiceComposing() {
+        // ★★ 2026-10-30：**幂等保护** —— 没有待定稿的语音 composing 就直接返回。
+        //   根因：一次退格会走到两次 finishVoiceComposing()：
+        //     ① finishVoiceOnUserInput() 里直接调一次；
+        //     ② 紧接着 mSpeech.onUserEdit() → abortByUserTakeover(true) 又调一次
+        //        （它按 Speech.mLastVoiceText 判断，而那个字段此刻还没清空）。
+        //   在 vivo 等定制输入框上，第二次 finishComposingText() 会把**已经提交的文字
+        //   再提交一遍** —— 用户看到的就是「语音还没定稿时按退格，已经上屏的字又出现一次」。
+        //   语音 composing 是否还在，mVoiceComposing 是唯一权威来源（set/finish 都同步它），
+        //   为空就说明没有可定稿的东西，直接返回即可，同时天然消掉所有重复定稿路径。
+        if (mVoiceComposing == null || mVoiceComposing.isEmpty()) {
+            SpeechLog.i("finishVoiceComposing: SKIP (nothing pending)");
+            return;
+        }
+        SpeechLog.i("finishVoiceComposing: COMMIT " + mVoiceComposing.length() + " chars");
         InputConnection ic = getCurrentInputConnection();
         mVoiceComposing = "";
         if (ic != null) ic.finishComposingText();
@@ -2174,7 +2299,13 @@ public class TrimeService extends InputMethodService {
     }
 
     public int getWidth() {
-        if (Config.isSmallMode() || Config.isFloatMode())
+        // ★ 2026-11-04：float_mode 不再复用 small_mode 的窄宽度。
+        //   之前 floatMode 走 Config.getSmallModeWidth()（默认 0.8*maxWidth），悬浮态下
+        //   mCenterLayout 被压到 0.8 宽，但 40 键键盘的最小按键宽度会撑破容器 ⇒
+        //   键盘比 toolbar 宽（用户反馈"toolbar 缩小比较键盘更小"）。
+        //   悬浮键盘应基于满宽再整体等比缩放（RootInputView floatMode 分支 setScaleX/Y），
+        //   所以 floatMode 时返回 maxWidth，toolbar 与键盘等宽。
+        if (Config.isSmallMode())
             //if (Rime.getRimeOption("small_mode"))
             return Math.max(Math.min(Config.getSmallModeWidth(), (getMaxWidth())), (int) (getMaxWidth() * 0.2));
         return getMaxWidth();
@@ -2513,6 +2644,29 @@ public class TrimeService extends InputMethodService {
         String name = mClipboardImages.remove(i);
         JsonUtil.save(new File(Config.getDataDir(), "clipboard_images.json"), mClipboardImages);
         deleteSyncedFile(name);
+    }
+
+    /** ★★ 2026-10-31：只清空图片剪贴板历史（内存列表 + 磁盘文件），文字不动。
+     *  剪贴板面板「清空」按钮点击走这条 —— 用户能单独清掉图片而不动文字。 */
+    public void clearClipboardImages() {
+        if (mClipboardImages == null) loadClipboardImages();
+        int n = mClipboardImages.size();
+        if (n == 0) return;
+        for (String name : new ArrayList<>(mClipboardImages)) deleteSyncedFile(name);
+        mClipboardImages.clear();
+        JsonUtil.save(new File(Config.getDataDir(), "clipboard_images.json"), mClipboardImages);
+        Log.i(TAG, "clearClipboardImages: 清空 " + n + " 张图片历史");
+    }
+
+    /** ★★ 2026-10-31：清空整个剪贴板（文字 + 图片，含磁盘文件）。
+     *  「短语」收藏是另一个 tab，不动它，避免误删用户手动收藏。长按「清空」走这条。 */
+    public void clearAllClipboard() {
+        if (mClipboard != null && !mClipboard.isEmpty()) {
+            mClipboard.clear();
+            JsonUtil.save(new File(Config.getDataDir(), "clipboard.json"), mClipboard);
+        }
+        clearClipboardImages();
+        Log.i(TAG, "clearAllClipboard: 文字 + 图片已全部清空");
     }
 
     /**
