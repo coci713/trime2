@@ -25,6 +25,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.media.AudioAttributes;
 import android.media.SoundPool;
 import android.os.Bundle;
 import android.os.Handler;
@@ -59,7 +60,6 @@ import java.util.List;
 
 import static android.Manifest.permission.RECORD_AUDIO;
 import static android.content.Context.VIBRATOR_SERVICE;
-import static android.media.AudioManager.STREAM_MUSIC;
 
 /**
  * {@link RecognitionListener 語音輸入}
@@ -224,7 +224,17 @@ class Speech implements RecognitionListener, RecognizerListener {
         if(!list.isEmpty()){
             speech =  SpeechRecognizer.createSpeechRecognizer(context,list.values().iterator().next());
         }*/
-        mSoundPool = new SoundPool(4, STREAM_MUSIC, 0);
+        // ★ 2026-10-30：提示音改走「系统音效」流（USAGE_ASSISTANCE_SONIFICATION），
+        //   不再挂在 STREAM_MUSIC 上。
+        //   原因：语音期间会把媒体音量调到 0（见 DoubaoRecognizer.muteMediaForVoice），
+        //   提示音若还走 STREAM_MUSIC，就等于连「叮」一起静音 —— 用户全程听不到任何
+        //   开始/结束反馈，只能看界面。换到音效流后，媒体音乐照样被静音，但提示音还在。
+        mSoundPool = new SoundPool.Builder().setMaxStreams(4)
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build())
+                .build();
         mSoundCancel = mSoundPool.load(context, R.raw.speech_recognition_cancel, 1);
         mSoundError = mSoundPool.load(context, R.raw.speech_recognition_error, 1);
         mSoundStart = mSoundPool.load(context, R.raw.speech_recognition_start, 1);
@@ -759,8 +769,14 @@ class Speech implements RecognitionListener, RecognizerListener {
      * 剩下的必须留下 —— 所以先定稿，再静默收尾。
      */
     public void onUserEdit() {
-        if (!isBusy()) return;
-        SpeechLog.i("user edited input box: finish composing & abort session");
+        // ★★ 2026-10-30：**不再要求 isBusy()**。
+        //   根因：豆包 VAD 判定说完 ⇒ onEnd 立刻 setState(DONE) ⇒ isBusy() 变 false，
+        //   但服务端的最终结果还要 ~0.8s 才回来（日志：13.971 DONE → 14.775 result）。
+        //   用户在这段窗口里按退格，原来这里直接 return ⇒ mAborted 没置位 ⇒
+        //   迟到的 onResult 把整句重新写一遍 ⇒ 「末尾删除后整句重复上屏」。
+        //   现在无条件收尾：mAborted 置位后，迟到的 onPartial/onResult/onError 全被丢弃；
+        //   cancel() 也让引擎自己不再送最终结果（会话本就该结束了）。
+        SpeechLog.i("user edited input box: finish composing & abort session (busy=" + isBusy() + ")");
         abortByUserTakeover(true);
     }
 

@@ -23,11 +23,13 @@ import androidx.annotation.NonNull;
 
 import com.osfans.trime.Config;
 import com.osfans.trime.Key;
+import com.osfans.trime.KeyboardPrefs;
 import com.osfans.trime.TrimeService;
 import com.osfans.trime.theme.ThemeManager;
 
 import org.luaj.Globals;
 import org.luaj.LuaTable;
+import org.luaj.LuaValue;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -70,6 +72,15 @@ public class RowKeyboardView extends KeyboardView implements View.OnClickListene
     private final List<double[]> mGeoms = new ArrayList<>(); // 每键基准几何 {left,width,top,height}（未缩放 px）
     private OneHandHandle mOhSwitch;       // 空侧浮动把手：换手
 
+    // ═══════════════════════════════════════════════════════════════
+    // ★★ 横屏分体键盘（Gboard 式）：横屏时每行中间留一条中缝，左右两半各靠一边。
+    // 与单手模式正交：单手压到一侧、分体在中间挖空，两者可叠加（分体基准几何先缩，
+    // 再由 relayoutKeys 按单手比例二次缩放）。判据走 TrimeService.shouldSplitKeyboard()。
+    // ═══════════════════════════════════════════════════════════════
+    private boolean mSplit;
+    private double mGapPx;                 // 中缝宽度（px）
+    private double mSplitScale;            // 键宽缩放系数 = (mWidth - mGapPx) / mWidth
+
     public RowKeyboardView(@NonNull Context context, Globals globals) {
         super(context, globals);
         this.globals = globals;
@@ -101,10 +112,24 @@ public class RowKeyboardView extends KeyboardView implements View.OnClickListene
         return (int) mHeight;
     }
 
+    /** 构建时的横屏分体状态，供 setKeyboard 判断是否需因横竖屏切换而重建缓存视图。 */
+    @Override
+    public boolean isSplit() {
+        return mSplit;
+    }
+
     private void loadRows() {
         TrimeService mTrime = TrimeService.getInstance();
         mHeight = ThemeManager.getKeyboardHeight();
         mWidth = mTrime.getWidth();
+
+        // 横屏分体：决定要不要挖中缝，以及中缝宽与键宽缩放系数
+        // ★ 缝宽=0 视为「不分体」（与设置项文案「0=不分体」一致）
+        mSplit = TrimeService.shouldSplitKeyboard() && KeyboardPrefs.splitSpacePercent() > 0;
+        mGapPx = mSplit ? (double) dp((float) KeyboardPrefs.splitSpacePercent()) : 0.0;
+        // 夹取上限：ALWAYS 分体 + 大缝 + 窄屏时，缝可能接近甚至超过屏宽 ⇒ 键宽趋近 0/负数
+        if (mGapPx > mWidth * 0.6) mGapPx = mWidth * 0.6;
+        mSplitScale = mSplit ? (mWidth - mGapPx) / mWidth : 1.0;
 
         mLayout = globals.get("layout").opttable(null);
         mRows = globals.get("rows").checktable();
@@ -119,29 +144,64 @@ public class RowKeyboardView extends KeyboardView implements View.OnClickListene
         relayoutKeys();
     }
 
+    private static boolean isSpaceClick(LuaValue click) {
+        String c = click.optjstring("");
+        return "space".equals(c) || "space2".equals(c) || "space3".equals(c) || " ".equals(c);
+    }
+
     private void loadRow(LuaTable row) {
         double height = row.get("height").optdouble(mRowHeight);
         double width = row.get("width").optdouble(mKeyWidth);
         LuaTable keys = row.get("keys").checktable();
         int len = keys.length();
+        // 分体时：优先把「空格」键从中缝一分为二（左右拇指各一个空格，Gboard 式）；
+        // 找不到空格的行（字母行等）则在 len/2 处留普通中缝。
+        int spaceIdx = -1;
+        if (mSplit) {
+            for (int i = 0; i < len; i++) {
+                LuaValue k = keys.get(i + 1);
+                if (k.istable() && isSpaceClick(k.get("click"))) { spaceIdx = i; break; }
+            }
+        }
+        int mid = (mSplit && spaceIdx < 0 && len >= 2) ? len / 2 : -1;
+        // ★ 只有「真的插了中缝」的行才按 mSplitScale 收窄；单键行（len==1 且无空格）
+        //   不插缝，若也收窄会整行变窄、右侧留空。
+        double rowScale = (mSplit && (spaceIdx >= 0 || len >= 2)) ? mSplitScale : 1.0;
         mLeft = 0;
         for (int i = 0; i < len; i++) {
-            loadKey(keys.get(i + 1).checktable(), width, height);
+            LuaTable key = keys.get(i + 1).checktable();
+            if (mSplit && i == spaceIdx) {
+                // 空格一分为二：左半空格 → 中缝 → 右半空格
+                double sw = key.get("width").optdouble(width) / 2.0;
+                loadKeyPct(key, sw, height, rowScale);   // 左半空格
+                mLeft += mGapPx;                         // 中缝
+                loadKeyPct(key, sw, height, rowScale);   // 右半空格
+                continue;
+            }
+            if (i == mid) mLeft += mGapPx;     // 普通中缝：只推左边界，不建视图
+            loadKey(key, width, height, rowScale);
         }
         mTop += mHeight * height / 100;
     }
 
-    private void loadKey(LuaTable key, double width, double height) {
-        // 基准几何一律按**整屏宽**算（与原生行为一致），单手缩放只在 relayoutKeys 里做
-        width = (mWidth * key.get("width").optdouble(width) / 100);
-        height = (mHeight * key.get("height").optdouble(height) / 100);
+    private void loadKey(LuaTable key, double width, double height, double scale) {
+        // width 是本行默认键宽（兜底）；键自己写了 width 就用它。
+        loadKeyPct(key, key.get("width").optdouble(width), height, scale);
+    }
+
+    /** 用显式百分比宽度构建一个键（分体把空格一分为二时用，强制半宽，不走 key 自带 width）。 */
+    private void loadKeyPct(LuaTable key, double widthPct, double height, double scale) {
+        // 基准几何一律按**整屏宽**算（与原生行为一致），单手缩放只在 relayoutKeys 里做。
+        // 分体时先把键宽按 scale 收窄（只有插了中缝的行才传 mSplitScale），中缝由 loadRow 空出来。
+        double w = (mWidth * widthPct / 100) * scale;
+        double h = (mHeight * key.get("height").optdouble(height) / 100);
         KeyView keyView = new KeyView(getContext(), new Key(key));
 
-        mGeoms.add(new double[]{mLeft, width, mTop, height});
-        FrameLayout.LayoutParams layoutParams = new FrameLayout.LayoutParams((int) width, (int) height, Gravity.TOP | Gravity.LEFT);
+        mGeoms.add(new double[]{mLeft, w, mTop, h});
+        FrameLayout.LayoutParams layoutParams = new FrameLayout.LayoutParams((int) w, (int) h, Gravity.TOP | Gravity.LEFT);
         layoutParams.leftMargin = (int) mLeft;
         layoutParams.topMargin = (int) mTop;
-        mLeft += width;
+        mLeft += w;
         addView(keyView, layoutParams);
     }
 

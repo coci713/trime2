@@ -220,6 +220,26 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
         sGateHandler.removeCallbacks(sEngineRelease);
     }
 
+    /**
+     * 实例代际计数。每 new 一个 Rime 就 +1。
+     *
+     * <p>⚠️ 2026-11-01 修复「切到别的输入法再切回来就打不了字，只有重新部署才好」：
+     * IME 服务被销毁 ≠ 进程退出。用户切走时 Android 会 destroy 本服务（进程仍在），
+     * 切回来时重建服务、重建 Rime 实例。而 {@link #sEngineDownUntil} 是 <b>static</b>，
+     * 会被上一代实例的 {@code nativeFinalize()} 写成「24 小时后」并残留下来 ⇒
+     * 新引擎其实已经起来了，{@link #isEngineAvailable()} 却一直返回 false，
+     * 所有 JNI（含 processKey）被 {@link #withRimeContext} 短路 ⇒ 按键完全无反应。
+     * 「重新部署」之所以能救，是因为 {@code deploy()} 走 {@code dispatcher.post()} 绕过了这个检查，
+     * 部署完成后 librime 的 deploy success 消息会把窗口清零。
+     *
+     * <p>修法：① 新实例 {@code nativeStartup()} 时无条件清掉上一代留下的窗口；
+     * ② {@code nativeFinalize()} 只在「自己仍是最新一代」时才设窗口，避免旧实例晚到的销毁
+     * 把新一代实例的引擎又关掉。
+     */
+    private static final java.util.concurrent.atomic.AtomicInteger sGeneration =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private final int mGeneration = sGeneration.incrementAndGet();
+
     public Rime(Runnable runnable) {
         if (lifecycleImpl.getCurrentState() != RimeLifecycle.State.STOPPED) {
             throw new IllegalStateException("Rime has already been created!");
@@ -229,6 +249,18 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
             @Override
             public void nativeStartup() {
                 Log.w("rime", "nativeStartup: " );
+                // ★★ 2026-11-01：新引擎已起来 ⇒ 上一代实例 finalize 留下的「不可用窗口」必须作废，
+                //   否则本进程内所有 JNI 都会被 isEngineAvailable() 挡掉（切输入法后打不了字的根因）。
+                //   顺带撤掉上一代可能还挂着的「安静期后放开窗口」延时任务，免得它把
+                //   本代刚开始的部署窗口（180s）提前清掉。
+                cancelEngineRelease();
+                exitEngineDownWindow();
+                // 静态的输入状态同样是跨实例残留：上一代若在销毁途中没走完 onFinishInput，
+                // isComposing 会停在 true，新实例一上来就「以为自己在打字」。
+                isComposing = false;
+                hasMenu = false;
+                paging = false;
+                engineLog("startup gen=" + mGeneration + " (cleared engine-down window)");
                 // ⚠️ 这里千万别调任何 JNI：startRime() 内部的 start_maintenance 是异步的，
                 //    首次安装/配置变更时它正在重写词库，此时创建 session 会崩（10-26 13:39 实测）。
                 startRime(false);
@@ -239,11 +271,37 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
             @Override
             public void nativeFinalize() {
                 Log.w("rime", "nativeFinalize: " );
-                // 引擎即将销毁：此后一律不允许再碰 JNI（进程通常也快死了）
-                enterEngineDownWindow(24L * 3600 * 1000);
+                // 引擎即将销毁：此后一律不允许再碰 JNI（进程可能马上死，也防销毁途中被调用）。
+                // 但只在「自己仍是最新一代」时才设 —— 若已经有更新的实例启动过，这个窗口
+                // 会把新一代的引擎一起关掉（切走→切回的异步销毁顺序）。
+                if (mGeneration == sGeneration.get()) {
+                    enterEngineDownWindow(24L * 3600 * 1000);
+                    engineLog("finalize gen=" + mGeneration + " (engine-down 24h)");
+                } else {
+                    engineLog("finalize gen=" + mGeneration + " (stale, gen now "
+                            + sGeneration.get() + ", window untouched)");
+                }
                 exitRime();
             }
         });
+    }
+
+    /** 引擎生命周期落盘日志（vivo 会吞第三方 logcat，只能写文件）。超 200KB 自动清空。 */
+    private static void engineLog(String msg) {
+        try {
+            java.io.File dir = LuaApplication.getInstance().getExternalFilesDir(null);
+            if (dir == null) return;
+            java.io.File f = new java.io.File(dir, "rime_engine.log");
+            if (f.length() > 200 * 1024) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+            java.io.FileWriter w = new java.io.FileWriter(f, true);
+            w.write(new java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+                    .format(new java.util.Date()) + " " + msg + "\n");
+            w.close();
+        } catch (Throwable ignored) {
+        }
     }
 
     // Helper method to run code on the Rime dispatcher (Simulating withContext)
@@ -782,6 +840,10 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
     public void finalize() {
         if (lifecycleImpl.getCurrentState() != RimeLifecycle.State.READY) {
             //Timber.w("Skip stopping rime: not at ready state!");
+            // ★ 2026-11-01：状态不是 READY 也要摘掉监听。旧服务的 handler 若残留在
+            //   static 的 rimeMessageHandlers 里，新实例的每条消息都会被它再处理一遍，
+            //   而它持有的 mRootInputView 早已随服务销毁 —— 轻则重复刷新，重则 NPE。
+            unregisterRimeMessageHandler(mMessageHandler);
             return;
         }
         lifecycleImpl.emitState(RimeLifecycle.State.STOPPING);

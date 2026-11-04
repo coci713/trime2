@@ -80,6 +80,16 @@ public final class ClipSyncManager {
 
     private static volatile ClipSyncManager sInstance;
 
+    /**
+     * ★★ 2026-10-31：**手动推送的结果**，给 Lua 面板读取（{@link #takePushResult()}）。
+     *
+     * <p>为什么要这条通道：这台 vivo 上 Toast 在键盘弹起时根本不显示（实测 90 次推送，
+     * {@code toast()} 每次都执行、落盘日志都有，用户却一个都没看见）⇒ 光靠 Toast 用户
+     * 完全没有反馈，分不清「推成功了」「被覆盖了」「根本没推」。所以结果同时存到这里，
+     * 由 clip.lua 轮询取走、显示在面板顶部的状态条上 —— 那条一定看得见。
+     */
+    private static volatile String sLastPushResult = "";
+
     private final OkHttpClient client;
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -644,19 +654,152 @@ public final class ClipSyncManager {
     // ══════════════════════════════════════════════════════════════════
 
     private void push(String text) {
+        push(text, false);
+    }
+
+    /**
+     * ★★ 2026-10-31 新增：在主线程弹一条提示。
+     *
+     * <p>为什么放在 Java 侧：手动右滑原来由 Lua 无条件弹「已推送到电脑」——它调完
+     * {@code forcePush()} 立刻弹，**根本不知道 Java 那边推没推成功**（可能被防循环
+     * 判重跳过、可能 HTTP 失败、可能超长跳过），于是出现「手机说已同步、电脑端啥也没有」。
+     * 现在改由这里在**拿到 HTTP 200 并回查过服务器 hash** 之后再说话，提示才可信。
+     *
+     * <p>推送都在 {@code io} 单线程上跑，Toast 必须在主线程 ⇒ 走 TrimeService.sendMsg
+     * （内部 mHandler.post，线程安全）；拿不到服务实例时退回 Handler.post。
+     */
+    private void toast(final String msg) {
+        dbg("toast: " + msg);
+        sLastPushResult = msg;
+        try {
+            TrimeService svc = TrimeService.getInstance();
+            if (svc != null) {
+                svc.sendMsg(msg);
+                return;
+            }
+        } catch (Throwable ignored) {
+            // 落到下面的 Handler 分支
+        }
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                android.widget.Toast.makeText(appContext, msg, android.widget.Toast.LENGTH_SHORT).show());
+    }
+
+    /**
+     * 落盘调试日志（{@code Android/data/com.nirenr.trime/files/toast_debug.txt}）。
+     *
+     * <p>为什么要落盘：这台 vivo 的 {@code persist.sys.log.ctrl=no}，第三方 logcat 全被吞，
+     * {@code adb logcat} 抓不到本应用任何一行。排查「提示到底有没有发」只能写文件。
+     * 只记录手动推送这条链路，量很小，不影响性能。
+     */
+    /**
+     * ★★ 2026-10-31：取走「最近一次手动推送的结果」给 Lua 面板显示（取一次就清空）。
+     *
+     * <p>配合 {@link #sLastPushResult}：clip.lua 推完右滑后每 250ms 调一次，拿到非空字符串
+     * 就显示在面板顶部状态条上。没结果返回空串（Lua 侧判空继续等）。
+     */
+    public static String takePushResult() {
+        String r = sLastPushResult;
+        if (r == null || r.isEmpty()) return "";
+        sLastPushResult = "";
+        return r;
+    }
+
+    private void dbg(String msg) {
+        try {
+            java.io.File f = new java.io.File(appContext.getExternalFilesDir(null), "toast_debug.txt");
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(f, true);
+            try {
+                String ts = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                        .format(new java.util.Date());
+                fos.write((ts + " " + msg + "\n").getBytes("UTF-8"));
+            } finally {
+                fos.close();
+            }
+        } catch (Throwable ignored) {
+            // 调试日志失败绝不影响主流程
+        }
+    }
+
+    /**
+     * 回查服务器当前 profile 的 hash（手动推送后的校验用）。
+     *
+     * <p>为什么需要：单槽位服务器上「我 PUT 成功」不等于「服务器现在就是我这条」——
+     * 如果用户紧接着又推了下一条，服务器早被覆盖了。只有回查 hash 才能说准话。
+     *
+     * @return 服务器 hash；失败返回 null
+     */
+    private String remoteHash(String base) {
+        try {
+            Request req = new Request.Builder()
+                    .url(base + "/SyncClipboard.json")
+                    .header("Authorization", auth())
+                    .get()
+                    .build();
+            try (Response resp = client.newCall(req).execute()) {
+                if (!resp.isSuccessful()) return null;
+                JSONObject o = new JSONObject(resp.body().string());
+                String h = o.optString("hash", "");
+                return h.isEmpty() ? null : h;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "remoteHash: " + e);
+            return null;
+        }
+    }
+
+    /**
+     * ★★ 2026-10-31 新增：**手动强制推送**（用户在剪贴板面板右滑某一条）。
+     *
+     * <p>为什么需要：原来的 {@link #push(String)} 会拿 hash 跟 {@code lastRemoteHash} /
+     * {@code lastPushedHash} 比对来防循环。但用户手动右滑推送时，最常推的就是「刚从电脑
+     * 同步过来的那条」—— 它的 hash 正好命中 {@code lastRemoteHash} ⇒ 被静默跳过，
+     * 而 Lua 侧（clip.lua 的 pushText）调完就弹「已推送到电脑」，于是表现成
+     * 「手机说同步了、电脑端啥也没有，而且只能同步一次」。
+     *
+     * <p>手动操作是用户的明确意图，不该被防循环拦 ⇒ force=true 时跳过判重照推，
+     * 推成功仍然更新 {@code lastPushedHash}，不影响后续自动同步的去重。
+     */
+    public static void forcePush(String text) {
+        ClipSyncManager m = sInstance;
+        if (m == null || !KeyboardPrefs.clipSyncEnabled()) return;
+        if (text == null || text.isEmpty()) return;
+        m.io.execute(() -> m.push(text, true));
+    }
+
+    private void push(String text, boolean force) {
         final String base = baseUrl();
-        if (base.isEmpty()) return;
+        dbg("push: force=" + force + " len=" + (text == null ? -1 : text.length()) + " base=" + (base.isEmpty() ? "EMPTY" : "ok"));
+        if (base.isEmpty()) {
+            if (force) toast("同步地址未配置");
+            return;
+        }
         try {
             String hash = sha256(text);
-            if (hash == null) return;
-            // 防循环：这是服务器刚推下来的 / 我刚推上去的
-            if (hash.equals(lastRemoteHash) || hash.equals(lastPushedHash)) {
+            if (hash == null) {
+                if (force) toast("推送失败：算 hash 出错");
+                return;
+            }
+            // 防循环：这是服务器刚推下来的 / 我刚推上去的（手动强制推送时跳过这道判断）
+            if (!force && (hash.equals(lastRemoteHash) || hash.equals(lastPushedHash))) {
                 Log.d(TAG, "push: hash 命中，跳过（防循环）");
                 return;
             }
             if (text.length() > MAX_INLINE) {
                 Log.w(TAG, "push: 文本 " + text.length() + " 字节超过内联上限，本期跳过");
+                if (force) toast("推送失败：文本过长");
                 return;
+            }
+            // ★★ 2026-10-31：手动推送前先看服务器上是不是**已经是这一条**。
+            //   是的话 PUT 过去也没用：服务器 syncedAt 会变，但电脑端 DownloadService 是拿
+            //   hash 跟「上次下载过的 hash」比，相同就跳过 ⇒ 电脑端一点动静都没有。
+            //   用户看到的现象就是「这一条怎么都推不过去」。与其让他反复试，不如直接说清。
+            if (force) {
+                String before = remoteHash(base);
+                if (before != null && before.equalsIgnoreCase(hash)) {
+                    dbg("push: 服务器已是这条，跳过 PUT");
+                    toast("电脑端已是这条内容");
+                    return;
+                }
             }
             JSONObject o = new JSONObject();
             o.put("type", "Text");
@@ -669,15 +812,26 @@ public final class ClipSyncManager {
                     .put(RequestBody.create(JSON, o.toString()))
                     .build();
             try (Response resp = client.newCall(req).execute()) {
+                dbg("push: PUT http=" + resp.code() + " force=" + force);
                 if (resp.isSuccessful()) {
                     lastPushedHash = hash;
                     Log.i(TAG, "push: ok，len=" + text.length());
+                    if (force) {
+                        // 手动推送：回查服务器，确认现在确实是这一条再报成功
+                        String rh = remoteHash(base);
+                        dbg("push: 回查 rh=" + rh + " 期望=" + hash);
+                        if (rh == null) toast("已推送（未能校验）");
+                        else if (rh.equalsIgnoreCase(hash)) toast("已推送到电脑");
+                        else toast("推送被覆盖：服务器已是别的条目");
+                    }
                 } else {
                     Log.w(TAG, "push: HTTP " + resp.code());
+                    if (force) toast("推送失败：HTTP " + resp.code());
                 }
             }
         } catch (Exception e) {
             Log.w(TAG, "push: " + e);
+            if (force) toast("推送失败：" + e.getClass().getSimpleName());
         }
     }
 
@@ -694,14 +848,30 @@ public final class ClipSyncManager {
         m.io.execute(() -> m.pushImage(uri, mime));
     }
 
+    /** ★ 2026-10-31：手动强制推送图片（剪贴板面板右滑缩略图）。理由同 {@link #forcePush}。 */
+    public static void forcePushImage(Uri uri, String mime) {
+        ClipSyncManager m = sInstance;
+        if (m == null || !KeyboardPrefs.clipSyncEnabled()) return;
+        if (uri == null) return;
+        m.io.execute(() -> m.pushImage(uri, mime, true));
+    }
+
     private void pushImage(Uri uri, String mime) {
+        pushImage(uri, mime, false);
+    }
+
+    private void pushImage(Uri uri, String mime, boolean force) {
         final String base = baseUrl();
-        if (base.isEmpty()) return;
+        if (base.isEmpty()) {
+            if (force) toast("同步地址未配置");
+            return;
+        }
         try {
             byte[] data;
             try (InputStream is = appContext.getContentResolver().openInputStream(uri)) {
                 if (is == null) {
                     Log.w(TAG, "pushImage: 打不开 " + uri);
+                    if (force) toast("推送失败：读不到图片");
                     return;
                 }
                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
@@ -710,17 +880,22 @@ public final class ClipSyncManager {
                 while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
                 data = bos.toByteArray();
             }
-            if (data.length == 0) return;
+            if (data.length == 0) {
+                if (force) toast("推送失败：图片为空");
+                return;
+            }
             if (data.length > MAX_FILE_BYTES) {
                 Log.w(TAG, "pushImage: " + data.length + " 字节超限，跳过");
+                if (force) toast("推送失败：图片超过 10MB");
                 return;
             }
             // 防循环（关键）：按**字节内容**判重。服务器刚推下来的同一张图，
             // 经 setPrimaryClip → 监听器 → 这里，内容 hash 必然命中 ⇒ 不推回去。
             // ⚠️ 判重必须在落盘之前：命中就跳过时不该白写一份文件。
+            // 2026-10-31：手动强制推送（force=true）时跳过这两道判重。
             String contentHash = sha256Bytes(data);
             if (contentHash == null) return;
-            if (contentHash.equals(lastRemoteContentHash)) {
+            if (!force && contentHash.equals(lastRemoteContentHash)) {
                 Log.d(TAG, "pushImage: 内容 hash 命中，跳过（防循环）");
                 return;
             }
@@ -729,7 +904,7 @@ public final class ClipSyncManager {
             String hash = sha256(fileName + "|" + contentHash.toUpperCase(java.util.Locale.US));
             if (hash == null) return;
             // 防循环：这是服务器刚推下来的 / 我刚推上去的
-            if (hash.equals(lastRemoteHash) || hash.equals(lastPushedHash)) {
+            if (!force && (hash.equals(lastRemoteHash) || hash.equals(lastPushedHash))) {
                 Log.d(TAG, "pushImage: hash 命中，跳过（防循环）");
                 return;
             }
@@ -738,6 +913,7 @@ public final class ClipSyncManager {
             File dir = new File(appContext.getExternalFilesDir(null), SYNC_DIR);
             if (!dir.exists() && !dir.mkdirs()) {
                 Log.w(TAG, "pushImage: 建目录失败 " + dir);
+                if (force) toast("推送失败：建目录失败");
                 return;
             }
             File local = new File(dir, fileName);
@@ -756,6 +932,7 @@ public final class ClipSyncManager {
             try (Response resp = client.newCall(up).execute()) {
                 if (!resp.isSuccessful()) {
                     Log.w(TAG, "pushImage: 上传正文 HTTP " + resp.code());
+                    if (force) toast("推送失败：上传图片 HTTP " + resp.code());
                     return;
                 }
             }
@@ -783,12 +960,21 @@ public final class ClipSyncManager {
                         TrimeService svc = TrimeService.getInstance();
                         if (svc != null) svc.addClipboardImage(fileName);
                     });
+                    if (force) {
+                        // 手动推送：回查服务器，确认现在确实是这张图再报成功
+                        String rh = remoteHash(base);
+                        if (rh == null) toast("已推送（未能校验）");
+                        else if (rh.equalsIgnoreCase(hash)) toast("已推送到电脑");
+                        else toast("推送被覆盖：服务器已是别的条目");
+                    }
                 } else {
                     Log.w(TAG, "pushImage: 推送 profile HTTP " + resp.code());
+                    if (force) toast("推送失败：HTTP " + resp.code());
                 }
             }
         } catch (Exception e) {
             Log.w(TAG, "pushImage: " + e);
+            if (force) toast("推送失败：" + e.getClass().getSimpleName());
         }
     }
 

@@ -297,4 +297,13 @@ public class KeyboardView extends FrameLayout {
     public void setKeySwipe(boolean b){
         keySwipe = b;
     }
+
+    /**
+     * ★ 2026-11-01 横屏分体键盘：本视图构建时的分体状态。
+     * 仅 RowKeyboardView / FlexboxKeyboardView 会重写为真实的 mSplit，
+     * 基类默认 false。setKeyboard 用它判断缓存视图的分体与当前需求是否一致。
+     */
+    public boolean isSplit() {
+        return false;
+    }
 }

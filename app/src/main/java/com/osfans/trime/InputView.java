@@ -179,6 +179,15 @@ public class InputView extends FrameLayout implements ResourceFinder {
     }
 
     private String mCurrentSchemaId;
+
+    /**
+     * ★ 2026-11-01 本地定制：当前键盘的 id（就是 {@code select = "editor"} 里的那个原始 id）。
+     * <p>给 {@code TrimeService.toggleKeyboard()} 用 —— 再点一次同一个键盘键要能回默认键盘。
+     */
+    public String getCurrentKeyboardId() {
+        return mCurrentSchemaId;
+    }
+
     // 2. 视图缓存：SchemaId -> KeyboardView 实例
     // ★★ 2026-10-25 本地定制：**改成 static**。
     //   原来它是实例字段，而切换配色时 RootInputView.setStyle() 会把整棵视图树
@@ -254,6 +263,18 @@ public class InputView extends FrameLayout implements ResourceFinder {
         mSymbolsViewCache.clear();
     }
 
+    /**
+     * ★ 2026-11-02：横屏旋转后「符号/表情面板列数、间距错乱（表情从 5 列变更多）、
+     * 重启输入法才正常」的根因 —— SymbolsKeyboardView 缓存在**静态** mSymbolsViewCache，
+     * 旋转时没有失效，仍按竖屏宽度算出的列数复用。
+     * <p>旋转时清掉它，随后 setTheme → setStyle → prewarmSymbolsView 会按新宽度重建。
+     * <p>只清符号面板缓存、不动 mViewCache：主键盘/数字键盘在旋转时会正常重排
+     * （用户也确认「有些又不会变化」），无需牺牲它们的缓存。
+     */
+    public static void clearSymbolsViewCache() {
+        mSymbolsViewCache.clear();
+    }
+
     public void setKeyboard(String id) {
         Log.w("TAG", "setKeyboard:s " + id);
         if (".last".equals(id)) {
@@ -276,6 +297,19 @@ public class InputView extends FrameLayout implements ResourceFinder {
         KeyboardView cachedView = mViewCache.get(id);
         ThemeManager.setActiveKeyboard(
                 cachedView != null ? realKeyboardId(id, cachedView) : id);
+        // ★ 2026-11-01 横屏分体：横竖屏切换会改变 shouldSplitKeyboard() 的判定。
+        //   静态缓存不会因旋转而失效，若直接复用旧视图，分体状态仍是构建时的旧值
+        //   （比如竖屏建的视图 mSplit=false，转到横屏也不会挖中缝）→ 用户看到「没效果」。
+        //   所以这里先比对：缓存视图的分体状态与当前需求不一致，就把它（含所有别名键）
+        //   从缓存里摘除，令下方走「重建」分支，用新分体状态重新布局。
+        boolean wantSplit = TrimeService.shouldSplitKeyboard();
+        if (cachedView != null && cachedView.isSplit() != wantSplit) {
+            final KeyboardView drop = cachedView;
+            mViewCache.entrySet().removeIf(e -> e.getValue() == drop);
+            cachedView = null;
+            android.util.Log.w("TAG", "setKeyboard: split state changed (want="
+                    + wantSplit + "), dropping cached view for " + id);
+        }
         // 获取或创建 KeyboardView
         KeyboardView targetView = mViewCache.get(id);
         if (targetView == null) {

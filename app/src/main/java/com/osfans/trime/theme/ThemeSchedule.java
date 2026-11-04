@@ -208,6 +208,12 @@ public final class ThemeSchedule {
         if (!isEnabled()) return;
         String slot = slotNow();
         if (slot == null) return;
+        // ★★ 2026-11-01 修复：**同一时段已经应用过就不再覆盖**。
+        //   以前这里无条件把定时配置写进偏好，导致「手动切到小鹤 → 进程被杀/重启
+        //   → onCreate 又写回 Q40」。用户原话：「本来用的是小鹤，但是又会换到 Q40」。
+        //   P_APPLIED 是持久化的，进程重启后仍在；它等于当前时段 ⇒ 说明这个时段
+        //   早就应用过了，之后用户手动换的主题/配色应当保留，等跨到下一个切换点再接管。
+        if (slot.equals(Function.loadString(ctx(), P_APPLIED, ""))) return;
         String theme = getTheme(slot);
         String style = getStyle(slot);
         if (TextUtils.isEmpty(theme) || TextUtils.isEmpty(style)) return;
@@ -230,12 +236,14 @@ public final class ThemeSchedule {
         String theme = getTheme(slot);
         String style = getStyle(slot);
         if (TextUtils.isEmpty(theme) || TextUtils.isEmpty(style)) return false;
-        // 三重判据：时段没变 **且** 当前主题/配色已经就是目标 ⇒ 什么都不用做。
-        // 只看 P_APPLIED 会漏掉「用户在主题对话框里手动改成了别的」这种情况，
-        // 加上主题/配色比对后，下次弹键盘会自动纠回定时该用的那套。
-        if (!force && slot.equals(Function.loadString(ctx(), P_APPLIED, ""))
-                && theme.equals(Config.getTheme())
-                && style.equals(Config.getStyle())) {
+        // ★★ 2026-11-01 修复：判据从「三重」简化为「只看时段」。
+        //   以前还要比「当前主题 == 定时配置的主题」，本意是把手动改过的纠回来，
+        //   实际效果是**每次弹键盘都把用户手选的主题抢走**：
+        //   用户切到小鹤，一收键盘再打字，onStartInputView 立刻 setTheme(Q40)。
+        //   现在定时只在**跨过切换点**（slot 变化）时接管，同一时段内手动改的说了算。
+        //   改定时配置本身仍然生效：setTheme(slot)/setStyle(slot) 会把 P_APPLIED 清空，
+        //   下一次检查发现 slot 不匹配就会重新应用。
+        if (!force && slot.equals(Function.loadString(ctx(), P_APPLIED, ""))) {
             return false;
         }
         boolean themeChanged = !theme.equals(Config.getTheme());

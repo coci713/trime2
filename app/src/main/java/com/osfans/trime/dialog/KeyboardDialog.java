@@ -68,15 +68,107 @@ public class KeyboardDialog implements ResourceFinder {
     /**
      * 内部辅助类：用于绑定样式ID和解析出的显示名称
      */
-    private static class KeyboardItem {
-        String id;
-        String displayName;
+    public static class KeyboardItem {
+        public final String id;
+        public final String displayName;
 
         KeyboardItem(String id, String displayName) {
             this.id = id;
             this.displayName = displayName;
         }
     }
+
+    // ==================== ★ 2026-11-03 Compose 子页面复用接口 ====================
+    // loadItems 需要 ResourceFinder；实例方法 findResource/findFile 不依赖实例状态，
+    // 抽一个静态 finder 供静态方法用。
+
+    private static final ResourceFinder S_FINDER = new ResourceFinder() {
+        @Override
+        public InputStream findResource(String name) {
+            return findResourceStatic(name);
+        }
+
+        @Override
+        public String findFile(String filename) {
+            return findFileStatic(filename);
+        }
+    };
+
+    private static InputStream findResourceStatic(String name) {
+        if (TextUtils.isEmpty(name)) return null;
+        try {
+            if (new File(name).exists()) return new FileInputStream(name);
+        } catch (Exception e) {
+            if (BuildConfig.DEBUG) e.printStackTrace();
+        }
+        try {
+            return new FileInputStream(new File(Config.getKeyboardDir(), name));
+        } catch (Exception e) {
+            if (BuildConfig.DEBUG) e.printStackTrace();
+        }
+        return null;
+    }
+
+    private static String findFileStatic(String filename) {
+        if (TextUtils.isEmpty(filename)) return null;
+        if (filename.startsWith("/")) return filename;
+        return new File(Config.getKeyboardDir(), filename).getAbsolutePath();
+    }
+
+    public static boolean isReady() {
+        return !Rime.getCurrentRimeSchema().equals(".default");
+    }
+
+    /** 加载并排序全部键盘（id + 显示名），首位固定为「自动匹配」。 */
+    public static List<KeyboardItem> loadItems() {
+        String[] rawKeyboardIds = Config.getKeyboards();
+        Globals luaGlobals = JsePlatform.standardGlobals();
+        luaGlobals.finder = S_FINDER;
+        List<KeyboardItem> items = new ArrayList<>();
+        for (String id : rawKeyboardIds) {
+            id = id.replace(".lua", "");
+            String displayName = getKeyboardNameFromLuaStatic(luaGlobals, id);
+            if (TextUtils.isEmpty(displayName)) continue;
+            items.add(new KeyboardItem(id, displayName));
+        }
+        Collections.sort(items, (s1, s2) -> {
+            int c = new OptionsDialog.LocaleComparator().compare(s1.displayName, s2.displayName);
+            return c != 0 ? c : new OptionsDialog.LocaleComparator().compare(s1.id, s2.id);
+        });
+        items.add(0, new KeyboardItem("", "自动匹配"));
+        return items;
+    }
+
+    public static String getSelected() {
+        return Config.getKeyboard();
+    }
+
+    public static void apply(String id) {
+        Config.setKeyboard(id);
+        TrimeService trime = TrimeService.getInstance();
+        if (trime != null) trime.setKeyboard(id);
+    }
+
+    private static String getKeyboardNameFromLuaStatic(Globals globals, String keyboardId) {
+        LuaTable env = new LuaTable();
+        LuaTable mt = new LuaTable();
+        mt.set("__index", globals);
+        env.setmetatable(mt);
+        try {
+            String path = Config.getKeyboardPath(keyboardId);
+            LuaValue chunk = globals.loadfilex(path, env);
+            if (chunk.isfunction()) {
+                chunk.call();
+                LuaValue nameValue = env.get("name");
+                if (!env.get("lock").toboolean()) return null;
+                if (nameValue.isstring()) return nameValue.tojstring();
+            }
+        } catch (Exception e) {
+            return keyboardId + " (" + e + ")";
+        }
+        return keyboardId;
+    }
+    // ==================== ★ Compose 复用接口结束 ====================
 
     public KeyboardDialog(Context context) {
         AlertDialog.Builder builder =

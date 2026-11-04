@@ -471,6 +471,9 @@ public class DoubaoRecognizer implements Recognizer {
     //   为什么用 EXCLUSIVE 而不是 MAY_DUCK：duck 只是把音乐调小，外放依然在响、
     //   依然会被麦克风收到；而且 EXCLUSIVE 的接收方语义仍是「短暂失去、结束后恢复」，
     //   不是永久抢占。
+    //
+    // ★★ 2026-10-30：**戴耳机时完全不抢焦点**。EXCLUSIVE 会让音乐暂停，
+    //   而耳机场景既没有回声问题、用户也通常正在听东西，没必要打断。
 
     /** API 26+ 的 AudioFocusRequest；低版本不用它（存 null，靠 {@link #mFocusModern} 区分）。 */
     private Object mFocusRequest;
@@ -491,6 +494,15 @@ public class DoubaoRecognizer implements Recognizer {
             android.media.AudioManager am = (android.media.AudioManager)
                     mService.getSystemService(android.content.Context.AUDIO_SERVICE);
             if (am == null) return;
+            // ★★ 2026-10-30：戴耳机时不抢焦点。
+            //   EXCLUSIVE 焦点会让正在放歌的 App 收到 LOSS_TRANSIENT 而暂停 ——
+            //   只「不静音」是没用的，音乐照样会断。耳机不会把声音回灌进麦克风，
+            //   也就不需要别人「让一让」，让音乐一直播着就行。
+            //   （例外：蓝牙耳机若被系统切到 SCO 通话模式，音乐暂停是系统行为，不归这里管。）
+            if (isHeadsetConnected(am)) {
+                SpeechLog.i("audio focus skipped: headset connected");
+                return;
+            }
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 android.media.AudioFocusRequest req = new android.media.AudioFocusRequest.Builder(
                         android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
@@ -539,11 +551,15 @@ public class DoubaoRecognizer implements Recognizer {
         }
     }
 
-    // ---------------- 语音期间静音媒体音量（豆包同款） ----------------
+    // ---------------- 语音期间静音媒体音量（豆包同款，耳机除外） ----------------
     //
     // ★★ 2026-10-29：用户观察到豆包语音时是把音量调到 0。音频焦点只能「请求」——
     //   碰到不理会 LOSS_TRANSIENT 的播放器就没辙（实测本机：result=1 granted，
     //   但视频声音照旧）。豆包的做法更直接：把 STREAM_MUSIC 调到 0，说完还原。
+    //
+    // ★★ 2026-10-30：**只在扬声器外放时静音，戴耳机就不动音量**。
+    //   STREAM_MUSIC 是全局媒体音量，跟声音从哪个设备出来无关，所以以前戴耳机
+    //   听歌时一按语音音乐也会断。耳机不会把声音回灌进麦克风，没必要静音。
     //
     //   ⚠️ 唯一风险：进程被杀会来不及还原，用户会觉得「手机没声音了」。
     //   所以原音量**持久化到偏好**，IME 每次启动先检查有没有残留
@@ -559,6 +575,14 @@ public class DoubaoRecognizer implements Recognizer {
             android.media.AudioManager am = (android.media.AudioManager)
                     mService.getSystemService(android.content.Context.AUDIO_SERVICE);
             if (am == null) return;
+            // ★★ 2026-10-30：戴着耳机就不静音。
+            //   静音的目的是「别让外放的声音回灌进麦克风」，耳机根本没这问题；
+            //   而且用户戴耳机多半在听歌/听播客，一按语音就静音等于音乐突然断掉。
+            //   这种情况下只保留上面那次音频焦点请求（让播放器自己暂停），不动音量。
+            if (isHeadsetConnected(am)) {
+                SpeechLog.i("media volume kept: headset connected");
+                return;
+            }
             int cur = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
             if (cur <= 0) return;            // 本来就是静音，不用管
             mSavedMusicVolume = cur;
@@ -569,6 +593,45 @@ public class DoubaoRecognizer implements Recognizer {
         } catch (Throwable t) {
             mSavedMusicVolume = -1;
             SpeechLog.e("muteMediaForVoice: " + t);
+        }
+    }
+
+    /**
+     * 当前是否挂着耳机类输出设备（有线 / 蓝牙 / USB / BLE / 助听器）。
+     * <p>注意内置扬声器也始终出现在 getDevices 列表里，所以只能「认出耳机类型」，
+     * 不能靠「设备数 > 1」判断。
+     */
+    private static boolean isHeadsetConnected(android.media.AudioManager am) {
+        if (am == null) return false;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 23) {
+                for (android.media.AudioDeviceInfo d
+                        : am.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)) {
+                    if (isHeadsetType(d.getType())) return true;
+                }
+            } else {
+                // API 21/22 没有 getDevices，用已废弃但当时唯一的办法
+                return am.isWiredHeadsetOn() || am.isBluetoothA2dpOn();
+            }
+        } catch (Throwable ignore) {
+        }
+        return false;
+    }
+
+    /** 耳机类设备类型判定。这里写数值而不是 AudioDeviceInfo 常量，
+     *  是为了避开高版本才有的常量在低 minSdk(21) 下的 NewApi 检查。 */
+    private static boolean isHeadsetType(int t) {
+        switch (t) {
+            case 3:  // TYPE_WIRED_HEADSET
+            case 4:  // TYPE_WIRED_HEADPHONES
+            case 7:  // TYPE_BLUETOOTH_SCO
+            case 8:  // TYPE_BLUETOOTH_A2DP
+            case 22: // TYPE_USB_HEADSET (API 26)
+            case 23: // TYPE_HEARING_AID (API 23)
+            case 26: // TYPE_BLE_HEADSET (API 31)
+                return true;
+            default:
+                return false;
         }
     }
 

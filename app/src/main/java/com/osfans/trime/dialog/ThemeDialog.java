@@ -46,15 +46,100 @@ public class ThemeDialog {
     /**
      * 内部类：用于绑定主题 ID 和 Lua 中定义的显示名称
      */
-    private static class ThemeItem {
-        String id;
-        String displayName;
+    public static class ThemeItem {
+        public final String id;
+        public final String displayName;
 
         ThemeItem(String id, String displayName) {
             this.id = id;
             this.displayName = displayName;
         }
     }
+
+    // ==================== ★ 2026-11-03 Compose 子页面复用接口 ====================
+    // 设置页 Compose 化后，「键盘主题」点进去是子页面而不是弹窗。
+    // 数据加载（读目录 + Lua 解析名称 + 排序）与「选择后生效」逻辑抽成静态方法，
+    // 供 Compose Screen 复用；IME 工具栏直接弹窗的场景仍走构造器/ show()。
+
+    /** 是否配置就绪（.default 时主题不可选）。 */
+    public static boolean isReady() {
+        return !Rime.getCurrentRimeSchema().equals(".default");
+    }
+
+    /** 加载并排序全部主题（id + 显示名）。 */
+    public static List<ThemeItem> loadItems() {
+        String currentThemeId = Config.getTheme();
+        String[] rawThemeIds = Config.getThemes();
+
+        Globals luaGlobals = JsePlatform.standardGlobals();
+        luaGlobals.finder = ThemeManager.getFinder();
+
+        List<ThemeItem> items = new ArrayList<>();
+        for (String id : rawThemeIds) {
+            items.add(new ThemeItem(id, getThemeNameCachedStatic(id)));
+        }
+        Collections.sort(items, (t1, t2) -> {
+            int c = new OptionsDialog.LocaleComparator().compare(t1.displayName, t2.displayName);
+            return c != 0 ? c : new OptionsDialog.LocaleComparator().compare(t1.id, t2.id);
+        });
+        return items;
+    }
+
+    /** 当前选中的主题 id。 */
+    public static String getSelected() {
+        return Config.getTheme();
+    }
+
+    /** 应用选中的主题（Compose 子页面点击后调用）。 */
+    public static void apply(String id) {
+        Config.setTheme(id);
+        TrimeService trimeService = TrimeService.getInstance();
+        if (trimeService != null) trimeService.setTheme(id);
+    }
+
+    /** 静态版名称解析（带缓存），供 {@link #loadItems()} 使用。 */
+    private static String getThemeNameCachedStatic(String themeId) {
+        long now = System.currentTimeMillis();
+        Map<String, String> cache = sThemeNameCache;
+        if (cache != null && (now - sThemeCacheTimestamp) < THEME_CACHE_TTL_MS) {
+            String cached = cache.get(themeId);
+            if (cached != null) return cached;
+        }
+        try {
+            Globals luaGlobals = JsePlatform.standardGlobals();
+            luaGlobals.finder = ThemeManager.getFinder();
+            Map<String, String> newCache = new HashMap<>();
+            String[] ids = Config.getThemes();
+            for (String id : ids) {
+                newCache.put(id, getThemeNameFromLuaStatic(luaGlobals, id));
+            }
+            sThemeNameCache = newCache;
+            sThemeCacheTimestamp = System.currentTimeMillis();
+            return newCache.get(themeId);
+        } catch (Exception e) {
+            return themeId;
+        }
+    }
+
+    private static String getThemeNameFromLuaStatic(Globals globals, String themeId) {
+        LuaTable env = new LuaTable();
+        LuaTable mt = new LuaTable();
+        mt.set("__index", globals);
+        env.setmetatable(mt);
+        try {
+            String scriptPath = Config.getThemePath(themeId, "main.lua");
+            LuaValue chunk = globals.loadfilex(scriptPath, env);
+            if (chunk.isfunction()) {
+                chunk.call();
+                LuaValue luaName = env.get("name");
+                if (luaName.isstring()) return luaName.tojstring();
+            }
+        } catch (Exception e) {
+            return themeId + " (" + e + ")";
+        }
+        return themeId;
+    }
+    // ==================== ★ Compose 复用接口结束 ====================
 
     public ThemeDialog(Context context) {
         AlertDialog.Builder builder =
