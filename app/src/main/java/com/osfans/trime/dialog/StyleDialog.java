@@ -13,6 +13,7 @@ import android.view.Window;
 import android.view.WindowManager;
 
 import com.osfans.trime.Config;
+import com.osfans.trime.KeyEffects;
 import com.osfans.trime.TrimeService;
 import com.osfans.trime.core.Rime;
 import com.osfans.trime.theme.ThemeManager;
@@ -74,7 +75,11 @@ public class StyleDialog {
     public static void apply(String id) {
         Config.setStyle(id);
         TrimeService trime = TrimeService.getInstance();
-        if (trime != null) trime.setStyle(id);
+        if (trime != null) {
+            trime.setStyle(id);
+            // 样式自带 effects 声明时，选中即自动打开按键动效 / 键内炫光
+            KeyEffects.applyFromCurrentStyle(trime);
+        }
     }
 
     /** ★ 2026-11-03：读<b>指定主题</b>的样式列表（配色与主题绑定）。 */

@@ -27,6 +27,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -79,7 +80,18 @@ fun ThemeCustomizeScreen(onBack: () -> Unit) {
     // 配色列表单独一个「加载中」标志：它比主题列表慢得多（Q40 有几十套样式），
     // 不能让它拖住整页，也不能在它加载期间误显示「该主题暂无样式」。
     var stylesLoading by remember { mutableStateOf(true) }
+    // 按键效果的两个全局开关（Canvas 自绘键帽机制已取消，只保留这两个）
+    var animOn by remember { mutableStateOf(KeyEffects.isPressAnimEnabled(context)) }
+    var glowOn by remember { mutableStateOf(KeyEffects.isGlowEnabled(context)) }
     val scope = rememberCoroutineScope()
+
+    /** 样式 main.lua 顶层写 `effects = {...}` 时，选中即同步两个效果开关。 */
+    fun syncAppearanceFromStyle() {
+        if (KeyEffects.applyFromCurrentStyle(context)) {
+            animOn = KeyEffects.isPressAnimEnabled(context)
+            glowOn = KeyEffects.isGlowEnabled(context)
+        }
+    }
 
     fun rebuildPreview() {
         val spec = layoutSpec
@@ -138,6 +150,7 @@ fun ThemeCustomizeScreen(onBack: () -> Unit) {
             ThemeManager.setTheme(id)
             TrimeService.getInstance()?.setTheme(id)
         }
+        syncAppearanceFromStyle()
         scope.launch {
             // 换主题：先把新布局画出来，再补配色列表与缩略图（同首屏策略）
             layoutSpec = withContext(Dispatchers.IO) {
@@ -169,6 +182,7 @@ fun ThemeCustomizeScreen(onBack: () -> Unit) {
             ThemeManager.setStyle(id)
             TrimeService.getInstance()?.setStyle(id)
         }
+        syncAppearanceFromStyle()
         rebuildPreview()
     }
 
@@ -264,9 +278,73 @@ fun ThemeCustomizeScreen(onBack: () -> Unit) {
                         }
                     }
                 }
+                // ────────── ★ 按键效果（全局开关）──────────
+                item { Spacer(Modifier.height(8.dp)) }
+                item { SectionTitle("按键效果") }
+                item {
+                    Text(
+                        "选中自带效果声明的配色时会自动开启；手动关掉以后不会被抢回去。",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                    )
+                }
+                item {
+                    EffectSwitchRow(
+                        title = "按键动效",
+                        summary = "按下时按压缩放回弹（235ms 真实按压曲线）",
+                        checked = animOn,
+                        onCheckedChange = { on ->
+                            KeyEffects.set(context, KeyEffects.PREF_PRESS_ANIM, on)
+                            animOn = on
+                        },
+                    )
+                }
+                item {
+                    EffectSwitchRow(
+                        title = "键内炫光",
+                        summary = "按下时键帽内炸开彩色粒子与光晕（裁剪在圆角内）",
+                        checked = glowOn,
+                        onCheckedChange = { on ->
+                            KeyEffects.set(context, KeyEffects.PREF_GLOW, on)
+                            glowOn = on
+                        },
+                    )
+                }
                 item { Spacer(Modifier.height(24.dp)) }
             }
         }
+    }
+}
+
+/** 效果开关行：标题与开关同一行垂直居中，说明文字下沉到下一行。 */
+@Composable
+private fun EffectSwitchRow(
+    title: String,
+    summary: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                title,
+                fontSize = 15.sp,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+            Switch(checked = checked, onCheckedChange = onCheckedChange)
+        }
+        Text(
+            summary,
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp, end = 48.dp),
+        )
     }
 }
 
@@ -419,6 +497,7 @@ private fun RealKeyboardPreview(model: KeyboardPreview.Model) {
 
 @Composable
 private fun PreviewKeyBox(k: KeyboardPreview.Key, modifier: Modifier = Modifier) {
+    val radius = 6.dp
     Box(modifier, contentAlignment = Alignment.Center) {
         if (k.bg != null) {
             androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
@@ -428,7 +507,7 @@ private fun PreviewKeyBox(k: KeyboardPreview.Key, modifier: Modifier = Modifier)
             Box(
                 Modifier
                     .fillMaxSize()
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(radius))
                     .background(Color(k.bgColor))
             )
         }

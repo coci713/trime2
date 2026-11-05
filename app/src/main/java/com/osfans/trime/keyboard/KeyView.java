@@ -6,14 +6,20 @@
 package com.osfans.trime.keyboard;
 
 import android.animation.Animator;
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
+import android.graphics.PorterDuffXfermode;
+import android.graphics.RadialGradient;
 import android.graphics.Rect;
+import android.graphics.Shader;
 import android.graphics.drawable.AnimationDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -47,6 +53,7 @@ import com.androlua.LuaBitmapDrawable;
 import com.osfans.trime.Config;
 import com.osfans.trime.Event;
 import com.osfans.trime.Key;
+import com.osfans.trime.KeyEffects;
 import com.osfans.trime.KeyboardPrefs;
 import com.osfans.trime.RootInputView;
 import com.osfans.trime.TrimeService;
@@ -59,6 +66,7 @@ import com.osfans.trime.theme.ThemeManager;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 
 public class KeyView extends FrameLayout implements View.OnClickListener {
 
@@ -116,6 +124,36 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     private boolean mLockTextColor;
     private TextView keyPreview;
     private Animator.AnimatorListener mAnimatorListener;
+
+    // --- ★ 2026-11-04：CyIME 式「键内炫光」（KeyGlow 同款：按下键面炸开粒子 + 渐变光晕）---
+    private static final int GLOW_DURATION_MS = 500;
+    private static final float GLOW_HOLD_ALPHA = 0.4f;
+    private static final int GLOW_RELEASE_MS = 180;
+    /** 非强调色主题（文字色近灰）用固定七彩池；强调色主题由文字色 HSV ±40° 派生 5 色相。 */
+    private static final int[] GLOW_PALETTE = {
+            0xFF83E8AC, 0xFFFFD58F, 0xFF9C9AEC, 0xFFB19BCC,
+            0xFFEFACD2, 0xFFD9ED8B, 0xFF89E9D0};
+    private ValueAnimator mGlowAnimator;
+    private ValueAnimator mGlowReleaseAnimator;
+    private float mGlowProgress = 1f;      // 0..1，1=动画结束
+    private float mGlowHold = 0f;          // 按住保持亮度（重复键/长按）
+    private int mGlowColor = 0;
+    private GlowSquare[] mGlowSquares;
+    private boolean mGlowActive = false;
+    private final Paint mGlowPaint = new Paint();
+    private final Paint mGlowHaloPaint = new Paint();
+    private final Paint mGlowSquarePaint = new Paint();
+    private final Path mGlowClipPath = new Path();
+
+    /** 炫光方形粒子。 */
+    private static class GlowSquare {
+        float x, y, side, angle, spin;
+    }
+
+    // --- ★ 2026-11-04：CyIME 式「按键按压缩放回弹」（keyGlowScale 同款，235ms 真实按压曲线）---
+    private static final int PRESS_CURVE_MS = 235;
+    private ValueAnimator mPressAnim;
+
     //private TextView mHintUp;
     //private TextView mHintDown;
     //private TextView mHintLeft;
@@ -184,6 +222,29 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         initKey();
     }
 
+    /** 键面文字大小（dp），直接使用样式声明，不再叠加任何全局缩放。 */
+    private float keyTextSizeDp() {
+        return mKeyStyle.getTextSize();
+    }
+
+    /**
+     * 键帽两层 Drawable（常态 / 按下态），供 {@link TransitionDrawable} 交叉淡入。
+     * 统一走主题原生的「图片键帽 + 按下态着色」逻辑。
+     */
+    private Drawable[] buildKeyLayers() {
+        Drawable[] layers = new Drawable[2];
+        layers[0] = mKeyStyle.getBackground();
+        layers[1] = mPressedStyle.getBackground();
+        if (layers[0] instanceof LuaBitmapDrawable && layers[1] instanceof GradientDrawable) {
+            PorterDuffColorFilter cf = new PorterDuffColorFilter(
+                    mPressedStyle.getBackgroundColor(), PorterDuff.Mode.MULTIPLY);
+            LuaBitmapDrawable bg = (LuaBitmapDrawable) layers[0];
+            bg.setColorFilter(cf);
+            layers[1] = bg;
+        }
+        return layers;
+    }
+
     // --- 3.5 切换配色后原地换肤 ---------------------------------------------
 
     /**
@@ -244,17 +305,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             keyRoot.setOutlineAmbientShadowColor(sc);
             keyRoot.setOutlineSpotShadowColor(sc);
         }
-        Drawable[] layers = new Drawable[2];
-        layers[0] = mKeyStyle.getBackground();
-        layers[1] = mPressedStyle.getBackground();
-        if (layers[0] instanceof LuaBitmapDrawable && layers[1] instanceof GradientDrawable) {
-            PorterDuffColorFilter cf = new PorterDuffColorFilter(
-                    mPressedStyle.getBackgroundColor(), PorterDuff.Mode.MULTIPLY);
-            LuaBitmapDrawable bg = (LuaBitmapDrawable) layers[0];
-            bg.setColorFilter(cf);
-            layers[1] = bg;
-        }
-        transition = new TransitionDrawable(layers);
+        transition = new TransitionDrawable(buildKeyLayers());
         keyRoot.setBackground(transition);
 
         int elevation = mKeyStyle.getElevation();
@@ -274,7 +325,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
                 padding.getSize("right", 0), padding.getSize("bottom", 0));
 
         // ---- 主文字 ----
-        mClick.setTextSize(TypedValue.COMPLEX_UNIT_DIP, mKeyStyle.getTextSize());
+        mClick.setTextSize(TypedValue.COMPLEX_UNIT_DIP, keyTextSizeDp());
         mClick.setTextColor(mKeyStyle.getTextColor());
         mClick.setTypeface(mKeyStyle.getFont());
         mClick.setTranslationX(mKeyStyle.getSize("offset_x", 0));
@@ -534,6 +585,35 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         }
         // 触发重构后的轻量级动画
         if (changed) {
+            if (pressed) startGlow();
+            else stopGlow();
+            applyStateAnimation(pressed);
+        }
+    }
+
+    /**
+     * ★ 2026-11-05：供 Lua 自定义触摸接管（如「空格滑光标」）驱动按下视觉。
+     *
+     * <p>与 {@link #setPressed(boolean)} 的唯一区别：<b>不 post 长按定时器</b>
+     * （{@code mLongClickRunnable}）也不管 repeatable —— 这类键的触摸已被 Lua 完全
+     * 接管，长按由 Lua 自己发（按住空格 400ms 发 Mode_switch）。若这里再 post 原生
+     * 长按，会与 Lua 重复发 Mode_switch（连发两次=切换两次，等于没切）。
+     *
+     * <p>视觉部分（按下态背景过渡 / 按键动效 / 键内炫光 / 遮罩 / 文字与阴影色）
+     * 与原生 {@link #setPressed(boolean)} 完全一致，因此被 Lua 接管的空格键按下
+     * 也有颜色变化（key.pressed 高亮键帽）。
+     *
+     * <p>调用点：Q40 / 小鹤 / 落日余晖 主题 keyboards/*.lua 的 space.setOnTouchListener，
+     * 用 {@code v.setPressedVisual(true/false)} 替代原来的 {@code v.setAlpha(0.7/1.0)}。
+     */
+    public void setPressedVisual(boolean pressed) {
+        boolean changed = mPressed != pressed;
+        mPressed = pressed;
+        super.setPressed(pressed);
+        showMask(pressed);
+        if (changed) {
+            if (pressed) startGlow();
+            else stopGlow();
             applyStateAnimation(pressed);
         }
     }
@@ -618,26 +698,230 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             transition.resetTransition();
     }
 
+    // --- ★ 2026-11-04：CyIME 式「键内炫光」实现 ---
+
+    private void startGlow() {
+        // ★ 2026-11-04：全局「键内炫光」开关是总闸，样式 key.pressed.glow 是第二道闸。
+        if (!com.osfans.trime.KeyEffects.isGlowEnabled(getContext())) return;
+        if (!mPressedStyle.isGlowEnabled()) return;
+        if (mGlowAnimator != null) mGlowAnimator.cancel();
+        if (mGlowReleaseAnimator != null) { mGlowReleaseAnimator.cancel(); mGlowReleaseAnimator = null; }
+        int[] cols = themedGlowPalette(mKeyStyle.getTextColor());
+        if (cols == null) cols = GLOW_PALETTE;
+        mGlowColor = cols[new Random().nextInt(cols.length)];
+        mGlowSquares = new GlowSquare[4];
+        Random r = new Random();
+        for (int i = 0; i < 4; i++) {
+            GlowSquare s = new GlowSquare();
+            s.x = 0.2f + (i % 2) * 0.6f + (r.nextFloat() - 0.5f) * 0.25f;
+            s.y = 0.15f + (i / 2) * 0.7f + (r.nextFloat() - 0.5f) * 0.25f;
+            s.side = 0.85f + r.nextFloat() * 0.50f;
+            s.angle = r.nextFloat() * 60f - 30f;
+            s.spin = r.nextFloat() * 100f - 50f;
+            mGlowSquares[i] = s;
+        }
+        mGlowHold = GLOW_HOLD_ALPHA;
+        mGlowProgress = 0f;
+        mGlowActive = true;
+        mGlowAnimator = ValueAnimator.ofFloat(0f, 1f);
+        mGlowAnimator.setDuration(GLOW_DURATION_MS);
+        mGlowAnimator.addUpdateListener(a -> {
+            mGlowProgress = (float) a.getAnimatedValue();
+            keyRoot.invalidate();
+        });
+        mGlowAnimator.start();
+        keyRoot.invalidate();
+    }
+
+    private void stopGlow() {
+        // 粒子动画自然衰减；只把「按住保持」的底色淡出（180ms），与 CyIME 一致。
+        if (!mGlowActive) return;
+        if (mGlowReleaseAnimator != null) mGlowReleaseAnimator.cancel();
+        float from = mGlowHold;
+        mGlowReleaseAnimator = ValueAnimator.ofFloat(from, 0f);
+        mGlowReleaseAnimator.setDuration(GLOW_RELEASE_MS);
+        mGlowReleaseAnimator.addUpdateListener(a -> {
+            mGlowHold = (float) a.getAnimatedValue();
+            keyRoot.invalidate();
+        });
+        mGlowReleaseAnimator.addListener(new Animator.AnimatorListener() {
+            @Override public void onAnimationStart(Animator a) {}
+            @Override public void onAnimationEnd(Animator a) {
+                if (mGlowProgress >= 1f) mGlowActive = false;
+                keyRoot.invalidate();
+            }
+            @Override public void onAnimationCancel(Animator a) {}
+            @Override public void onAnimationRepeat(Animator a) {}
+        });
+        mGlowReleaseAnimator.start();
+    }
+
+    /** 画键面炫光：底色泛光 + 径向渐变光晕 + 4 个旋转方形粒子（全部裁剪进键帽圆角内、文字之下）。 */
+    private void drawGlow(Canvas canvas) {
+        if (!mGlowActive || mGlowSquares == null) return;
+        float t = mGlowProgress;
+        float w = keyRoot.getWidth();
+        float h = keyRoot.getHeight();
+        if (w <= 0 || h <= 0) return;
+        float fade = glowRemaining(t);
+        float hold = mGlowHold;
+        if (t >= 1f && hold <= 0f) { mGlowActive = false; return; }
+
+        // ★ 2026-11-04：裁剪到键帽圆角内（用户反馈炫光「在外面」——之前画满整个矩形，溢到圆角外）。
+        //   圆角按主题 corner_radius，未配时退回键高 12%。
+        int corner = mPressedStyle.getCornerRadius();
+        float radius = corner > 0 ? corner : h * 0.12f;
+        canvas.save();
+        mGlowClipPath.reset();
+        mGlowClipPath.addRoundRect(0f, 0f, w, h, radius, radius, Path.Direction.CW);
+        canvas.clipPath(mGlowClipPath);
+
+        // 1. 底色泛光（整个键面被炫光色罩一层，随时间衰减；按住时保持）
+        mGlowPaint.setColor(mGlowColor);
+        float baseAlpha = (t < 1f) ? Math.max(fade * 0.75f, hold) : hold;
+        if (baseAlpha > 0f) {
+            mGlowPaint.setAlpha((int) (baseAlpha * 255));
+            canvas.drawRect(0, 0, w, h, mGlowPaint);
+        }
+        // 2. 径向渐变光晕（Screen 混合，中心 25% 亮 → 透明）
+        if (t < 1f) {
+            float cx = w * 0.5f, cy = h * 0.55f;
+            float radius2 = Math.max(w, h) * 0.8f;
+            mGlowHaloPaint.setShader(new RadialGradient(cx, cy, radius2,
+                    new int[]{ (mGlowColor & 0x00FFFFFF) | 0x40000000, 0x00000000 },
+                    new float[]{ 0f, 1f }, Shader.TileMode.CLAMP));
+            mGlowHaloPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SCREEN));
+            mGlowHaloPaint.setAlpha((int) (fade * 255));
+            canvas.drawRect(0, 0, w, h, mGlowHaloPaint);
+        }
+        // 3. 4 个方形粒子（自旋 + 向外扩散 + 缩小，3 层羽化保持直角）
+        if (t < 1f) {
+            float travel = glowTravel(t);
+            mGlowSquarePaint.setColor(mGlowColor);
+            mGlowSquarePaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SCREEN));
+            float minDim = Math.min(w, h);
+            for (GlowSquare s : mGlowSquares) {
+                float side = minDim * s.side * glowSquareSize(t);
+                float px = w * s.x;
+                float py = h * (s.y - travel * 0.06f);
+                canvas.save();
+                canvas.rotate(s.angle + s.spin * travel, px, py);
+                for (int layer = 2; layer >= 0; layer--) {
+                    float edge = side * layer * 0.015f;
+                    float ext = side + edge * 2f;
+                    mGlowSquarePaint.setAlpha((int) (fade * (layer == 0 ? 0.22f : 0.035f) * 255));
+                    float corner2 = side * 0.09f + edge;
+                    canvas.drawRoundRect(px - ext / 2f, py - ext / 2f,
+                            px + ext / 2f, py + ext / 2f, corner2, corner2, mGlowSquarePaint);
+                }
+                canvas.restore();
+            }
+        }
+        canvas.restore();
+    }
+
+    /** 光色：强调色两侧 ±40° 的五个色相（同 CyIME themedGlowPalette）；强调色近灰返回 null 用七彩池。 */
+    private static int[] themedGlowPalette(int accent) {
+        if (accent == 0) return null;
+        float[] hsv = new float[3];
+        android.graphics.Color.colorToHSV(accent, hsv);
+        if (hsv[1] < .15f) return null;
+        float saturation = Math.max(.35f, Math.min(.55f, hsv[1]));
+        int[] out = new int[5];
+        float[] shifts = {0f, -20f, 20f, -40f, 40f};
+        for (int i = 0; i < 5; i++) {
+            out[i] = android.graphics.Color.HSVToColor(new float[]{
+                    (hsv[0] + shifts[i] + 360f) % 360f, saturation, .96f});
+        }
+        return out;
+    }
+
+    private static float glowRemaining(float t) {
+        float r = 1f - Math.max(0f, Math.min(1f, t));
+        return r * r * (3f - 2f * r);
+    }
+
+    private static float glowSquareSize(float t) {
+        return 0.3f + 0.7f * (1f - Math.max(0f, Math.min(1f, t)));
+    }
+
+    private static float glowTravel(float t) {
+        float r = 1f - Math.max(0f, Math.min(1f, t));
+        return 1f - r * r * r * r;
+    }
+
+    // --- ★ 2026-11-04：CyIME 式「按键按压缩放回弹」——235ms 真实按压曲线（15 采样点 Hermite）---
+
+    private static final float[] PRESS_CAP_TIMES = {
+            0f, 17f, 33f, 50f, 67f, 83f, 100f, 117f, 133f, 150f, 167f, 183f, 200f, 217f, 235f};
+    private static final float[] PRESS_CAP_SCALES = {
+            1f, .952f, .852f, .752f, .686f, .667f, .743f, .867f, .967f, 1.029f, 1.052f, 1.052f, 1.033f, 1.014f, 1f};
+
+    private void startPressCurve() {
+        if (mPressAnim != null) mPressAnim.cancel();
+        mPressAnim = ValueAnimator.ofFloat(0f, 1f);
+        mPressAnim.setDuration(PRESS_CURVE_MS);
+        mPressAnim.addUpdateListener(a -> {
+            float scale = pressCurveScale((float) a.getAnimatedValue());
+            keyRoot.setScaleX(scale);
+            keyRoot.setScaleY(scale);
+        });
+        mPressAnim.start();
+    }
+
+    /** 0..1 进度 → 按压缩放值（Cubic Hermite 插值，同 CyIME keyGlowScale）。 */
+    private static float pressCurveScale(float t) {
+        float ms = Math.max(0f, Math.min(1f, t)) * PRESS_CURVE_MS;
+        if (ms >= PRESS_CAP_TIMES[PRESS_CAP_TIMES.length - 1]) return 1f;
+        int i = 0;
+        while (i < PRESS_CAP_TIMES.length - 2 && ms >= PRESS_CAP_TIMES[i + 1]) i++;
+        float span = PRESS_CAP_TIMES[i + 1] - PRESS_CAP_TIMES[i];
+        float x = (ms - PRESS_CAP_TIMES[i]) / span;
+        float x2 = x * x, x3 = x2 * x;
+        return (2f * x3 - 3f * x2 + 1f) * PRESS_CAP_SCALES[i]
+                + (x3 - 2f * x2 + x) * span * pressCurveSlope(i)
+                + (-2f * x3 + 3f * x2) * PRESS_CAP_SCALES[i + 1]
+                + (x3 - x2) * span * pressCurveSlope(i + 1);
+    }
+
+    /** Hermite 切线斜率（中心差分；边界为 0）。 */
+    private static float pressCurveSlope(int j) {
+        if (j <= 0 || j >= PRESS_CAP_TIMES.length - 1) return 0f;
+        return (PRESS_CAP_SCALES[j + 1] - PRESS_CAP_SCALES[j - 1])
+                / (PRESS_CAP_TIMES[j + 1] - PRESS_CAP_TIMES[j - 1]);
+    }
+
     private void applyStateAnimation(boolean isPressed) {
 
-        // 1. 缩放与位移动画 (ViewPropertyAnimator 自动管理)
-        float scaleX = isPressed ? mPressedStyle.getScaleX() : 1.0f;
-        float scaleY = isPressed ? mPressedStyle.getScaleY() : 1.0f;
-        float translationZ = isPressed ? mPressedStyle.getTranslationZ() : 0;
-        float translationY = isPressed ? mPressedStyle.getTranslationY() : 0;
-        float translationX = isPressed ? mPressedStyle.getTranslationX() : 0;
+        // ★ 2026-11-04：主题没配 scale_x/scale_y 且允许动效时，按 CyIME 的 235ms 真实按压曲线
+        //   （压下→过冲回弹），否则走原有主题配置逻辑（2026-10-22 撤销默认动效后的行为）。
+        boolean usePressCurve = isPressed
+                && com.osfans.trime.KeyEffects.isPressAnimEnabled(getContext())
+                && mPressedStyle.isPressAnimEnabled()
+                && !mPressedStyle.hasScale();
 
-        // ★ 2026-10-22 撤销动效：不再补默认缩放/过冲回弹，完全按主题 key.pressed 的
-        //   scaleX/scaleY/translation 走（主题没配 = 不动），回到「只有遮罩/底色变化」的干净手感。
-        keyRoot.animate()
-                .scaleX(scaleX)
-                .scaleY(scaleY)
-                .translationZ(translationZ)
-                .translationY(translationY)
-                .translationX(translationX)
-                .setDuration(isPressed ? 55 : 50)
-                .setInterpolator(FAST_OUT_SLOW_IN)
-                .start();
+        if (usePressCurve) {
+            startPressCurve();
+        } else {
+            // 1. 缩放与位移动画 (ViewPropertyAnimator 自动管理)
+            float scaleX = isPressed ? mPressedStyle.getScaleX() : 1.0f;
+            float scaleY = isPressed ? mPressedStyle.getScaleY() : 1.0f;
+            float translationZ = isPressed ? mPressedStyle.getTranslationZ() : 0;
+            float translationY = isPressed ? mPressedStyle.getTranslationY() : 0;
+            float translationX = isPressed ? mPressedStyle.getTranslationX() : 0;
+
+            // ★ 2026-10-22 撤销动效：不再补默认缩放/过冲回弹，完全按主题 key.pressed 的
+            //   scaleX/scaleY/translation 走（主题没配 = 不动），回到「只有遮罩/底色变化」的干净手感。
+            keyRoot.animate()
+                    .scaleX(scaleX)
+                    .scaleY(scaleY)
+                    .translationZ(translationZ)
+                    .translationY(translationY)
+                    .translationX(translationX)
+                    .setDuration(isPressed ? 55 : 50)
+                    .setInterpolator(FAST_OUT_SLOW_IN)
+                    .start();
+        }
 
 
         // 2. 背景过渡动画
@@ -1074,7 +1358,14 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         //    setScreenReaderFocusable(true); // API 28+
         //    setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         //}
-        keyRoot = new FrameLayout(getContext());
+        keyRoot = new FrameLayout(getContext()) {
+            @Override
+            protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                // ★ 2026-11-04：炫光画在键帽背景之上、文字之下（View.draw 顺序：background → onDraw → 子 View）
+                drawGlow(canvas);
+            }
+        };
         keyRoot.setClipChildren(false);
         keyRoot.setClipToPadding(false);
 
@@ -1086,55 +1377,16 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
                 keyRoot.setOutlineSpotShadowColor(dShadowColor);
             }
         }
-        // 背景
-        //Drawable background = mKeyStyle.getBackground();
-        //if (background instanceof GradientDrawable) {
-        //    if (!mPressedStyle.hasKey("background"))
-        //        keyRoot.setBackground(createButtonBackground(background));
-        //    else
-        //        keyRoot.setBackground(background);
-        //    transition = null;
-        //} else {
-        Drawable[] layers = new Drawable[2];
-        layers[0] = mKeyStyle.getBackground();
-        layers[1] = mPressedStyle.getBackground();
-        if (layers[0] instanceof LuaBitmapDrawable) {
-            if (layers[1] instanceof GradientDrawable) {
-                /*int targetColor = mPressedStyle.getBackgroundColor(); // 你的目标颜色（例如 Trime 主题色）
-                float r = Color.red(targetColor) / 255f;
-                float g = Color.green(targetColor) / 255f;
-                float b = Color.blue(targetColor) / 255f;
-                float a = Color.alpha(targetColor) / 255f;
-
-                // 灰度转换系数（标准生理亮度公式）
-                float lr = 0.213f;
-                float lg = 0.715f;
-                float lb = 0.072f;
-
-                ColorMatrix cm = new ColorMatrix(new float[] {
-                        lr * r, lg * r, lb * r, 0, 0,  // 新的 R = (原R*lr + 原G*lg + 原B*lb) * 目标R
-                        lr * g, lg * g, lb * g, 0, 0,  // 新s G = (原R*lr + 原G*lg + 原B*lb) * 目标G
-                        lr * b, lg * b, lb * b, 0, 0,  // 新的 B = (原R*lr + 原G*lg + 原B*lb) * 目标B
-                        0,      0,      0,      a, 0   // 保持原图透明度并乘以目标Alpha
-                });
-
-                ColorFilter filter = new ColorMatrixColorFilter(cm);*/
-                PorterDuffColorFilter colorFilter = new PorterDuffColorFilter(mPressedStyle.getBackgroundColor(), PorterDuff.Mode.MULTIPLY);
-                LuaBitmapDrawable bg = ((LuaBitmapDrawable) mKeyStyle.getBackground());
-                bg.setColorFilter(colorFilter);
-                layers[1] = bg;
-            }
-        }
-        transition = new TransitionDrawable(layers);
+        // 背景：统一走主题原生「图片键帽 + 按下态 MULTIPLY 着色」，见 buildKeyLayers()。
+        transition = new TransitionDrawable(buildKeyLayers());
         keyRoot.setBackground(transition);
-        //}
 
 
         // 初始化 Click TextView
         mClick = new TextView(getContext());
         mClick.setIncludeFontPadding(false);
         mClick.setSingleLine(true);
-        mClick.setTextSize(TypedValue.COMPLEX_UNIT_DIP, mKeyStyle.getTextSize());
+        mClick.setTextSize(TypedValue.COMPLEX_UNIT_DIP, keyTextSizeDp());
         mClick.setTextColor(mKeyStyle.getTextColor());
         mClick.setTypeface(mKeyStyle.getFont());
 

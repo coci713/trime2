@@ -14,6 +14,7 @@ import android.view.WindowManager;
 import android.util.Log;
 
 import com.osfans.trime.Config;
+import com.osfans.trime.KeyEffects;
 import com.osfans.trime.TrimeService;
 import com.osfans.trime.core.Rime;
 import com.osfans.trime.theme.ThemeManager;
@@ -94,7 +95,11 @@ public class ThemeDialog {
     public static void apply(String id) {
         Config.setTheme(id);
         TrimeService trimeService = TrimeService.getInstance();
-        if (trimeService != null) trimeService.setTheme(id);
+        if (trimeService != null) {
+            trimeService.setTheme(id);
+            // 主题自带 effects 声明时，选中即自动打开按键动效 / 键内炫光
+            KeyEffects.applyFromCurrentStyle(trimeService);
+        }
     }
 
     /** 静态版名称解析（带缓存），供 {@link #loadItems()} 使用。 */

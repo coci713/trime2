@@ -161,6 +161,30 @@ public class KeyStyle extends Style {
         return t.istable() ? t.get("rings").optint(def) : def;
     }
 
+    // --- ★ 2026-11-04：CyIME 式「键内炫光」+「按键缩放动效」开关（key.pressed.glow / key.pressed.anim，默认开）---
+
+    /** 键内炫光（按下时键面炸开粒子 + 渐变光晕，CyIME KeyGlow 同款，默认开）。 */
+    public boolean isGlowEnabled() {
+        LuaValue v = getTable().get("glow");
+        return v.isnil() ? true : v.toboolean();
+    }
+
+    /** 按键按压缩放回弹动效（235ms 真实按压曲线，CyIME keyGlowScale 同款，默认开）。 */
+    public boolean isPressAnimEnabled() {
+        LuaValue v = getTable().get("anim");
+        return v.isnil() ? true : v.toboolean();
+    }
+
+    /** 主题是否显式配置了按压缩放（scale_x/scale_y）；配了则优先走主题值，不配才用默认曲线。 */
+    public boolean hasScale() {
+        return !getTable().get("scale_x").isnil() || !getTable().get("scale_y").isnil();
+    }
+
+    /** 键帽圆角半径（dp → px），用于把炫光裁剪到键帽内部。未配返回 0。 */
+    public int getCornerRadius() {
+        return getSize("corner_radius", 0);
+    }
+
     public float getTranslationX() {
         if (mTranslationX == Float.MIN_VALUE) {
             mTranslationX = getSize("translation_x", 0);
