@@ -701,6 +701,8 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     // --- ★ 2026-11-04：CyIME 式「键内炫光」实现 ---
 
     private void startGlow() {
+        // ★ 2026-11-05：toolbar 按钮（parent 是 ToolbarView，mInKeyboard=false）不做键内炫光
+        if (!mInKeyboard) return;
         // ★ 2026-11-04：全局「键内炫光」开关是总闸，样式 key.pressed.glow 是第二道闸。
         if (!com.osfans.trime.KeyEffects.isGlowEnabled(getContext())) return;
         if (!mPressedStyle.isGlowEnabled()) return;
@@ -893,34 +895,37 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
 
     private void applyStateAnimation(boolean isPressed) {
 
-        // ★ 2026-11-04：主题没配 scale_x/scale_y 且允许动效时，按 CyIME 的 235ms 真实按压曲线
-        //   （压下→过冲回弹），否则走原有主题配置逻辑（2026-10-22 撤销默认动效后的行为）。
-        boolean usePressCurve = isPressed
-                && com.osfans.trime.KeyEffects.isPressAnimEnabled(getContext())
-                && mPressedStyle.isPressAnimEnabled()
-                && !mPressedStyle.hasScale();
+        // ★ 2026-11-05：toolbar 按钮（mInKeyboard=false）只保留背景过渡/文字色反馈，不做缩放动效
+        if (mInKeyboard) {
+            // ★ 2026-11-04：主题没配 scale_x/scale_y 且允许动效时，按 CyIME 的 235ms 真实按压曲线
+            //   （压下→过冲回弹），否则走原有主题配置逻辑（2026-10-22 撤销默认动效后的行为）。
+            boolean usePressCurve = isPressed
+                    && com.osfans.trime.KeyEffects.isPressAnimEnabled(getContext())
+                    && mPressedStyle.isPressAnimEnabled()
+                    && !mPressedStyle.hasScale();
 
-        if (usePressCurve) {
-            startPressCurve();
-        } else {
-            // 1. 缩放与位移动画 (ViewPropertyAnimator 自动管理)
-            float scaleX = isPressed ? mPressedStyle.getScaleX() : 1.0f;
-            float scaleY = isPressed ? mPressedStyle.getScaleY() : 1.0f;
-            float translationZ = isPressed ? mPressedStyle.getTranslationZ() : 0;
-            float translationY = isPressed ? mPressedStyle.getTranslationY() : 0;
-            float translationX = isPressed ? mPressedStyle.getTranslationX() : 0;
+            if (usePressCurve) {
+                startPressCurve();
+            } else {
+                // 1. 缩放与位移动画 (ViewPropertyAnimator 自动管理)
+                float scaleX = isPressed ? mPressedStyle.getScaleX() : 1.0f;
+                float scaleY = isPressed ? mPressedStyle.getScaleY() : 1.0f;
+                float translationZ = isPressed ? mPressedStyle.getTranslationZ() : 0;
+                float translationY = isPressed ? mPressedStyle.getTranslationY() : 0;
+                float translationX = isPressed ? mPressedStyle.getTranslationX() : 0;
 
-            // ★ 2026-10-22 撤销动效：不再补默认缩放/过冲回弹，完全按主题 key.pressed 的
-            //   scaleX/scaleY/translation 走（主题没配 = 不动），回到「只有遮罩/底色变化」的干净手感。
-            keyRoot.animate()
-                    .scaleX(scaleX)
-                    .scaleY(scaleY)
-                    .translationZ(translationZ)
-                    .translationY(translationY)
-                    .translationX(translationX)
-                    .setDuration(isPressed ? 55 : 50)
-                    .setInterpolator(FAST_OUT_SLOW_IN)
-                    .start();
+                // ★ 2026-10-22 撤销动效：不再补默认缩放/过冲回弹，完全按主题 key.pressed 的
+                //   scaleX/scaleY/translation 走（主题没配 = 不动），回到「只有遮罩/底色变化」的干净手感。
+                keyRoot.animate()
+                        .scaleX(scaleX)
+                        .scaleY(scaleY)
+                        .translationZ(translationZ)
+                        .translationY(translationY)
+                        .translationX(translationX)
+                        .setDuration(isPressed ? 55 : 50)
+                        .setInterpolator(FAST_OUT_SLOW_IN)
+                        .start();
+            }
         }
 
 

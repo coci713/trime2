@@ -667,16 +667,83 @@ public class RootInputView extends FrameLayout {
     }
 
     public void showCustomView(View keyboardView) {
-        if (mCustomView != null) {
-            mCenterLayout.removeView(mCustomView);
+        showCustomView(keyboardView, false);
+    }
+
+    /**
+     * ★★ 2026-11-07：把 {@code mInputViewRoot} 里「不属于常驻键盘」的视图全部摘掉。
+     *
+     * <p><b>为什么需要这个</b>：之前只靠 {@code mCustomView} 这一个引用去 removeView。
+     * 一旦某个面板被加进 mInputViewRoot 后 mCustomView 又被置空/指向别的视图，
+     * 这块面板就永远留在树里了。又因为 {@code mInputViewRoot.setClipChildren(false)}，
+     * 它会**画到父容器外面**：编辑盘被 mInputView 顶到下方，只在屏幕最底下露出顶部一截
+     * （用户看到的「两个色块」= 编辑盘左上「撤销」+ 右上「删除」两个键），
+     * 之后点剪贴板/统计，新面板只能排在它后面、继续被挤出屏幕 ⇒ 看到的还是编辑盘。
+     *
+     * <p>所以这里做一次兜底清扫：除 candidate 行和 mInputView 之外，其余子视图一律移除。
+     */
+    private void removeStrayCustomViews() {
+        if (mInputViewRoot == null) return;
+        int removed = 0;
+        for (int i = mInputViewRoot.getChildCount() - 1; i >= 0; i--) {
+            View c = mInputViewRoot.getChildAt(i);
+            if (c == mCandidateView || c == mInputView) continue;
+            mInputViewRoot.removeViewAt(i);
+            removed++;
+        }
+        if (removed > 0) {
+            try {
+                TrimeService s = TrimeService.getInstance();
+                if (s != null) s.panelLog("[RIV] removeStrayCustomViews removed=" + removed
+                        + " mCustomView=" + (mCustomView == null ? "null" : mCustomView.getClass().getSimpleName()));
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * ★ 2026-11-05：keepToolbar=true 时保留顶部 candidate/toolbar 行，仅用自定义视图替换键盘区
+     * （编辑盘需要工具栏常显）。否则沿用旧行为：整块 mCenterLayout 覆盖。
+     */
+    public void showCustomView(View keyboardView, boolean keepToolbar) {
+        if (mCustomView != null && mCustomView.getParent() instanceof ViewGroup) {
+            ((ViewGroup) mCustomView.getParent()).removeView(mCustomView);
+        }
+        // ★ 2026-11-07：不管上面按引用删没删掉，这里再兜底清扫一次，杜绝残留面板
+        removeStrayCustomViews();
+        // 目标视图若还挂在别的父容器上（例如上一轮以 keepToolbar=false 挂在 mCenterLayout），
+        // 先摘下来，否则 addView 会抛「already has a parent」。
+        if (keyboardView != null && keyboardView.getParent() instanceof ViewGroup) {
+            ((ViewGroup) keyboardView.getParent()).removeView(keyboardView);
         }
         mCustomView = keyboardView;
         if (keyboardView == null) {
             mInputViewRoot.setVisibility(View.VISIBLE);
+            if (mInputView != null) mInputView.setVisibility(View.VISIBLE);
+            // ★ 2026-11-07：面板撤掉后强制重排一次。否则窗口高度还按「面板在」时算的，
+            //   收缩不同步会在键盘下方残留面板的两条边（微信里表现为两个色块）。
+            mInputViewRoot.requestLayout();
+            mCenterLayout.requestLayout();
+            requestLayout();
+            // ★ 2026-11-07：面板显示期间被延后的键盘切换（见 setKeyboard），现在补做。
+            if (mPendingKeyboardId != null) {
+                String pending = mPendingKeyboardId;
+                mPendingKeyboardId = null;
+                setKeyboard(pending);
+            }
             return;
         }
-        mCenterLayout.addView(mCustomView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        mInputViewRoot.setVisibility(View.GONE);
+        if (keepToolbar && mInputView != null) {
+            // 保留工具栏（candidate 行），把编辑盘放进键盘区
+            mInputViewRoot.setVisibility(View.VISIBLE);
+            mCandidateView.setVisibility(View.VISIBLE);
+            mInputView.setVisibility(View.GONE);
+            mInputViewRoot.addView(mCustomView,
+                    new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getKeyboardHeight()));
+        } else {
+            mCenterLayout.addView(mCustomView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            mInputViewRoot.setVisibility(View.GONE);
+        }
     }
 
     public void showExtractedCandidatesView(boolean b) {
@@ -836,12 +903,34 @@ public class RootInputView extends FrameLayout {
         mHandler.post(mCloudRunnable);
     }
 
+    /** 面板显示期间收到的键盘切换请求，等面板关闭后再补做（避免「按方向键就把编辑盘拆掉」）。 */
+    private String mPendingKeyboardId = null;
+
     public void setKeyboard(String id) {
         mHandler.post(() -> {
+            // ★★ 2026-11-07 修复「编辑盘按方向键就退出 + 底部残留两块色块 + 之后所有面板都变编辑盘」：
+            //   ① 为什么按 ↑ 会退出：微信里移动光标会重连输入会话 ⇒ onStartInput ⇒ setKeyboard，
+            //      而 setKeyboard 的 default 分支会 showSymbolsView(false) → showCustomView(null)，
+            //      顺手把编辑盘摘掉、并把 mInputView 设回 VISIBLE。
+            //   ② 为什么屏幕下方剩两块色块：keepToolbar 模式下编辑盘挂在 **mInputViewRoot** 里，
+            //      但旧代码只从 mCenterLayout 上 removeView ⇒ 删了个寂寞；mInputView 恢复可见后
+            //      把残留的编辑盘顶出屏幕，只剩它顶部「撤销 / 删除」两个键露在外面
+            //      （用户看到的两个色块）。mInputViewRoot 设了 clipChildren=false，所以能画到容器外。
+            //   ③ 为什么之后点剪贴板/统计还是编辑盘：残留视图排在 mInputViewRoot 末尾，
+            //      新面板只能加在它后面，一起被挤出屏幕。
+            //   正确做法：面板显示期间**完全不动面板**，只记下待切换的键盘 id；
+            //   等用户主动关面板时（showCustomView(null)）再把这次切换补做掉。
             if (mCustomView != null) {
-                mCenterLayout.removeView(mCustomView);
-                mCustomView = null;
+                mPendingKeyboardId = id;
+                try {
+                    TrimeService ts = TrimeService.getInstance();
+                    if (ts != null) ts.panelLog("[RIV] setKeyboard " + id + " 延后（面板 "
+                            + mCustomView.getClass().getSimpleName() + " 正在显示）");
+                } catch (Throwable ignored) {
+                }
+                return;
             }
+            removeStrayCustomViews();
             switch (id) {
                 //case "symbols_ext":
                 //    showSymbolsView(true);

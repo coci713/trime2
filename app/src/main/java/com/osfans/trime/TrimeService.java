@@ -293,11 +293,21 @@ public class TrimeService extends InputMethodService {
     @Override
     public void onWindowShown() {
         super.onWindowShown();
+        panelLog("onWindowShown tag=" + getCustomViewTag());
         showToolbarView(true);
-        showClipboardView(false);
-        showSymbolsView(false);
-        showExtractedCandidatesView(false);
-        showCustomView(null);
+        // ★★ 2026-11-07 修复「编辑盘按方向键就退出 + 底部残留两块色块」：
+        //   旧逻辑在这里无条件 showCustomView(null)（另外 showClipboardView/showSymbolsView/
+        //   showExtractedCandidatesView 内部也各调一次），本意是「键盘重新弹出时清掉旧面板」。
+        //   但微信在输入框里按 ↑ 会重排输入区、重新走一遍 onWindowShown —— 于是编辑盘被当场踢掉；
+        //   而窗口高度是按「面板还在」时算的，收缩不同步，底部就留下面板两条边（两个色块）。
+        //   改成：**当前挂着自定义面板时，完全跳过这组清理**。面板只由「再点同一个工具栏按钮」
+        //   或「换 app（onStartInput 里包名变了）」来关闭。
+        if (getCustomViewTag().isEmpty()) {
+            showClipboardView(false);
+            showSymbolsView(false);
+            showExtractedCandidatesView(false);
+            showCustomView(null);
+        }
         String soft_cursor_key = "soft_cursor";
         Rime.setRimeOption(soft_cursor_key, true); //軟光標
         ThemeManager.callFunction("onWindowShown");
@@ -527,6 +537,15 @@ public class TrimeService extends InputMethodService {
         //if (BuildConfig.DEBUG)
             android.util.Log.w(TAG, "onStartInput: " + attribute + ":" + restarting);
         super.onStartInput(attribute, restarting);
+        // ★ 2026-11-07：换 app（包名变了）⇒ 收起上一个 app 残留的自定义面板。
+        //   这是 onWindowShown 不再无条件清理之后，面板唯一的「自动关闭」出口：
+        //   同一 app 内换输入框不动面板（编辑盘可以一直留着），换 app 才清。
+        String pkg = attribute == null || attribute.packageName == null ? "" : attribute.packageName;
+        if (!pkg.equals(mLastInputPkg)) {
+            panelLog("onStartInput pkg " + mLastInputPkg + " -> " + pkg + " tag=" + getCustomViewTag());
+            mLastInputPkg = pkg;
+            if (!getCustomViewTag().isEmpty()) showCustomView(null);
+        }
         // ★ 2026-10-12：切换输入框时收掉「方案开关板」（面板是键盘区域的浮层）。
         if (mSwitchBoard != null) mSwitchBoard.dismiss();
         mShowComposingText = ThemeManager.getStyle().getStyle("composition", ThemeManager.getStyle().getStyle("preedit")).getBoolean("show", true);
@@ -703,12 +722,23 @@ public class TrimeService extends InputMethodService {
                 case KeyEvent.KEYCODE_FUNCTION:
                     String cmd = event.getCommand();
                     String opt = event.getOption();
+                    panelLog("KEYCODE_FUNCTION cmd=" + cmd + " opt=" + opt + " tag=" + getCustomViewTag());
                     if (cmd.equals("filter")) {
                         if (opt.equals("char"))
                             CandidatesManager.toggleFilterChar();
                         else
                             CandidatesManager.filterStroke(opt, event.getLabel());
                         filterCandidate();
+                    } else if (cmd.equals("editor_pad")) {
+                        // ★ 2026-11-05：工具栏「编辑盘」按钮 → 弹出 CyIME 式编辑盘；再点一次关闭
+                        if (mRootInputView != null) {
+                            if ("editor_pad".equals(getCustomViewTag())) {
+                                showCustomView(null);
+                            } else {
+                                showCustomView(new EditorPadView(this));
+                                setCustomViewTag("editor_pad");
+                            }
+                        }
                     } else if (cmd.endsWith(".lua") && TextUtils.isEmpty(opt)) {
                         s = Function.handle(this, cmd, getActiveText(1), getActiveText(2), getActiveText(3), getActiveText(4));
                     } else if (cmd.equals("commit")) {
@@ -1704,6 +1734,28 @@ public class TrimeService extends InputMethodService {
      */
     private String mCustomViewTag = "";
 
+    /** ★ 2026-11-07：上一次 onStartInput 的包名，用于「换 app 才收起面板」。 */
+    private String mLastInputPkg = "";
+
+    /**
+     * ★ 2026-11-07：面板/窗口生命周期落盘日志（vivo logcat 被吞，只能写文件）。
+     * 路径：{@code Android/data/com.nirenr.trime/files/panel_debug.txt}。
+     */
+    public void panelLog(String s) {
+        try {
+            java.io.File dir = getExternalFilesDir(null);
+            if (dir == null) return;
+            java.io.File f = new java.io.File(dir, "panel_debug.txt");
+            if (f.length() > 512 * 1024) f.delete();
+            java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US);
+            String line = fmt.format(new java.util.Date()) + " " + s + "\n";
+            java.io.FileWriter w = new java.io.FileWriter(f, true);
+            w.write(line);
+            w.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
     public String getCustomViewTag() {
         return mCustomViewTag == null ? "" : mCustomViewTag;
     }
@@ -1715,7 +1767,67 @@ public class TrimeService extends InputMethodService {
     public void showCustomView(View keyboardView) {
         // 面板被关掉时自动清标识，脚本那边不用记着清
         if (keyboardView == null) mCustomViewTag = "";
-        mRootInputView.showCustomView(keyboardView);
+        // ★ 2026-11-07：onStartInput 可能早于 onCreateInputView（mRootInputView 还是 null），
+        //   这里必须挡住，否则「换 app 时清面板」会在首启时 NPE。
+        if (mRootInputView == null) return;
+        panelLog("showCustomView " + (keyboardView == null ? "null" : keyboardView.getClass().getSimpleName())
+                + " tag=" + mCustomViewTag);
+        // ★ 2026-11-05：自定义面板（剪贴板 clip.lua / 计算器 calc.lua / 编辑盘）一律**保留顶部
+        //   candidate/toolbar 行**，只替换键盘区。这样打开面板时工具栏仍可见，
+        //   且工具栏按钮（含再点一次同一个 = 关闭）能正常操作面板。
+        mRootInputView.showCustomView(keyboardView, true);
+    }
+
+    /**
+     * ★ 2026-11-05：编辑盘（{@link EditorPadView}）用。光标左右移 —— 走
+     * {@code InputConnection.setSelection()}，避免 DPAD 事件在文本首/尾冒泡把焦点带走。
+     *
+     * @param delta -1 左移一格，+1 右移一格
+     * @return true 表示已由本方法处理（含边界吞掉），false 表示回退原生键事件
+     */
+    public boolean editorMoveCursor(int delta) {
+        return moveCursorBy(delta);
+    }
+
+    /**
+     * ★ 2026-11-05：编辑盘「段首」—— 直接跳光标到文本最前（{@code setSelection(0)}）。
+     * 不走 {@code KEYCODE_MOVE_HOME} keyevent：部分输入框（短信/聊天）不响应方向类 keyevent，
+     * 实测「点了没反应」。setSelection 由编辑器自己 clamp，必生效。
+     */
+    public void editorMoveToStart() {
+        setSelectionTo(0);
+    }
+
+    /**
+     * ★ 2026-11-05：编辑盘「段尾」—— 直接跳光标到文本最后（{@code setSelection(len)}）。
+     */
+    public void editorMoveToEnd() {
+        setSelectionTo(-1);
+    }
+
+    private void setSelectionTo(int pos) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return;
+        try {
+            if (pos < 0) {
+                ExtractedText et = ic.getExtractedText(new ExtractedTextRequest(), 0);
+                int len = (et != null && et.text != null) ? et.text.length() : 0;
+                ic.setSelection(len, len);
+            } else {
+                ic.setSelection(0, 0);
+            }
+        } catch (Exception e) {
+            // 编辑器断开等异常，静默
+        }
+    }
+
+    /**
+     * ★ 2026-11-05：编辑盘用。给编辑器直接发 key 事件，<b>绕过 RIME 引擎</b> ——
+     * 编辑盘只做文本编辑（光标/删除/回车/剪贴板/选择），不参与编码。
+     * 组合键（如 Ctrl+C）用 {@code mask} 传 {@code KeyEvent.META_CTRL_ON} 等。
+     */
+    public void editorSendKey(int keyCode, int mask) {
+        sendDownUpKeyEvents(keyCode, mask);
     }
 
     /**
@@ -2120,6 +2232,128 @@ public class TrimeService extends InputMethodService {
         if (target == selStart && target == selEnd) return true;
         ic.setSelection(target, target);
         return true;
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // ★★ 2026-11-07 编辑盘方向键：一律自己算光标位置，绝不发 DPAD 键事件
+    //
+    //   用户反馈：「不管按上下键、左右键，都不应该把焦点移到输入框之外」。
+    //   旧实现 up/down 走 editorSendKey(KEYCODE_DPAD_UP/DOWN) —— 那是个**真键事件**，
+    //   在单行输入框里按 ↑ 会被 TextView 判成「本控件不处理」再往上传，焦点直接跑到
+    //   别的可聚焦控件上（键盘跟着收/输入框失焦）。左右键早已改成 setSelection，
+    //   所以只有上下有这个问题。
+    //
+    //   现在 up/down 也走 setSelection：从 ExtractedText 里算出「上一行/下一行同一列」的
+    //   绝对偏移。到首行再按 ↑ → 回到文本开头；到末行再按 ↓ → 跳到文本末尾；两者都不会
+    //   让事件冒泡出去。选区模式下（编辑盘中央 Tt）保留锚点，setSelection 扩选。
+    // ═══════════════════════════════════════════════════════════════
+
+    /** 选区模式下锚点（不动的那个端点）；-1 = 当前没在扩选。 */
+    private int mEditorSelAnchor = -1;
+
+    /** 编辑盘「选择」模式开关；关掉时清掉锚点。 */
+    public void editorSetSelectMode(boolean on) {
+        if (!on) mEditorSelAnchor = -1;
+    }
+
+    /** 编辑盘左右键：{@code delta} = -1 左移一格 / +1 右移一格；{@code sel} = 是否扩选。 */
+    public boolean editorMoveCursor(int delta, boolean sel) {
+        return moveCursorStep(delta, sel);
+    }
+
+    /** 编辑盘上下键：{@code dir} = -1 上一行 / +1 下一行；{@code sel} = 是否扩选。 */
+    public boolean editorMoveLine(int dir, boolean sel) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return false;
+        ExtractedText et;
+        try {
+            et = ic.getExtractedText(new ExtractedTextRequest(), 0);
+        } catch (Exception e) {
+            return false;
+        }
+        if (et == null || et.text == null) return false;
+        CharSequence t = et.text;
+        int len = t.length();
+        int selStart = et.selectionStart, selEnd = et.selectionEnd;
+        if (selStart < 0 || selEnd < 0 || selStart > len || selEnd > len) return false;
+        int cur = activeCursor(selStart, selEnd, dir);
+        int target = lineMoveTarget(t, cur, dir);
+        // 已经在首/末行且无处可去：吃掉，绝不让它冒泡出去抢焦点
+        if (target == cur) return true;
+        return applyCursor(ic, cur, target, sel);
+    }
+
+    private boolean moveCursorStep(int delta, boolean sel) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return false;
+        ExtractedText et;
+        try {
+            et = ic.getExtractedText(new ExtractedTextRequest(), 0);
+        } catch (Exception e) {
+            return false;
+        }
+        if (et == null || et.text == null) return false;
+        int len = et.text.length();
+        int selStart = et.selectionStart, selEnd = et.selectionEnd;
+        if (selStart < 0 || selEnd < 0 || selStart > len || selEnd > len) return false;
+        int cur = activeCursor(selStart, selEnd, delta);
+        int target = cur + delta;
+        if (target < 0) target = 0;
+        if (target > len) target = len;
+        if (target == cur && !sel) return true;   // 边界：吃掉
+        return applyCursor(ic, cur, target, sel);
+    }
+
+    /**
+     * 光标的「活动端」：没有选区时就是光标；有选区时取正在动的那一头。
+     * 扩选过程中我们记着锚点，另一端就是活动端；没有锚点（如 Ctrl+A 选全选）时按方向取。
+     */
+    private int activeCursor(int selStart, int selEnd, int dir) {
+        if (selStart == selEnd) return selStart;
+        if (mEditorSelAnchor >= 0) return selStart == mEditorSelAnchor ? selEnd : selStart;
+        return dir < 0 ? selStart : selEnd;
+    }
+
+    private boolean applyCursor(InputConnection ic, int cur, int target, boolean sel) {
+        try {
+            if (sel) {
+                if (mEditorSelAnchor < 0) mEditorSelAnchor = cur;
+                int a = mEditorSelAnchor;
+                ic.setSelection(Math.min(a, target), Math.max(a, target));
+            } else {
+                mEditorSelAnchor = -1;
+                ic.setSelection(target, target);
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 上/下一行同列偏移；到边界就贴到文本首/尾。 */
+    private static int lineMoveTarget(CharSequence t, int cur, int dir) {
+        int len = t.length();
+        if (len == 0) return 0;
+        if (cur < 0) cur = 0;
+        if (cur > len) cur = len;
+        int lineStart = cur;
+        while (lineStart > 0 && t.charAt(lineStart - 1) != '\n') lineStart--;
+        int col = cur - lineStart;
+        if (dir < 0) {
+            if (lineStart == 0) return 0;              // 首行：回文本开头，不再往上
+            int prevEnd = lineStart - 1;               // 上一行末尾（'\n' 的位置）
+            int prevStart = prevEnd;
+            while (prevStart > 0 && t.charAt(prevStart - 1) != '\n') prevStart--;
+            return prevStart + Math.min(col, prevEnd - prevStart);
+        } else {
+            int lineEnd = cur;
+            while (lineEnd < len && t.charAt(lineEnd) != '\n') lineEnd++;
+            if (lineEnd >= len) return len;            // 末行：到文本末尾
+            int nextStart = lineEnd + 1;
+            int nextEnd = nextStart;
+            while (nextEnd < len && t.charAt(nextEnd) != '\n') nextEnd++;
+            return nextStart + Math.min(col, nextEnd - nextStart);
+        }
     }
 
     private void sendDownUpKeyEvents(int keyCode, int mask) {
