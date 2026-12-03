@@ -403,27 +403,78 @@ public class ThemeManager {
         return id;
     }
 
+    private static int mDefaultSoundId = 0;
+    private static boolean mPendingDefaultPlay = false;
+    /** 内置按键音连续加载失败次数，超限后不再重试（避免每次按键都白跑一次 load）。 */
+    private static int mDefaultSoundFail = 0;
+    private static final int DEFAULT_SOUND_MAX_FAIL = 3;
+
+    private static void ensureSoundPool() {
+        if (mSoundPool != null) return;
+        // ★ 2026-11-09：键盘音用 SONIFICATION（系统音效流），不是 MEDIA。
+        //   走 MEDIA 时音量受「媒体音量」控制 —— 很多人媒体音量常驻 0（只在戴耳机时调），
+        //   于是键盘音听起来还是「没声」；SONIFICATION 走系统音效音量，且不会被听歌音量带偏。
+        AudioAttributes attributes = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build();
+        mSoundPool = new SoundPool.Builder()
+                .setMaxStreams(5) // 允许同时播放 5 个声音（防止连打时截断）
+                .setAudioAttributes(attributes)
+                .build();
+        mSoundPool.setOnLoadCompleteListener(new SoundPool.OnLoadCompleteListener() {
+            @Override
+            public void onLoadComplete(SoundPool soundPool, int sampleId, int status) {
+                if (status != 0) {
+                    Log.e("SoundHelper", "加载失败！ID: " + sampleId + " 状态码: " + status);
+                }
+                if (sampleId != mDefaultSoundId) return;
+                if (status == 0) {
+                    mDefaultSoundFail = 0;
+                    // ★ 2026-11-09：内置默认按键音首次加载是异步的 —— 把触发它的那次按键补播上，
+                    //   否则开机后第一声会无声。
+                    if (mPendingDefaultPlay) {
+                        mPendingDefaultPlay = false;
+                        play(mDefaultSoundId);
+                    }
+                } else {
+                    // 加载失败：复位 id 让下次按键重试；连续失败超限则彻底放弃（退回静音）。
+                    mPendingDefaultPlay = false;
+                    mDefaultSoundId = 0;
+                    if (++mDefaultSoundFail >= DEFAULT_SOUND_MAX_FAIL) {
+                        Log.e("SoundHelper", "内置按键音加载连续失败 " + mDefaultSoundFail + " 次，已放弃");
+                    }
+                }
+            }
+        });
+    }
+
+    /**
+     * ★ 2026-11-09：主题没配 sound_effect 时的内置默认按键音。
+     * 走 SoundPool 播放，完全不依赖系统「触摸音效」开关（国产 ROM 默认关，
+     * 旧回落逻辑 View.playSoundEffect(CLICK) 因此静音）。
+     */
+    public static void playDefault(android.content.Context context) {
+        if (mDefaultSoundFail >= DEFAULT_SOUND_MAX_FAIL) return;   // 已确认不可用，别再空转
+        ensureSoundPool();
+        if (mSoundPool == null) return;
+        if (mDefaultSoundId <= 0) {
+            try {
+                mDefaultSoundId = mSoundPool.load(context, com.osfans.trime.R.raw.key_click, 1);
+                mPendingDefaultPlay = true;
+            } catch (Throwable t) {
+                Log.e("SoundHelper", "内置按键音加载失败", t);
+                mDefaultSoundId = 0;
+                mDefaultSoundFail = DEFAULT_SOUND_MAX_FAIL;
+            }
+            return;
+        }
+        play(mDefaultSoundId);
+    }
+
     public static int loadSound(String soundPath) {
         Log.w("theme", "loadSound: " + soundPath);
-        if (mSoundPool == null) {
-            AudioAttributes attributes = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA) // 提示音类型
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build();
-            mSoundPool = new SoundPool.Builder()
-                    .setMaxStreams(5) // 允许同时播放 5 个声音（防止连打时截断）
-                    .setAudioAttributes(attributes)
-                    .build();
-            mSoundPool.setOnLoadCompleteListener(new SoundPool.OnLoadCompleteListener() {
-                @Override
-                public void onLoadComplete(SoundPool soundPool, int sampleId, int status) {
-                    //if (status != 0) {
-                    // status 为 0 表示成功，非 0 表示失败
-                    Log.e("SoundHelper", "加载失败！ID: " + sampleId + " 状态码: " + status);
-                    //}
-                }
-            });
-        }
+        ensureSoundPool();
         // 检查文件是否存在
         java.io.File file = new java.io.File(soundPath);
         if (!file.exists()) {
@@ -449,6 +500,9 @@ public class ThemeManager {
             mSoundPool.release();
             mSoundPool = null;
         }
+        mDefaultSoundId = 0;
+        mPendingDefaultPlay = false;
+        mDefaultSoundFail = 0;      // 换主题/重载后给内置音一次重新加载的机会
     }
 
     public static Object callFunction(String s, Object... args) {

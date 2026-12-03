@@ -35,7 +35,6 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
-import android.view.SoundEffectConstants;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
@@ -787,12 +786,8 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         }
         // 2. 径向渐变光晕（Screen 混合，中心 25% 亮 → 透明）
         if (t < 1f) {
-            float cx = w * 0.5f, cy = h * 0.55f;
-            float radius2 = Math.max(w, h) * 0.8f;
-            mGlowHaloPaint.setShader(new RadialGradient(cx, cy, radius2,
-                    new int[]{ (mGlowColor & 0x00FFFFFF) | 0x40000000, 0x00000000 },
-                    new float[]{ 0f, 1f }, Shader.TileMode.CLAMP));
-            mGlowHaloPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SCREEN));
+            mGlowHaloPaint.setShader(haloShader(w, h));
+            mGlowHaloPaint.setXfermode(XFER_SCREEN);
             mGlowHaloPaint.setAlpha((int) (fade * 255));
             canvas.drawRect(0, 0, w, h, mGlowHaloPaint);
         }
@@ -800,7 +795,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         if (t < 1f) {
             float travel = glowTravel(t);
             mGlowSquarePaint.setColor(mGlowColor);
-            mGlowSquarePaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SCREEN));
+            mGlowSquarePaint.setXfermode(XFER_SCREEN);
             float minDim = Math.min(w, h);
             for (GlowSquare s : mGlowSquares) {
                 float side = minDim * s.side * glowSquareSize(t);
@@ -820,6 +815,33 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             }
         }
         canvas.restore();
+    }
+
+    /**
+     * ★ 2026-11-09：Screen 混合模式复用同一个 Xfermode 实例。
+     * 原代码在 drawGlow 里每帧 {@code new PorterDuffXfermode(SCREEN)} × 2 —— 按住键时
+     * 60fps 持续分配，叠加 RadialGradient 会造成明显的 GC 抖动/掉帧。Xfermode 是不可变对象，
+     * 全程共用一个就够了。
+     */
+    private static final PorterDuffXfermode XFER_SCREEN =
+            new PorterDuffXfermode(PorterDuff.Mode.SCREEN);
+
+    // 径向渐变缓存：动画期间键宽高与炫光色都不变，没必要每帧重建（RadialGradient 构造较重）
+    private RadialGradient mHaloShader;
+    private float mHaloW, mHaloH;
+    private int mHaloColor;
+
+    private RadialGradient haloShader(float w, float h) {
+        if (mHaloShader != null && mHaloW == w && mHaloH == h && mHaloColor == mGlowColor) {
+            return mHaloShader;
+        }
+        mHaloW = w;
+        mHaloH = h;
+        mHaloColor = mGlowColor;
+        mHaloShader = new RadialGradient(w * 0.5f, h * 0.55f, Math.max(w, h) * 0.8f,
+                new int[]{ (mGlowColor & 0x00FFFFFF) | 0x40000000, 0x00000000 },
+                new float[]{ 0f, 1f }, Shader.TileMode.CLAMP);
+        return mHaloShader;
     }
 
     /** 光色：强调色两侧 ±40° 的五个色相（同 CyIME themedGlowPalette）；强调色近灰返回 null 用七彩池。 */
@@ -1717,7 +1739,10 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         if (sound > 0) {
             ThemeManager.play(sound);
         } else {
-            playSoundEffect(SoundEffectConstants.CLICK);
+            // ★ 2026-11-09：主题没配 sound_effect 时，旧回落 View.playSoundEffect(CLICK)
+            //   依赖系统「触摸音效」开关（国产 ROM 默认关）⇒ 用户开了键盘音也完全没声。
+            //   改用 APK 内置默认按键音（SoundPool 直播），不受系统开关影响，音量走 sound_volume。
+            ThemeManager.playDefault(getContext());
         }
     }
 
@@ -1982,7 +2007,14 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             // 重置状态
             lastDirection = SWIPE_NONE;
             showPreview(false, null);
-            mTrime.onUp(0);
+            // ★★ 2026-11-22：语音键**不能**走 onUp() —— 那是「按住说话」时代的逻辑
+            //   （抬手就 stop）。语音键现在是**开关式**：click 负责 start/stop 切换。
+            //   以前抬手先 onUp→stop（状态变 DONE），紧接着 click 看到 isBusy()=false
+            //   又 start() ⇒ 用户点一下想停止，实际却「停掉上一段 + 开新一段」，
+            //   上一段的字还没定稿就被丢弃。用户实测反馈的正是这个现象。
+            if (!isVoiceKey()) {
+                mTrime.onUp(0);
+            }
         }
         return super.onTouchEvent(event);
     }
@@ -2004,6 +2036,20 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     private float swipeTravelPx() {
         int t = KeyboardPrefs.keySwipeTravel();
         return ThemeManager.dp2px(t >= 0 ? t : 12);
+    }
+
+    /**
+     * ★ 2026-11-22：本键是不是语音键（click 是 VOICE_ASSIST）。
+     * 语音键是开关式语义，抬手时不能走 onUp() 的「松手即停」。
+     */
+    private boolean isVoiceKey() {
+        try {
+            if (mKey == null) return false;
+            Event click = mKey.getClick();
+            return click != null && click.getCode() == android.view.KeyEvent.KEYCODE_VOICE_ASSIST;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     private void handleSwipeEvent(MotionEvent event) {

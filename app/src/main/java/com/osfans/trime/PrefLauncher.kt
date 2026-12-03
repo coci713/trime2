@@ -12,6 +12,7 @@ import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
@@ -26,9 +27,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoFixHigh
+import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.KeyboardAlt
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
@@ -39,14 +43,18 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -55,7 +63,7 @@ import androidx.compose.ui.unit.sp
 import com.androlua.LuaUtil
 import com.osfans.trime.core.DataManager
 import com.osfans.trime.dialog.DeployDialog
-import com.osfans.trime.dialog.ThemeScheduleDialog
+import com.osfans.trime.util.Function
 
 /**
  * ★ 2026-11-04：设置首页改为「曦码（Xime）」式的分组菜单。
@@ -94,7 +102,6 @@ class PrefLauncher : ComponentActivity() {
                     onVirtualKeyboard = {
                         startActivity(Intent(this, KeyboardPrefActivity::class.java))
                     },
-                    onSchedule = { ThemeScheduleDialog(this).show() },
                     onDeploy = ::doDeploy,
                     onTool = { startActivity(Intent(this, ToolActivity::class.java)) },
                 )
@@ -141,7 +148,7 @@ class PrefLauncher : ComponentActivity() {
 
 /** 导航目的地。 */
 private enum class Screen {
-    Home, Theme, Schema
+    Home, Theme, Schema, Stats, Speech
 }
 
 @Composable
@@ -149,24 +156,45 @@ private fun SettingsApp(
     onEnableIme: () -> Unit,
     onPickIme: () -> Unit,
     onVirtualKeyboard: () -> Unit,
-    onSchedule: () -> Unit,
     onDeploy: () -> Unit,
     onTool: () -> Unit,
 ) {
-    var screen by remember { mutableStateOf(Screen.Home) }
+    // ★ 2026-11-09：子页导航 + 返回键    //   「主题与定制 / 输入方案」是同一个 Activity 内的 Compose 页面切换，原来没注册返回回调，
+    //   按返回键/返回手势直接落到 Activity 上 ⇒ 整个设置被 finish（用户看到的就是「直接退出」）。
+    //   这里统一接管：子页返回先回首页，首页才退出。
+    //   状态用 ordinal 存（rememberSaveable）：旋转屏幕 / 切深浅色导致 Activity 重建后
+    //   仍停在原来的子页，而不是被弹回首页。
+    var screenOrdinal by rememberSaveable { mutableIntStateOf(Screen.Home.ordinal) }
+    // ★ 2026-11-26：定时换主题改为 Compose 对话框，由 SettingsApp 自己控制显隐
+    var showSchedule by rememberSaveable { mutableStateOf(false) }
+    // getOrElse：万一将来枚举顺序变了、旧进程恢复了越界序号，也别崩，退回首页
+    val screen = Screen.entries.getOrElse(screenOrdinal) { Screen.Home }
+
+    BackHandler(enabled = screen != Screen.Home) {
+        screenOrdinal = Screen.Home.ordinal
+    }
+
     when (screen) {
         Screen.Home -> SettingsHomeScreen(
             onEnableIme = onEnableIme,
             onPickIme = onPickIme,
-            onTheme = { screen = Screen.Theme },
+            onTheme = { screenOrdinal = Screen.Theme.ordinal },
             onVirtualKeyboard = onVirtualKeyboard,
-            onSchedule = onSchedule,
-            onSchemaMenu = { screen = Screen.Schema },
+            onSchedule = { showSchedule = true },
+            onSchemaMenu = { screenOrdinal = Screen.Schema.ordinal },
+            onStats = { screenOrdinal = Screen.Stats.ordinal },
+            onSpeech = { screenOrdinal = Screen.Speech.ordinal },
             onDeploy = onDeploy,
             onTool = onTool,
         )
-        Screen.Theme -> ThemeCustomizeScreen(onBack = { screen = Screen.Home })
-        Screen.Schema -> SchemaPage(onBack = { screen = Screen.Home })
+        Screen.Theme -> ThemeCustomizeScreen(onBack = { screenOrdinal = Screen.Home.ordinal })
+        Screen.Schema -> SchemaPage(onBack = { screenOrdinal = Screen.Home.ordinal })
+        Screen.Stats -> TypingStatsPage(onBack = { screenOrdinal = Screen.Home.ordinal })
+        Screen.Speech -> SpeechSettingsPage(onBack = { screenOrdinal = Screen.Home.ordinal })
+    }
+
+    if (showSchedule) {
+        ThemeScheduleDialog(onDismiss = { showSchedule = false })
     }
 }
 
@@ -182,6 +210,8 @@ private fun SettingsHomeScreen(
     onVirtualKeyboard: () -> Unit,
     onSchedule: () -> Unit,
     onSchemaMenu: () -> Unit,
+    onStats: () -> Unit,
+    onSpeech: () -> Unit,
     onDeploy: () -> Unit,
     onTool: () -> Unit,
 ) {
@@ -264,6 +294,22 @@ private fun SettingsHomeScreen(
                         summary = "按时间段自动切换深浅主题",
                         onClick = onSchedule,
                     )
+                    // ★ 2026-12-03：从官方 0.9.5（上游 e131ebda/0fc2cf1a/5025587b）移植的可视化
+                    // 样式编辑器。直接在设置页 startActivity，不穿透 SettingsApp 的回调参数链。
+                    // 注意：SettingsRow.onClick 是非 Composable 的 () -> Unit，LocalContext.current
+                    // 必须在 composable 作用域内先取出（不能写在 lambda 里）。
+                    val editorContext = LocalContext.current
+                    RowDivider()
+                    SettingsRow(
+                        icon = Icons.Outlined.AutoFixHigh,
+                        label = "样式编辑器",
+                        summary = "可视化编辑键盘样式与主题",
+                        onClick = {
+                            editorContext.startActivity(
+                                Intent(editorContext, com.osfans.trime.editor.EditorActivity::class.java)
+                            )
+                        },
+                    )
                 }
             }
 
@@ -279,7 +325,73 @@ private fun SettingsHomeScreen(
                     )
                 }
             }
+
+            // ── 语音输入 ──────────────────────────────────────────────────────
+            // ★ 2026-11-22：豆包同款语音增强（智能整理 / 结束方式 / 波形）独立子页。
+            item { SectionHeader("语音输入") }
+            item {
+                SettingsCard {
+                    SettingsRow(
+                        icon = Icons.Outlined.Mic,
+                        label = "语音转文字",
+                        summary = "智能文字整理 / 分段标点 / 结束方式",
+                        onClick = onSpeech,
+                    )
+                }
+            }
+
+            // ── 使用统计 ──────────────────────────────────────────────────────
+            // ★ 2026-11-21：打字统计从键盘浮层搬到设置页（键盘区只有 ~315dp，放不下
+            //   柱状图和七块内容），这里只留入口，详细数据在子页看。
+            item { SectionHeader("使用统计") }
+            item {
+                SettingsCard {
+                    SettingsRow(
+                        icon = Icons.Outlined.BarChart,
+                        label = "打字统计",
+                        summary = "今天 / 每日字数 / 时段分布 / 效率与累计",
+                        onClick = onStats,
+                    )
+                }
+            }
         }
+    }
+}
+
+/**
+ * ★ 2026-11-22：偏好开关行（直接读写 SharedPreferences）。
+ * 标题与开关同一行垂直居中，说明文字下沉到下一行（和设置页其它行一致）。
+ */
+@Composable
+internal fun PrefSwitch(key: String, title: String, summary: String, default: Boolean) {
+    val ctx = LocalContext.current
+    var checked by remember(key) { mutableStateOf(Function.loadBoolean(ctx, key, default)) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                title,
+                fontSize = 15.sp,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+            Switch(
+                checked = checked,
+                onCheckedChange = {
+                    checked = it
+                    Function.saveBoolean(ctx, key, it)
+                },
+            )
+        }
+        Text(
+            summary,
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp, end = 48.dp),
+        )
     }
 }
 

@@ -13,4 +13,6 @@ public interface RecognizerListener {
     public void onResult(String text);
     public void onError(String msg);
 
+    /** ★ 2026-11-22：录音中的音量等级（0..1），给波形指示条用。默认空实现，不影响其他引擎。 */
+    default void onAudioLevel(float level) { }
 }

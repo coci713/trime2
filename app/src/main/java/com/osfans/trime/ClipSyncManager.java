@@ -704,6 +704,182 @@ public final class ClipSyncManager {
         return r;
     }
 
+    // ─── 词库推送到电脑（2026-11-08，word.lua「推送」按钮）─────────────────────
+    // 独立线程池：不跟剪贴板的轮询/推送抢 m.io（词库上传可能慢，别卡住剪贴板同步）。
+    private static final java.util.concurrent.ExecutorService uploadIo =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    private static volatile String sLastUploadResult = "";
+
+    /**
+     * 把本地文件 POST 到自建接收服务（receive_server.py）。
+     *
+     * <p>供 word.lua 词库面板「推送」按钮调用。目标由 Lua 传入（支持多 IP / 多路径），
+     * 结果写入 {@link #sLastUploadResult}，Lua 侧用 {@link #takeUploadResult()} 轮询取走、
+     * 显示在面板状态文字上（vivo 键盘弹起时 Toast 不显示，必须走面板内反馈）。
+     *
+     * @param filePath 要上传的本地文件（绝对路径）
+     * @param host     目标 IP，如 192.168.0.228
+     * @param port     目标端口，如 5034
+     * @param subPath  服务端保存根下的子目录（可空字符串；决定存到哪个文件夹）
+     * @param fileName 保存的文件名，如 wubi092.dict.yaml
+     */
+    public static void uploadFile(String filePath, String host, int port, String subPath, String fileName) {
+        final ClipSyncManager m = sInstance;
+        if (m == null) return;
+        uploadIo.execute(() -> {
+            String r = m.doUpload(filePath, host, port, subPath, fileName);
+            sLastUploadResult = r;
+            m.dbg("uploadFile -> " + r + "  (" + filePath + " -> " + host + ":" + port
+                    + "/" + (subPath == null ? "" : subPath) + "/" + fileName + ")");
+        });
+    }
+
+    /** 取走「最近一次词库推送结果」（取一次清空；无结果返回空串，Lua 判空继续等）。 */
+    public static String takeUploadResult() {
+        String r = sLastUploadResult;
+        if (r == null || r.isEmpty()) return "";
+        sLastUploadResult = "";
+        return r;
+    }
+
+    /**
+     * 广播发现并推送到【所有】响应的接收服务（手机不填 IP、不弹窗）。
+     *
+     * <p>UDP 255.255.255.255:5035 发 TRIME_PUSH_DISCOVER → 收全部 TRIME_PUSH_OFFER →
+     * 按 host:port/dir 去重后逐个 POST 上传（每台用自己 Python 端 DIRS[0] 的目录）。
+     * 结果写 {@link #sLastUploadResult}，Lua 用 {@link #takeUploadResult()} 取走显示。
+     */
+    public static void discoverAndUpload(String filePath, String fileName) {
+        final ClipSyncManager m = sInstance;
+        if (m == null) return;
+        uploadIo.execute(() -> {
+            String r = m.doDiscoverThenUpload(filePath, fileName);
+            sLastUploadResult = r;
+            m.dbg("discoverAndUpload -> " + r + "  (" + filePath + ")");
+        });
+    }
+
+    private String doDiscoverThenUpload(String filePath, String fileName) {
+        org.json.JSONArray arr = doDiscover();
+        if (arr.length() == 0) return "ERR 未发现接收服务（电脑要先跑 receive_server.py）";
+        java.util.HashSet<String> seen = new java.util.HashSet<>();
+        int ok = 0, fail = 0;
+        long bytes = 0;
+        StringBuilder detail = new StringBuilder();
+        for (int i = 0; i < arr.length(); i++) {
+            try {
+                org.json.JSONObject o = arr.getJSONObject(i);
+                String host = o.getString("host");
+                int port = o.optInt("port", 5034);
+                String dir = o.optString("dir", "");
+                if (dir.isEmpty()) {
+                    org.json.JSONArray dirs = o.optJSONArray("dirs");
+                    if (dirs != null && dirs.length() > 0) dir = dirs.getString(0);
+                }
+                // 同一服务可能对我们发的两次广播各回一个 offer，只推一次
+                if (!seen.add(host + ":" + port + "/" + dir)) continue;
+                String r = doUpload(filePath, host, port, dir, fileName);
+                if (r.startsWith("OK ")) {
+                    ok++;
+                    if (bytes == 0) {
+                        try {
+                            bytes = Long.parseLong(r.substring(3, r.length() - 1).trim());
+                        } catch (Exception ignored) {
+                        }
+                    }
+                } else {
+                    fail++;
+                    if (detail.length() > 0) detail.append(" | ");
+                    detail.append(host).append(' ').append(r);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "doDiscoverThenUpload item: " + e);
+                fail++;
+            }
+        }
+        // 面板状态栏只有一行，失败明细太长会被裁掉 —— 截到 60 字够看出是哪台、什么原因。
+        String d = detail.length() > 60 ? detail.substring(0, 60) + "…" : detail.toString();
+        if (ok == 0) return "失败 " + fail + "台 · " + d;
+        if (fail == 0) return "OK " + ok + "台 " + bytes + "B";
+        return "OK " + ok + "台 / 失败 " + fail + "台 · " + d;
+    }
+
+    private org.json.JSONArray doDiscover() {
+        org.json.JSONArray arr = new org.json.JSONArray();
+        java.net.DatagramSocket s = null;
+        try {
+            s = new java.net.DatagramSocket(0);
+            // 局域网里可能有多台接收服务，窗口放宽到 1.2s 并多发一次广播，避免漏掉响应慢的那台
+            s.setBroadcast(true);
+            byte[] req = "TRIME_PUSH_DISCOVER v1".getBytes("UTF-8");
+            java.net.DatagramPacket p = new java.net.DatagramPacket(req, req.length,
+                    java.net.InetAddress.getByName("255.255.255.255"), 5035);
+            s.send(p);
+            try {
+                Thread.sleep(80);
+            } catch (InterruptedException ignored) {
+            }
+            s.send(p);
+            long end = System.currentTimeMillis() + 1200;
+            byte[] buf = new byte[4096];
+            while (true) {
+                long left = end - System.currentTimeMillis();
+                if (left <= 0) break;
+                // 超时用「剩余时间」而不是固定 1200ms，否则最后一段会白等到超时才退
+                s.setSoTimeout((int) Math.max(1, left));
+                java.net.DatagramPacket rp = new java.net.DatagramPacket(buf, buf.length);
+                try {
+                    s.receive(rp);
+                } catch (java.net.SocketTimeoutException e) {
+                    break;
+                }
+                String msg = new String(rp.getData(), 0, rp.getLength(), "UTF-8");
+                if (!msg.startsWith("TRIME_PUSH_OFFER ")) continue;
+                try {
+                    arr.put(new org.json.JSONObject(msg.substring("TRIME_PUSH_OFFER ".length())));
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "doDiscover: " + e);
+        } finally {
+            if (s != null) s.close();
+        }
+        return arr;
+    }
+
+    private String doUpload(String filePath, String host, int port, String subPath, String fileName) {
+        try {
+            java.io.File f = new java.io.File(filePath);
+            if (!f.exists()) return "ERR 文件不存在";
+            byte[] data;
+            try (java.io.FileInputStream fis = new java.io.FileInputStream(f)) {
+                data = fis.readAllBytes();
+            }
+            String safeSub = subPath == null ? "" : subPath;
+            String safeName = (fileName == null || fileName.isEmpty()) ? "wubi092.dict.yaml" : fileName;
+            String url = "http://" + host + ":" + port + "/upload?path="
+                    + java.net.URLEncoder.encode(safeSub, "UTF-8")
+                    + "&name=" + java.net.URLEncoder.encode(safeName, "UTF-8");
+            Request req = new Request.Builder()
+                    .url(url)
+                    .post(RequestBody.create(MediaType.parse("application/octet-stream"), data))
+                    .build();
+            try (Response resp = client.newCall(req).execute()) {
+                if (resp.isSuccessful()) return "OK " + data.length + "B";
+                return "ERR HTTP " + resp.code();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "doUpload: " + e);
+            // 带上简短原因（超时/拒绝连接/HTTP 码），面板上才看得出是网络还是服务端问题
+            String m = e.getMessage();
+            if (m == null || m.isEmpty()) m = e.getClass().getSimpleName();
+            if (m.length() > 24) m = m.substring(0, 24) + "…";
+            return "ERR " + m;
+        }
+    }
+
     private void dbg(String msg) {
         try {
             java.io.File f = new java.io.File(appContext.getExternalFilesDir(null), "toast_debug.txt");

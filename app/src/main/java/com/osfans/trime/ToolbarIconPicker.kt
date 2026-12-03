@@ -410,9 +410,14 @@ internal fun loadToolbarIcons(context: Context): List<ToolbarIconData> {
     } catch (t: Throwable) {
         log.appendLine("OUTER FAIL ${t.javaClass.simpleName}: ${t.message}")
     }
-    // 落盘调试（vivo 吞 logcat，只能写文件取证）
-    runCatching {
-        File(context.getExternalFilesDir(null), "tb_debug.txt").writeText(log.toString())
+    // 落盘调试（vivo 吞 logcat，只能写文件取证）。
+    // ★ 2026-11-09：只在真的解析失败时才写 —— 这个函数在「虚拟键盘」页是 remember(theme)
+    //   触发的，正常路径每次进设置都要跑一遍，无条件写文件纯属浪费主线程 I/O。
+    val logText = log.toString()
+    if (logText.contains("FAIL")) {
+        runCatching {
+            File(context.getExternalFilesDir(null), "tb_debug.txt").writeText(logText)
+        }
     }
     return out
 }

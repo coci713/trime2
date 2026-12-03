@@ -25,6 +25,7 @@ import android.widget.TextView;
 
 import androidx.core.content.ContextCompat;
 
+import com.osfans.trime.Config;
 import com.osfans.trime.R;
 import com.osfans.trime.RootInputView;
 import com.osfans.trime.TrimeService;
@@ -670,7 +671,17 @@ public class SwitchBoard {
         List<String> opts = sw.getOptions();
         String name = sw.getName();
         if (name != null && !name.isEmpty()) {
-            Rime.setRimeOption(name, !Rime.getRimeOption(name));
+            boolean nv = !Rime.getRimeOption(name);
+            Rime.setRimeOption(name, nv);
+            // ★ 2026-11-21：释义开关联动浮层。zidian「字典 ⇄ 释义」打开（释义）→ 弹释义浮层；
+            //   关回字典 → 收浮层。顺带收起开关板，免得面板挡着浮层。
+            if (isDefSwitch(name, sw)) {
+                // ★ 释义模式下候选栏不再画 comment（全部走浮层）——先同步标记，
+                //   再弹/收浮层，保证候选栏下一次重 bind 就用新规则。
+                Config.setZidianMode(nv);
+                mService.setDefOverlay(nv);
+                dismiss();
+            }
             return;
         }
         if (opts.isEmpty()) return;
@@ -681,6 +692,17 @@ public class SwitchBoard {
         int next = (cur + 1) % opts.size();
         for (String o : opts) Rime.setRimeOption(o, false);
         Rime.setRimeOption(opts.get(next), true);
+    }
+
+    /** 是否是「释义」开关：option 名为 zidian，或它的两态里出现「释义」。 */
+    private boolean isDefSwitch(String name, RimeSchema.Switch sw) {
+        if ("zidian".equalsIgnoreCase(name)) return true;
+        List<String> st = sw.getStates();
+        if (st == null) return false;
+        for (String s : st) {
+            if (s != null && s.contains("释义")) return true;
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------ 工具

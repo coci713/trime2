@@ -70,6 +70,9 @@ class Speech implements RecognitionListener, RecognizerListener {
     public static final String config = "config";
 
     private final SoundPool mSoundPool;
+    /** ★ 2026-11-22：语音「智能整理 / 撤销」状态管理（上滑润色、下滑撤销）。 */
+    private final com.osfans.trime.speech.VoicePolishManager mPolish =
+            new com.osfans.trime.speech.VoicePolishManager();
     /** 引擎无关的识别器接口（豆包 / vivo 都实现它）。 */
     private Recognizer vSpeech;
     /** ★ 2026-10-22 上游 0.8.4：主题 {@code asr_config} 配了自定义 ASR 服务器时走它（优先于内置引擎）。 */
@@ -560,6 +563,13 @@ class Speech implements RecognitionListener, RecognizerListener {
         //Log.i(TAG, "onRmsChanged: " + rmsdB);
     }
 
+    /** ★ 2026-11-22：自定义引擎（豆包）录音音量 → 波形指示条。 */
+    @Override
+    public void onAudioLevel(float level) {
+        TrimeService trime = TrimeService.getInstance();
+        if (trime != null) trime.setVoiceLevel(level);
+    }
+
     private static String getErrorText(int errorCode) {
         String message;
         switch (errorCode) {
@@ -991,13 +1001,28 @@ class Speech implements RecognitionListener, RecognizerListener {
                 trime.setVoiceComposingText(finalText);
                 trime.finishVoiceComposing();
                 mLastVoiceText = "";
+                // ★ 2026-11-22：整段语音已上屏 ⇒ 记录原文并（若开关开）请求豆包智能整理。
+                mPolish.onVoiceCommitted(trime, finalText);
             } else {
                 trime.commitText(result, false); // ★ 2026-10-19：语音整句提交不进词组词流（否则整句里的词组会乱报）
+                mPolish.onVoiceCommitted(trime, result);
             }
         } else if (mInline) {
             trime.finishVoiceComposing();
             mLastVoiceText = "";
         }
+    }
+
+    /** 语音键上滑：再润色一次（已有润色版就直接切换）。由 TrimeService 转发。 */
+    public void polishRedo() {
+        TrimeService trime = TrimeService.getInstance();
+        if (trime != null) mPolish.redo(trime);
+    }
+
+    /** 语音键下滑：撤销润色，换回原文。由 TrimeService 转发。 */
+    public void polishUndo() {
+        TrimeService trime = TrimeService.getInstance();
+        if (trime != null) mPolish.undo(trime);
     }
 
     @Override

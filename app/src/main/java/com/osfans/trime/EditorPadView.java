@@ -785,7 +785,7 @@ public class EditorPadView extends View {
             case "select_all": return "全选";
             case "home": return "段首";
             case "end": return "段尾";
-            case "delete": return "删除";
+            case "delete": return mSwipeClear ? "清空" : "删除";
             case "enter": return "回车";
             default: return cmd;
         }
@@ -829,6 +829,11 @@ public class EditorPadView extends View {
     /** true = 本次按下已经执行过（含连发），抬起时不再补一次。 */
     private boolean mDownHandled;
 
+    // ★ 2026-11-09：删除键「上滑清空」—— 从删除键竖直上滑 >=SWIPE_UP_DP 即整段清空。
+    private static final float SWIPE_UP_DP = 32f;
+    private float mDownX, mDownY;
+    private boolean mSwipeClear;
+
     private final Runnable mRepeatRunnable = new Runnable() {
         @Override
         public void run() {
@@ -851,6 +856,9 @@ public class EditorPadView extends View {
             case MotionEvent.ACTION_DOWN:
                 mDownCmd = hit(x, y);
                 mDownHandled = false;
+                mSwipeClear = false;
+                mDownX = x;
+                mDownY = y;
                 if (mDownCmd != null && repeatable(mDownCmd)) {
                     doAction(mDownCmd);                 // 立刻响应，别等长按
                     mDownHandled = true;
@@ -859,6 +867,22 @@ public class EditorPadView extends View {
                 invalidate();
                 return true;
             case MotionEvent.ACTION_MOVE: {
+                // ★ 2026-11-09：删除键「上滑清空」。按下的是删除键、手指基本竖直上滑
+                //   且越过阈值 ⇒ 锁定为清空，停掉连发，抬起时整段删光。
+                //   水平滑动手势（从删除键横滑到别的键）不满足竖直条件，照旧走切键逻辑。
+                if ("delete".equals(mDownCmd) && !mSwipeClear) {
+                    float dy = mDownY - y;
+                    float dx = Math.abs(x - mDownX);
+                    float swipeMin = ThemeManager.dp2px(SWIPE_UP_DP);
+                    if (dy >= swipeMin && dx <= dy * 0.9f) {
+                        mSwipeClear = true;
+                        removeCallbacks(mRepeatRunnable);
+                        mDownHandled = true;             // 抬起时不再补执行删除
+                        invalidate();
+                        return true;
+                    }
+                }
+                if (mSwipeClear) return true;            // 已判定上滑，锁住删除键高亮
                 String h = hit(x, y);
                 if (!java.util.Objects.equals(h, mDownCmd)) {
                     mDownCmd = h;
@@ -869,6 +893,15 @@ public class EditorPadView extends View {
                 return true;
             }
             case MotionEvent.ACTION_UP: {
+                if (mSwipeClear) {
+                    mSwipeClear = false;
+                    mDownCmd = null;
+                    mDownHandled = false;
+                    removeCallbacks(mRepeatRunnable);
+                    invalidate();
+                    if (mService != null) mService.editorClearAll();
+                    return true;
+                }
                 String cmd = hit(x, y);
                 String down = mDownCmd;
                 mDownCmd = null;
@@ -882,6 +915,7 @@ public class EditorPadView extends View {
             case MotionEvent.ACTION_CANCEL:
                 mDownCmd = null;
                 mDownHandled = false;
+                mSwipeClear = false;
                 removeCallbacks(mRepeatRunnable);
                 invalidate();
                 return true;
@@ -894,6 +928,7 @@ public class EditorPadView extends View {
         removeCallbacks(mRepeatRunnable);   // 面板被摘掉时别留连发任务
         mDownCmd = null;
         mDownHandled = false;
+        mSwipeClear = false;
         super.onDetachedFromWindow();
     }
 

@@ -17,6 +17,7 @@ import android.graphics.PixelFormat;
 import android.net.Uri;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.hardware.input.InputManager;
 import android.inputmethodservice.InputMethodService;
 import android.os.Build;
 import android.os.Handler;
@@ -28,7 +29,9 @@ import android.text.InputType;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -86,6 +89,8 @@ import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -103,6 +108,40 @@ public class TrimeService extends InputMethodService {
     private AlertDialog mOptionsDialog;
     private CharSequence lastCommittedText;
     private InlineModeType inlinePreedit = InlineModeType.INLINE_NONE;
+
+    // ★ 2026-11-21 打字统计 · 实际击键码长：
+    //   mCodeKeys 是「上一次上屏以来敲了几个编码键（字母）」，上屏时取走并清零。
+    //   为什么不读 Rime.getLastRawInput()：自动上屏发生在**按键处理的那一瞬间**，
+    //   处理完码串已经被清空，那个缓存还停在上一次的值 ⇒ 每字少算一个键
+    //   （三码字会被算成 2 码）。自己数按键没有这个时序问题。
+    //   mPendingSelectCost 是 selectCandidate() 留下的选字消耗，由紧接着的 commitText 取走。
+    private int mCodeKeys = 0;
+    private int mPendingSelectCost = 0;
+    /**
+     * ★ 2026-11-21：这次上屏是不是「首选」（第一个候选）。
+     *
+     * <p>默认 true —— 空格上屏、自动上屏（码表唯一）本来就都是首选。
+     * 两种情况会翻成 false：
+     * <ul>
+     *   <li>点候选栏里第 2 个及以后的候选（{@link #selectCandidate(int)} 知道 index）</li>
+     *   <li>组合中按下 2~9 / 0 选重（Rime 默认数字键 = 第 n 个候选）</li>
+     * </ul>
+     * 上屏时取走并复位。之所以在「上屏那一刻」判定而不是在按键时累加：
+     * 按数字和候选真的上屏之间可能隔着无效按键，按键侧计数会和上屏次数对不上。
+     */
+    private boolean mPendingSelectFirst = true;
+    /**
+     * ★ 2026-11-21：上一次候选列表的文本（按显示顺序）。
+     *
+     * <p>上屏那一刻拿这次上屏的文本在这份列表里反查位置：第 0 个 = 首选，
+     * 第 1 个往后 = 非首选。这样**不用去猜用户用什么键选重** ——
+     * 空格、数字 1~9、分号、斜杠、逗号、句号，最终都等价于「从候选列表里挑了第几个」。
+     *
+     * <p>为什么这个时机是对的：{@code Rime.emitResponse()} 先发 Commit 消息（type 4）、
+     * 再发 Composition、最后才发候选列表（type 8）。所以处理提交时，这份缓存里还是
+     * 用户刚挑的那一页；等候选列表消息到达才被换成新的。
+     */
+    private String[] mLastCandidates = new String[0];
 
     // ★ 2026-10-17：打字速度统计（算法移植自中文1 trime_pro 的 Trime.getSpeed）
     //   只有「距上次上屏 <5 秒、且本次上屏 <6 字」的连续输入才计入，隔 30 秒重新起算；
@@ -153,6 +192,35 @@ public class TrimeService extends InputMethodService {
     private int mClipboardSize = 300;
     private ArrayList<String> mPhrase;
     private RootInputView mRootInputView;
+
+    // ===== ★ 2026-12-01：实体键盘（外接键盘）输入支持，从上游 1cd15d3 精简移植 =====
+    // 两个系统容器共用同一个 RootInputView：软键盘容器 + 候选栏容器，任何时刻只有一个挂载它。
+    private FrameLayout mSoftInputHost;
+    private FrameLayout mHardwareCandidatesHost;
+    private volatile boolean mHardwareInput;
+    private volatile boolean mInputSessionActive;
+    private boolean mHardwareCandidatesShown;
+    private boolean mHardwareBarDismissed;
+    private boolean mSoftWindowActive;
+    /** 首页设置：连接实体键盘时是否仍显示虚拟键盘（默认 false）。 */
+    static final String PREF_HARDWARE_SOFT_KEYBOARD = "hardware_show_soft_keyboard";
+    private int mObservedKeyboardId = -1;
+    private boolean mPhysicalKeyboardKnown;
+    private boolean mPhysicalKeyboardPresent;
+    private InputManager mInputManager;
+    private final InputManager.InputDeviceListener mKeyboardDevices = new InputManager.InputDeviceListener() {
+        @Override public void onInputDeviceAdded(int id) { onKeyboardDevicesChanged(); }
+        @Override public void onInputDeviceChanged(int id) { onKeyboardDevicesChanged(); }
+        @Override public void onInputDeviceRemoved(int id) {
+            if (mObservedKeyboardId == id) mObservedKeyboardId = -1;
+            onKeyboardDevicesChanged();
+        }
+    };
+    private final Runnable mHardwareCandidatesRunnable = this::refreshHardwareCandidates;
+    // 实体按键的释放事件独立于虚拟按键的 keyUpNeeded，避免混用时相互覆盖。
+    private final HashMap<Long, Integer> mHardwareReleaseKeys = new HashMap<>();
+    private final HashSet<Long> mConsumedHardwareKeys = new HashSet<>();
+
     /** ★ 2026-10-12：⊞「方案开关板」单例（挂在键盘区域原地展开，非对话框）。 */
     private SwitchBoard mSwitchBoard;
     private int orientation;
@@ -188,6 +256,9 @@ public class TrimeService extends InputMethodService {
         ThemeManager.setTheme(Config.getTheme());
         scheduleThemeSwitch();
         mRootInputView = new RootInputView(this);
+        // ★ 2026-12-01 实体键盘：监听外接键盘插拔，切换软/硬输入模式。
+        mInputManager = (InputManager) getSystemService(INPUT_SERVICE);
+        if (mInputManager != null) mInputManager.registerInputDeviceListener(mKeyboardDevices, mHandler);
         // ★★ 2026-10-22：InputView 在 RootInputView 构造里就把键盘载进来了（那时
         //   getRootInputView() 还是 null，InputView.syncRootKeyboardHeight() 会跳过），
         //   所以这里补一次：让「键盘文件自己声明的总高」（如 26 键 200dp）在首次显示就生效。
@@ -277,6 +348,8 @@ public class TrimeService extends InputMethodService {
     public void onDestroy() {
         // ★ 2026-11-02：打字统计的合并写盘可能还挂着，销毁前兜底落盘，防丢最后几字
         TypingStats.flushIfLoaded();
+        // ★ 2026-12-01 实体键盘：注销设备监听，避免销毁后回调到失效的 Service。
+        if (mInputManager != null) mInputManager.unregisterInputDeviceListener(mKeyboardDevices);
         unregisterClipEvents();
         ClipSyncManager.destroy();
         mHandler.removeCallbacksAndMessages(null);
@@ -293,6 +366,28 @@ public class TrimeService extends InputMethodService {
     @Override
     public void onWindowShown() {
         super.onWindowShown();
+        if (!isActive()) return;
+        syncSoftInputHost();
+        // ★ 2026-12-01 实体键盘：只有确认处于"纯候选模式"（软键盘被抑制且候选栏已显示）
+        //   才跳过软键盘那套；否则一律走原有软键盘流程，避免误判导致虚拟键盘弹不出来。
+        // ★ 2026-12-02：不再依赖 mHardwareCandidatesShown（它是"意图标志"，可能因为
+        //   在候选视图创建前就被置 true 而永远为 true，导致容器一直 GONE）。抑制软键盘时
+        //   一律挂到候选容器并强制可见，然后重新调度一次候选刷新。
+        if (suppressSoftKeyboard()) {
+            mRootInputView.updateNavigationBar(false);
+            if (mSoftInputHost != null) {
+                if (mSoftInputHost.getVisibility() != View.VISIBLE) {
+                    mSoftInputHost.setVisibility(View.VISIBLE);
+                }
+                attachInputRoot(mSoftInputHost, true);
+            }
+            makeWindowTransparent();
+            mHardwareCandidatesShown = false;
+            scheduleHardwareCandidates();
+            return;
+        }
+        showSoftInputRoot();
+        mSoftWindowActive = true;
         panelLog("onWindowShown tag=" + getCustomViewTag());
         showToolbarView(true);
         // ★★ 2026-11-07 修复「编辑盘按方向键就退出 + 底部残留两块色块」：
@@ -318,13 +413,19 @@ public class TrimeService extends InputMethodService {
 
     @Override
     public void onFinishInput() {
+        // ★ 2026-12-01 实体键盘：结束输入会话时清理硬件按键配对状态。
+        mInputSessionActive = false;
+        mHardwareInput = false;
+        mHardwareBarDismissed = false;
+        mHardwareReleaseKeys.clear();
+        mConsumedHardwareKeys.clear();
+        mHandler.removeCallbacks(mHardwareCandidatesRunnable);
         Log.w(TAG, "onFinishInput: " + Rime.isComposing());
         // ★ 2026-11-02：离开输入框时把合并中的打字统计落盘（频率低，不影响手感）
         TypingStats.flushIfLoaded();
-        if (Rime.isComposing()) {
-            onKey(KeyEvent.KEYCODE_ESCAPE, 0);
-            mRime.clearComposition();
-        }
+        clearInputComposition();
+        mRootInputView.clearHardwarePreedit();
+        scheduleHardwareCandidates();
         // ★ 2026-10-27：离开输入框 ⇒ 收掉验证码条并停止短信监听（省电，也避免在别的框里弹）
         mIsCodeField = false;
         dismissSmsCodeBar();
@@ -336,27 +437,307 @@ public class TrimeService extends InputMethodService {
 
     @Override
     public void onWindowHidden() {
+        // ★ 2026-12-01 实体键盘：系统可能先隐藏软键盘窗口，再显示实体键盘候选容器。
+        mHardwareInput = false;
+        boolean hadHardwareCandidates = mHardwareCandidatesShown;
+        mHardwareCandidatesShown = false;
+        if (hadHardwareCandidates && mInputSessionActive) mHardwareBarDismissed = true;
+        mHandler.removeCallbacks(mHardwareCandidatesRunnable);
+        if (isActive()) {
+            mRootInputView.updateNavigationBar(false);
+            requestHardwareCursorUpdates(0);
+        }
         Log.w(TAG, "onWindowHidden: " + Rime.isComposing());
-        if (Rime.isComposing()) {
-            onKey(KeyEvent.KEYCODE_ESCAPE, 0);
-            mRime.clearComposition();
+        boolean switchingToHardware = mInputSessionActive && mSoftWindowActive
+                && !hadHardwareCandidates && suppressSoftKeyboard() && !mHardwareBarDismissed;
+        if (switchingToHardware) scheduleHardwareCandidates();
+        else {
+            clearInputComposition();
+            mRootInputView.clearHardwarePreedit();
+        }
+        if (hadHardwareCandidates) {
+            // 某些系统只隐藏窗口，未清除候选容器可见性。延后清理，避免递归隐藏窗口。
+            mHandler.post(() -> {
+                if (isActive() && !mHardwareCandidatesShown) setCandidatesViewShown(false);
+            });
         }
         super.onWindowHidden();
-        ThemeManager.callFunction("onWindowHidden");
+        if (mSoftWindowActive) ThemeManager.callFunction("onWindowHidden");
+        mSoftWindowActive = false;
         ClipSyncManager.stopPolling();
         if (mSpeech != null)
             mSpeech.destroy();
         mSpeech = null;
     }
 
+    /** 清理输入会话的组字状态；Switcher 方案菜单用 Escape 退出。 */
+    private void clearInputComposition() {
+        if (mRime == null || !mRime.isReady()) return;
+        if (Rime.isComposing()) {
+            if (!mRootInputView.isCandidatesOnly()) onKey(KeyEvent.KEYCODE_ESCAPE, 0);
+            mRime.clearComposition();
+        }
+    }
+
+    /**
+     * ★ 2026-11-28 → 2026-12-01 演进：
+     * 原先这里返回 null（避开"AOSP 对已有 parent 的 CandidateView 再次 addView"崩溃）。
+     * 现在实体键盘支持需要 AOSP 候选栏窗口，改为每次新建空 host 再把共用的 RootInputView
+     * 搬进来（attachInputRoot），不会缓存同一个 View，因此不会触发那个崩溃。
+     */
     @Override
     public View onCreateCandidatesView() {
-        return super.onCreateCandidatesView();
+        // ★ 2026-12-01 实体键盘：返回一个**新建空容器**（不是缓存同一个 View），
+        //   再把共用的 RootInputView 搬进来。这样既支持"接键盘只显示候选栏"，
+        //   又不会重蹈 11-28 那个「对已有 parent 的 View 再次 addView」崩溃。
+        mHardwareCandidatesHost = createInputHost();
+        return mHardwareCandidatesHost;
     }
 
     @Override
     public View onCreateInputView() {
-        return mRootInputView;
+        mSoftInputHost = createInputHost();
+        syncSoftInputHost();
+        return mSoftInputHost;
+    }
+
+    private FrameLayout createInputHost() {
+        FrameLayout host = new FrameLayout(this);
+        host.setClipChildren(false);
+        host.setClipToPadding(false);
+        return host;
+    }
+
+    // ===== 实体键盘支持：设备检测 / 双容器搬移 / 候选刷新（移植自上游 1cd15d3）=====
+
+    private boolean isActive() {
+        return sInstance == this;
+    }
+
+    /** 首页显式切换混合输入模式，不修改 Android 的全局设置。 */
+    void refreshHardwareKeyboardMode() {
+        if (isActive()) {
+            mHardwareBarDismissed = false;
+            updateInputViewShown();
+        }
+    }
+
+    private void observeHardwareKeyboard(KeyEvent event) {
+        int code = event.getKeyCode();
+        InputDevice device = event.getDevice();
+        if (!isKeyboardDevice(device) || code < KeyEvent.KEYCODE_A || code > KeyEvent.KEYCODE_Z
+                || !event.isFromSource(InputDevice.SOURCE_KEYBOARD)) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !device.isExternal()
+                && device.getKeyboardType() != InputDevice.KEYBOARD_TYPE_ALPHABETIC) return;
+        if (mObservedKeyboardId != event.getDeviceId()) {
+            mObservedKeyboardId = event.getDeviceId();
+            mPhysicalKeyboardKnown = false;
+            // 首个真实字母键补足设备识别，先更新显示再交给 Rime 组字。
+            updateInputViewShown();
+        }
+    }
+
+    private boolean hasPhysicalKeyboard() {
+        // 不在每次候选更新时重新枚举输入设备；热插拔、配置变化及首次实体按键会使缓存失效。
+        if (!mPhysicalKeyboardKnown) {
+            mPhysicalKeyboardPresent = detectPhysicalKeyboard();
+            mPhysicalKeyboardKnown = true;
+        }
+        return mPhysicalKeyboardPresent;
+    }
+
+    /** Configuration 和输入设备相互补充，兼容厂商未正确上报实体键盘的情况。 */
+    private boolean detectPhysicalKeyboard() {
+        // ★ 2026-12-01 本地修正：上游"枚举到 external 字母键盘就算实体键盘"在本机会误判——
+        //   vivo 上配对过但未连接的蓝牙键盘仍留在 InputDevice 列表里（isExternal+ALPHAKEY），
+        //   结果软键盘被错误抑制、根本弹不出来。改为：
+        //   ① configuration 明确有硬键盘；或 ② 真正收到过该设备的字母键（mObservedKeyboardId）。
+        //   只有确实在用实体键盘时才切到候选栏模式，纯配对记录不算。
+        // 不信任 configuration / 设备枚举：vivo 上配对未连接的蓝牙键盘会误判，
+        // 导致软键盘被抑制、只有候选栏没有键盘。只有真正收到过实体设备字母键才算。
+        if (mObservedKeyboardId >= 0) return true;
+        return false;
+    }
+
+    private boolean isKeyboardDevice(InputDevice device) {
+        return device != null && !device.isVirtual()
+                && (device.getSources() & InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD
+                && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1 || device.isEnabled());
+    }
+
+    private boolean suppressSoftKeyboard() {
+        // 使用输入法自己的显式选项，默认连接实体键盘时只显示候选。
+        return !Function.loadBoolean(this, PREF_HARDWARE_SOFT_KEYBOARD, false) && hasPhysicalKeyboard();
+    }
+
+    @Override
+    public boolean onEvaluateInputViewShown() {
+        // ★ 2026-12-02 实测（vivo 10AF412H71003U5）：上游在这里返回 false，
+        //   本机会把**整个输入法窗口**判为不可见并隐藏（SurfaceFlinger：
+        //   "InputMethod invisible reason=hidden by parent or layer flag"，
+        //   window isVisible=false / mLastHidden=true），候选栏再怎么画都看不见。
+        //   所以实体键盘抑制软键盘时必须返回 true，让窗口保持可见；
+        //   软键盘本身由 mSoftInputHost 的 GONE 隐藏。
+        if (suppressSoftKeyboard()) return true;
+        return super.onEvaluateInputViewShown();
+    }
+
+    @Override
+    public boolean onShowInputRequested(int flags, boolean configChange) {
+        // ★ 2026-12-02：同理，不能像上游那样返回 false —— 返回 false 会让本机系统
+        //   认为没有显示请求，连候选窗口都不建立。软键盘抑制靠 host 可见性实现。
+        boolean requested = super.onShowInputRequested(flags, configChange);
+        if (suppressSoftKeyboard() && !configChange) {
+            mHardwareBarDismissed = false;
+            scheduleHardwareCandidates();
+        }
+        return requested;
+    }
+
+    /**
+     * ★ 2026-12-02：把 IME 窗口整条链路刷成透明。
+     *
+     * <p>候选栏是浮层，窗口其余区域必须是"透过去"的。只在 onConfigureWindow 里设不够：
+     * 那时 {@code android.R.id.inputArea} 还没创建（findViewById 返回 null），
+     * 主题给输入区铺的底色会留下来 —— 表现就是候选栏下方一整块纯黑。
+     * 所以窗口真正显示后（onWindowShown）再刷一遍。
+     */
+    private void makeWindowTransparent() {
+        Window w = getWindow() == null ? null : getWindow().getWindow();
+        if (w == null) return;
+        w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        w.getDecorView().setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        View area = w.findViewById(android.R.id.inputArea);
+        if (area != null) area.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        if (mSoftInputHost != null) mSoftInputHost.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        if (mRootInputView != null) {
+            mRootInputView.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+            View root = mRootInputView.getInputViewRoot();
+            if (root != null) root.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        }
+    }
+
+    private void syncSoftInputHost() {
+        if (mSoftInputHost != null) {
+            // ★ 2026-12-02：输入视图容器**始终可见**。
+            //   之前实体键盘下把它设 GONE 来"隐藏软键盘"，结果连承载候选栏的容器一起隐藏了。
+            //   现在软键盘本身由 RootInputView 的 mRoot(GONE) 控制，容器不需要再藏。
+            if (mSoftInputHost.getVisibility() != View.VISIBLE) {
+                mSoftInputHost.setVisibility(View.VISIBLE);
+            }
+        }
+    }
+
+    private void onKeyboardDevicesChanged() {
+        mPhysicalKeyboardKnown = false;
+        if (isActive()) {
+            mHardwareBarDismissed = false;
+            updateInputViewShown();
+        }
+    }
+
+    private void attachInputRoot(FrameLayout host, boolean candidatesOnly) {
+        if (host == null || mRootInputView == null) return;
+        mRootInputView.setCandidatesOnly(candidatesOnly);
+        if (mRootInputView.getParent() == host) return;
+        ViewParent old = mRootInputView.getParent();
+        if (old instanceof ViewGroup) ((ViewGroup) old).removeView(mRootInputView);
+        host.addView(mRootInputView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                candidatesOnly ? getHeight() : ViewGroup.LayoutParams.MATCH_PARENT, Gravity.BOTTOM));
+        mRootInputView.requestApplyInsets();
+    }
+
+    private boolean isSoftInputAreaVisible() {
+        // isInputViewShown() 在部分系统版本中表示整个 IME 窗口，候选窗口也会返回 true。
+        View frame = getWindow().findViewById(android.R.id.inputArea);
+        return !suppressSoftKeyboard() && isShowInputRequested() && frame != null
+                && frame.getVisibility() == View.VISIBLE && mSoftInputHost != null
+                && mSoftInputHost.getVisibility() == View.VISIBLE;
+    }
+
+    private void showSoftInputRoot() {
+        attachInputRoot(mSoftInputHost, false);
+        if (mRootInputView != null) mRootInputView.updateNavigationBar(true);
+        if (mHardwareCandidatesShown) {
+            mHardwareCandidatesShown = false;
+            setCandidatesViewShown(false);
+        }
+    }
+
+    private void scheduleHardwareCandidates() {
+        // Native 回调可能来自 rime-main；不能在回调中操作窗口或等待 JNI。
+        if (!isActive()) return;
+        mHandler.removeCallbacks(mHardwareCandidatesRunnable);
+        mHandler.post(mHardwareCandidatesRunnable);
+    }
+
+    private void refreshHardwareCandidates() {
+        if (!isActive() || mRootInputView == null) return;
+        syncSoftInputHost();
+        // 没在用实体键盘 ⇒ 确保 RootInputView 挂在软键盘容器，不做候选栏切换。
+        if (!suppressSoftKeyboard() && !mHardwareInput) {
+            if (mRootInputView.getParent() != mSoftInputHost) showSoftInputRoot();
+            return;
+        }
+        if (isSoftInputAreaVisible() && isInputViewShown()) {
+            showSoftInputRoot();
+            return;
+        }
+        mRootInputView.updateNavigationBar(false);
+        boolean composing = isComposing() || Rime.hasMenu();
+        boolean show = mInputSessionActive && !mHardwareBarDismissed && canCompose
+                && mRime != null && mRime.isReady()
+                && (hasPhysicalKeyboard() || (mHardwareInput && composing));
+        if (show != mHardwareCandidatesShown) {
+            mHardwareCandidatesShown = show;
+            // 由系统控制候选窗口的显示和隐藏，不调用 showSoftInput。
+            setCandidatesViewShown(show);
+        }
+        if (show) {
+            // ★ 2026-12-02：候选栏改挂到**输入视图容器**，不再走 candidates 视图。
+            //   candidatesArea 的可见性由系统内部 mShowCandidates 控制，在这台 vivo 上
+            //   实测会一直是 GONE（hostVis=VISIBLE 但 isShown()=false），候选栏排好位置
+            //   却画不出来。输入视图走的是 IME 窗口的正常显示路径，容器一定在窗口里。
+            //   软键盘本身由 RootInputView 的 mRoot(GONE) 隐藏，只留候选栏。
+            if (mSoftInputHost != null) {
+                if (mSoftInputHost.getVisibility() != View.VISIBLE) {
+                    mSoftInputHost.setVisibility(View.VISIBLE);
+                }
+                attachInputRoot(mSoftInputHost, true);
+            }
+            // 顺带把 candidates 容器也扶正，避免它残留 GONE 影响触摸区域。
+            if (mHardwareCandidatesHost != null
+                    && mHardwareCandidatesHost.getVisibility() != View.VISIBLE) {
+                mHardwareCandidatesHost.setVisibility(View.VISIBLE);
+            }
+            showToolbarView(!composing);
+        } else if (mHardwareCandidatesShown) {
+            mHardwareCandidatesShown = false;
+            setCandidatesViewShown(false);
+        }
+    }
+
+    @Override
+    public void updateInputViewShown() {
+        super.updateInputViewShown();
+        syncSoftInputHost();
+        if (mRootInputView != null && isActive()) scheduleHardwareCandidates();
+    }
+
+    @Override
+    public void onStartCandidatesView(EditorInfo info, boolean restarting) {
+        super.onStartCandidatesView(info, restarting);
+        // ★ 2026-12-02：候选栏已改挂输入视图容器，这里只需重新调度一次刷新。
+        if (!isActive() || isSoftInputAreaVisible()) return;
+        scheduleHardwareCandidates();
+        requestHardwareCursorUpdates(InputConnection.CURSOR_UPDATE_MONITOR | InputConnection.CURSOR_UPDATE_IMMEDIATE);
+    }
+
+    /** 通过 InputConnection 请求光标锚点（InputMethodService 无此方法，需走 IC）。 */
+    private void requestHardwareCursorUpdates(int flags) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic != null) ic.requestCursorUpdates(flags);
     }
 
     /**
@@ -377,8 +758,20 @@ public class TrimeService extends InputMethodService {
     @Override
     public void onConfigureWindow(Window win, boolean isFullscreen, boolean isCandidatesOnly) {
         super.onConfigureWindow(win, isFullscreen, isCandidatesOnly);
+        // CyIME 同款：窗口整屏，内容才能用 translation 浮到任意位置而不被裁切
         win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        win.setFormat(PixelFormat.RGBA_8888);
+        // ★ 2026-12-02：必须用 TRANSLUCENT（半透明），不能用 RGBA_8888。
+        //   RGBA_8888 在 WindowManager 看来仍是**不透明**格式，窗口没被绘制到的区域
+        //   会按黑底填充 —— 短信里候选栏下方那整块纯黑就是这么来的。
+        win.setFormat(PixelFormat.TRANSLUCENT);
+        // 实体键盘候选栏是浮层，窗口其余区域必须透明。
+        win.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        win.getDecorView().setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        win.setDimAmount(0f);
+        // 输入区容器也可能带主题底色，一并清掉。
+        View inputArea = win.findViewById(android.R.id.inputArea);
+        if (inputArea != null) inputArea.setBackgroundColor(android.graphics.Color.TRANSPARENT);
     }
 
     @Override
@@ -451,6 +844,12 @@ public class TrimeService extends InputMethodService {
     @Override
     public void onComputeInsets(InputMethodService.Insets outInsets) {
         super.onComputeInsets(outInsets);
+        if (mRootInputView == null || !isActive()) return;
+        // ★ 2026-12-01 实体键盘：候选窗口不压缩应用高度，透明区域不吞掉应用点击。
+        if (mRootInputView.isCandidatesOnly() || suppressSoftKeyboard()) {
+            computeHardwareCandidateInsets(outInsets);
+            return;
+        }
         outInsets.contentTopInsets = outInsets.visibleTopInsets;
         View mRoot = mRootInputView.getRoot();
         if (mRoot == null) return;
@@ -488,9 +887,62 @@ public class TrimeService extends InputMethodService {
         outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION;
     }
 
+    /**
+     * ★ 2026-12-01 实体键盘：只让候选栏/preedit/云候选区域可触摸，其余交还应用。
+     *
+     * <p>★ 2026-12-02 参考 CyIME（Cyletix/CyIME）`computeImeInsets` 的 compact 分支：
+     * 浮条**没贴底边时上报「不占地方」**（content/visible 都给 height），
+     * 这样应用完全不平移，也就不存在「候选栏上移 → 应用平移 → 光标变 → 候选栏再上移」
+     * 的追跑死循环；浮条照样能画出来（窗口没被隐藏时 visibleInsets 不会裁剪绘制）。
+     * 只有浮条贴着屏幕底边（≤24dp）时才上报占用，应用才会把输入框抬到它上方。
+     */
+    private void computeHardwareCandidateInsets(Insets outInsets) {
+        View decor = getWindow().getWindow().getDecorView();
+        int height = decor.getHeight() > 0 ? decor.getHeight() : getHeight();
+        boolean candidatesOnly = mRootInputView.isCandidatesOnly();
+        View bar = candidatesOnly ? mRootInputView.getRoot() : null;
+
+        int barTop = height;
+        int barBottom = height;
+        if (bar != null) {
+            int[] loc = getLocationInWindow(bar);
+            if (loc[1] > 0) {
+                barTop = Math.min(height, loc[1]);
+                barBottom = Math.min(height, loc[1] + bar.getHeight());
+            }
+        }
+        int nearBottomPx = (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 24,
+                getResources().getDisplayMetrics());
+        int reserve = (bar != null && height - barBottom <= nearBottomPx) ? barTop : height;
+
+        outInsets.contentTopInsets = reserve;
+        outInsets.visibleTopInsets = reserve;
+        outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION;
+        outInsets.touchableRegion.setEmpty();
+        if (candidatesOnly) {
+            // 只把真正可见的几块并进去，浮条与光标之间的透明区域必须继续把触摸交给应用。
+            addTouchableView(outInsets, bar);
+            addTouchableView(outInsets, mRootInputView.getPreedit());
+            addTouchableView(outInsets, mRootInputView.getCloud());
+        }
+        if (decor.getWidth() > 0)
+            outInsets.touchableRegion.op(new Rect(0, 0, decor.getWidth(), height), android.graphics.Region.Op.INTERSECT);
+    }
+
+    private void addTouchableView(Insets insets, View view) {
+        if (view == null || !view.isShown() || view.getWidth() <= 0 || view.getHeight() <= 0) return;
+        int[] loc = getLocationInWindow(view);
+        insets.touchableRegion.union(new Rect(loc[0], loc[1], loc[0] + view.getWidth(), loc[1] + view.getHeight()));
+    }
+
     @Override
     public void onStartInputView(EditorInfo info, boolean restarting) {
         super.onStartInputView(info, restarting);
+        // ★ 2026-12-01 实体键盘：onCreateInputView 返回的是空 host，必须在这里把共用的
+        //   RootInputView 挂回软键盘容器，否则键盘区域是空的（虚拟键盘弹不出来）。
+        syncSoftInputHost();
+        if (!suppressSoftKeyboard()) showSoftInputRoot();
+        else scheduleHardwareCandidates();
         // ★ 2026-10-28 本地定制：每次弹键盘便宜地比一次时段（没到切换点直接 return），
         //   顺便重排定时器 —— 用户可能刚在设置里改过时间。
         if (ThemeSchedule.applyIfNeeded(this, false)) scheduleThemeSwitch();
@@ -513,6 +965,14 @@ public class TrimeService extends InputMethodService {
         //   onStartInput 早于 onCreateInputView，那时 mRootInputView 还是 null，
         //   放那边算出来的结果会"post 出去没人接"，验证码条永远不显示。
         updateSmsCodeState(info);
+
+        // ★ 2026-11-21：释义开关还开着 ⇒ 恢复释义浮层（键盘收起时在 onFinishInputView 收掉了）
+        try {
+            boolean zd = Rime.isEngineAvailable() && Rime.getRimeOption(DefOverlay.OPTION);
+            Config.setZidianMode(zd);   // 进程重启后静态缓存会丢，这里按真实 option 同步一次
+            if (zd) setDefOverlay(true);
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
@@ -520,6 +980,8 @@ public class TrimeService extends InputMethodService {
         super.onFinishInputView(finishingInput);
         // ★ 2026-10-12：键盘收起时一并收掉「方案开关板」，避免残留浮层。
         if (mSwitchBoard != null) mSwitchBoard.dismiss();
+        // ★ 2026-11-21：释义浮层同样跟着收（否则会留在应用界面上）
+        setDefOverlay(false);
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) {
             // 退出时显式关闭监听，防止内存泄漏或状态错乱
@@ -537,6 +999,10 @@ public class TrimeService extends InputMethodService {
         //if (BuildConfig.DEBUG)
             android.util.Log.w(TAG, "onStartInput: " + attribute + ":" + restarting);
         super.onStartInput(attribute, restarting);
+        // ★ 2026-12-01 实体键盘：进入输入会话，允许硬件按键处理与候选栏显示。
+        mInputSessionActive = true;
+        mHardwareBarDismissed = false;
+        mPhysicalKeyboardKnown = false;
         // ★ 2026-11-07：换 app（包名变了）⇒ 收起上一个 app 残留的自定义面板。
         //   这是 onWindowShown 不再无条件清理之后，面板唯一的「自动关闭」出口：
         //   同一 app 内换输入框不动面板（编辑盘可以一直留着），换 app 才清。
@@ -662,7 +1128,112 @@ public class TrimeService extends InputMethodService {
     }
 
     // 5. 事件处理逻辑 (Event & Key Handling)
+    /**
+     * ★ 2026-11-21：统计「这一次按键」—— 按键次数 / 删除键 / 编码键数。
+     *
+     * <p>必须在 {@link #onEvent(Event)} 的最前面调用：后面几条分支都会提前 return
+     * （提交、语音定稿…），挂在中间就会漏计。
+     *
+     * <p>⚠️ 字母键有**两条**到达路径，都要认：
+     * <ul>
+     *   <li>主题里写 {@code key: a} ⇒ Event 带 code = KEYCODE_A，text 为空</li>
+     *   <li>主题里写 {@code click: a} ⇒ Event 带 text = "a"，code 为 0</li>
+     * </ul>
+     * 只认 text 会让「用 key 定义字母」的主题一个键都数不到（实测码长直接空白）。
+     *
+     * <p>只统计打字相关的键：字母、删除、空格。工具栏按钮/功能键不算，
+     * 这样「删除键占比 = 删除 ÷ 按键」才有意义。
+     */
+    private void noteTypingKey(Event event) {
+        if (event == null) return;
+        try {
+            String t = event.getText();
+            int code = event.getCode();
+            char ch = 0;
+            if (!TextUtils.isEmpty(t) && t.length() == 1) {
+                ch = t.charAt(0);
+            } else if (code >= KeyEvent.KEYCODE_A && code <= KeyEvent.KEYCODE_Z) {
+                // key 定义的字母键：code 就是 KEYCODE_A..Z，换成小写字母
+                ch = (char) ('a' + (code - KeyEvent.KEYCODE_A));
+            }
+            if (ch != 0 && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'))) {
+                TypingStats.get(this).onKey(ch, false);
+                mCodeKeys++;
+                return;
+            }
+            if (code == KeyEvent.KEYCODE_DEL) {
+                TypingStats.get(this).onKey(code, true);
+                if (mCodeKeys > 0) mCodeKeys--;
+                return;
+            }
+            // 空格：算一次按键，但不算编码键（它正是「选字键」）
+            if (code == KeyEvent.KEYCODE_SPACE || " ".equals(t)) {
+                TypingStats.get(this).onKey(code, false);
+                return;
+            }
+            // ★ 2026-11-21：选重键 —— 组合中按 ; ' , . / 或数字 = 从候选栏挑第 n 个上屏。
+            //   wubi092 的 key_binder：分号→第2、斜杠→第2、逗号/句号→第3、单引号→第4。
+            //   这些键上屏的是「被选中的候选」，不是标点本身 —— 必须在**按键层面**标记为非首选。
+            //   ⚠️ 不能靠「候选列表反查」：本机开着 paging_mode，Rime 发的是 CandidateMenuMessage，
+            //      而缓存只挂在 CandidateListMessage 上 ⇒ mLastCandidates 恒为空，反查永远失败。
+            //   ⚠️ 必须用 isComposing() 门控：同样的键在非组合状态是普通标点输入，不算选重。
+            if (isComposing()) {
+                int idx = ch != 0 ? selectIndexByChar(ch) : -1;
+                if (idx < 0) idx = selectIndexByCode(code);
+                if (idx >= 0) {
+                    mPendingSelectFirst = (idx == 0);
+                    mPendingSelectCost = 1;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * 选重键 → 候选序号（0-based，即 -1 表示不是选重键）。
+     * 映射照抄 wubi092.schema.yaml 的 key_binder，改键位时这里要跟着改。
+     */
+    private static int selectIndexByChar(char ch) {
+        switch (ch) {
+            case ';':   // semicolon → send 2（第 2 个 → index 1）
+            case '/':   // slash      → send 2
+                return 1;
+            case ',':   // comma      → send 3（第 3 个 → index 2）
+            case '.':   // period     → send 3
+                return 2;
+            case '\'':  // apostrophe → send 4（第 4 个 → index 3）
+                return 3;
+            case '1': return 0;
+            case '2': return 1;
+            case '3': return 2;
+            case '4': return 3;
+            case '5': return 4;
+            case '6': return 5;
+            case '7': return 6;
+            case '8': return 7;
+            case '9': return 8;
+            case '0': return 9;
+            default: return -1;
+        }
+    }
+
+    /** 同 {@link #selectIndexByChar(char)}，但参数是 Android KEYCODE（text 为空时走这条）。 */
+    private static int selectIndexByCode(int code) {
+        if (code == KeyEvent.KEYCODE_SEMICOLON || code == KeyEvent.KEYCODE_SLASH) return 1;
+        if (code == KeyEvent.KEYCODE_COMMA || code == KeyEvent.KEYCODE_PERIOD) return 2;
+        if (code == KeyEvent.KEYCODE_APOSTROPHE) return 3;
+        if (code >= KeyEvent.KEYCODE_1 && code <= KeyEvent.KEYCODE_9) {
+            return code - KeyEvent.KEYCODE_1;
+        }
+        if (code == KeyEvent.KEYCODE_0) return 9;
+        return -1;
+    }
+
     public void onEvent(Event event) {
+        // ★★ 2026-11-21：软键盘**唯一**的按键入口就是这里（KeyView → mTrime.onEvent）。
+        //   之前把打字统计挂在 onKey() 上是错的 —— 那个方法只有剪贴板面板和符号面板会调，
+        //   普通字母键一个都不经过它，所以「按键次数」长期偏小、码长也数不准。
+        noteTypingKey(event);
         // ★★ 2026-10-12 本地定制：按了任意键（含工具栏按钮）⇒ 收起工具栏上的剪贴板建议条，
         //   恢复正常按钮（用户要求：「如果我做了其它的点击动作比如按了按钮，内容消失」）。
         dismissClipboardSuggestion();
@@ -729,6 +1300,12 @@ public class TrimeService extends InputMethodService {
                         else
                             CandidatesManager.filterStroke(opt, event.getLabel());
                         filterCandidate();
+                    } else if (cmd.equals("voice_polish")) {
+                        // ★ 2026-11-22：语音键上滑 → 智能整理（把刚上屏的语音整段润色）
+                        if (mSpeech != null) mSpeech.polishRedo();
+                    } else if (cmd.equals("voice_undo")) {
+                        // ★ 2026-11-22：语音键下滑 → 撤销整理（换回原文）
+                        if (mSpeech != null) mSpeech.polishUndo();
                     } else if (cmd.equals("editor_pad")) {
                         // ★ 2026-11-05：工具栏「编辑盘」按钮 → 弹出 CyIME 式编辑盘；再点一次关闭
                         if (mRootInputView != null) {
@@ -842,6 +1419,9 @@ public class TrimeService extends InputMethodService {
     }
 
     public void onKey(int keyCode, int mask) {
+        // ★ 2026-11-21：按键统计**不在这里做** —— 这个方法是 onEvent() 的 default 分支
+        //   调进来的（字母键走的正是这条路），在这里再计一次会翻倍。
+        //   统一在 onEvent() 最前面的 noteTypingKey() 里数。
         // ★ 2026-10-12：物理/硬件按键同样收起剪贴板建议条
         dismissClipboardSuggestion();
         // ★★ 2026-10-29：语音识别中按删除 ⇒ 先把已识别的字定稿，再让编辑器照常删一个字。
@@ -881,13 +1461,42 @@ public class TrimeService extends InputMethodService {
         sendDownUpKeyEvents(keyCode, mask);
     }
 
+    /** 软键（虚拟键盘）默认 virtual=true。 */
     private boolean handleKey(int keyCode, int mask) {
+        return handleKey(keyCode, mask, true);
+    }
+
+    /**
+     * ★ 2026-12-02 参考上游：handleKey 增加 {@code virtual} 区分实体/软键。
+     *
+     * <p>实体键盘（{@code onKeyEvent}）传 {@code false}；软键默认 {@code true}。
+     * {@code virtual} 会透传给 {@code processKeyAsync}/{@code onRimeKey}，
+     * 最终进入 Key 消息，让下游能区分按键来源。
+     */
+    private boolean handleKey(int keyCode, int mask, boolean virtual) {
         keyUpNeeded = false;
         //if(keyCode==KeyEvent.KEYCODE_DPAD_LEFT&&mRootInputView.prevCandidate())
         //    return true;
         //if(keyCode==KeyEvent.KEYCODE_DPAD_RIGHT&&mRootInputView.nextCandidate())
         //    return true;
-        if (onRimeKey(Event.getRimeEvent(keyCode, mask))) {
+        int[] event = Event.getRimeEvent(keyCode, mask);
+        // ★★ 2026-12-02 做1：字母（组词中的数字）走 fire-and-forget，主线程不再同步等引擎。
+        //   仅当：映射到有效 Rime 键 + 组词键 + 非 ascii 模式 + 引擎可用 + **无修饰键**。
+        //   无修饰键必须严格：Ctrl+A（全选）、Ctrl+C/V/X/Z 等组合键要落到下面 handleAction
+        //   （2942 行 selectAll / 复制粘贴撤销），若被乐观消费就永远走不到 ⇒ 功能丢失
+        //   （用户反馈 Q/A 下滑「全选加清空」失效，根因是 Clear={Control_L}{Control+a}{BackSpace}
+        //   的 {Control+a} 被异步路径吞掉）。
+        //   回车/退格/空格/方向键/修饰键同样回落同步（消费判定依赖引擎返回值，不能乐观）。
+        if (event[0] != RimeKey_VoidSymbol
+                && mask == 0
+                && isAsyncFastKey(keyCode)
+                && !Rime.isAsciiMode()
+                && Rime.isEngineAvailable()) {
+            mRime.processKeyAsync(event[0], event[1], virtual);
+            keyUpNeeded = true;
+            return true;
+        }
+        if (onRimeKey(event, virtual)) {
             keyUpNeeded = true;
         } else if (handleAction(keyCode, mask) || handleOption(keyCode) || handleEnter(keyCode) || handleBack(keyCode)) {
             // Handled
@@ -898,6 +1507,21 @@ public class TrimeService extends InputMethodService {
             return false;
         }
         return true;
+    }
+
+    /**
+     * ★ 2026-12-02 做1：判定能否走「不阻塞异步」快速路径的组词键。
+     *
+     * <p>A-Z 恒为组词键（引擎非 ascii 模式下必然消费，构建/延长组词）；
+     * 0-9 仅在组词中才走异步 —— 组词中数字常被引擎消费（选候选/入码），
+     * 而空组词时按数字必须透传给应用插入（否则数字会被吞掉）。
+     *
+     * <p>回车/退格/空格/方向键/修饰键不在此列：它们的消费判定依赖引擎同步返回值
+     * （是否提交/清屏/透传），改乐观消费会破坏语义，保持原同步路径。
+     */
+    private boolean isAsyncFastKey(int keyCode) {
+        if (keyCode >= KeyEvent.KEYCODE_A && keyCode <= KeyEvent.KEYCODE_Z) return true;
+        return keyCode >= KeyEvent.KEYCODE_0 && keyCode <= KeyEvent.KEYCODE_9 && Rime.isComposing();
     }
 
     public void onText(CharSequence text) {
@@ -967,8 +1591,39 @@ public class TrimeService extends InputMethodService {
         if (ic != null) ic.commitText(text, 1);
         recordTypingSpeed(text);
         // ★ 2026-11-01 打字统计：正常上屏计入字数/提交次数
-        try { TypingStats.get(this).onCommit(text, false); } catch (Exception ignored) {}
+        // ★ 2026-11-21 修正码长口径：分子 = 这次**实际敲的编码键 + 选字键**，
+        //   分母 = 本次上屏的汉字数。旧实现拿「a~z 按键总数 ÷ 历史累计字数」，
+        //   分子是本版才开始记的、分母是几万字的历史累计 ⇒ 算出 0.5 这种不可能的值
+        //   （一码一字也至少是 1.0）。现在分子分母同一次上屏，比值必然 ≥ 1。
+        int codeLen = 0;
+        int selectCost = 0;
+        boolean firstPick = true;
+        try {
+            // ⚠️ 不能用 rawInput 是否为空当门槛：自动上屏（码表唯一）那一刻码串已经被清空，
+            //   拿它做判断会把「自动上屏」整批丢掉，而它们恰恰是最典型的首选上屏。
+            //   这里只看「上次上屏以来敲了几个字母」。
+            codeLen = mCodeKeys;
+            if (codeLen > 0) {
+                // 选字消耗：空格/数字/;',./ 选重都只是一次触摸 ⇒ 1 键
+                selectCost = mPendingSelectCost > 0 ? mPendingSelectCost : 1;
+                // ★ 首选判定：只用按键层面记录的 mPendingSelectFirst。
+                //   选重键（数字 2~9/0、; ' , . /）和点候选栏第 2 个及以后，都会在
+                //   noteTypingKey / selectCandidate 里把它翻成 false。
+                //   ⚠️ 不再用 isNonFirstCandidate() 反查候选列表 —— paging_mode 下
+                //      那套缓存恒为空，反查永远返回首选（实测 nonFirstSelects 一直 0）。
+                firstPick = mPendingSelectFirst;
+            }
+        } catch (Exception ignored) {
+        }
+        mCodeKeys = 0;
+        mPendingSelectCost = 0;
+        mPendingSelectFirst = true;
+        try {
+            TypingStats.get(this).onCommit(text, false, codeLen, selectCost, firstPick);
+        } catch (Exception ignored) {
+        }
         if (checkDict) checkDictHint(text, rawInput);
+        // ★ 2026-12-01：移除 11-21 的 stats_debug.txt 临时诊断写盘（日志太多，用户要求清理）
     }
 
     /**
@@ -981,6 +1636,8 @@ public class TrimeService extends InputMethodService {
         lastCommittedText = text;
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) ic.commitText(text, 1);
+        // ★ 2026-11-21：粘贴字数单独统计（不算打字字数，但统计页要显示「粘贴 N 字」）
+        try { TypingStats.get(this).onPaste(text); } catch (Exception ignored) {}
     }
 
     /**
@@ -1246,6 +1903,11 @@ public class TrimeService extends InputMethodService {
             } catch (Exception ignored) {
                 // 输入法还没初始化完 / 工具栏未建 ⇒ 下一轮状态刷新会再刷
             }
+            // ★ 2026-11-21：把速度样本喂给统计（最快速度 / 当前速度）。主线程，安全。
+            try {
+                TypingStats.get(this).onSpeed(speed);
+            } catch (Exception ignored) {
+            }
         });
     }
 
@@ -1269,9 +1931,14 @@ public class TrimeService extends InputMethodService {
     }
 
     private boolean onRimeKey(int[] event) {
+        return onRimeKey(event, true);
+    }
+
+    /** ★ 2026-12-01 实体键盘：virtual=false 表示来自外接键盘的按键。 */
+    private boolean onRimeKey(int[] event, boolean virtual) {
         if (event[0] == RimeKey_VoidSymbol)
             return false;
-        boolean ret = mRime.processKey(event[0], event[1]);
+        boolean ret = mRime.processKey(event[0], event[1], virtual);
         // ★ 2026-10-25：这条日志以前是无条件的，release 包也执行 —— 每次按键一次 Log.w
         //   （字符串拼接 + logd socket 写入），而且是**主线程同步路径**上的开销。
         if (BuildConfig.DEBUG) Log.w(TAG, "onRimeKey: " + ret);
@@ -1304,36 +1971,71 @@ public class TrimeService extends InputMethodService {
         }
     }
 
+    /** 实体按键配对 id：同一设备同一键的按下/抬起共享一个 id。 */
+    private static long hardwareKeyId(KeyEvent event) {
+        return ((long) event.getDeviceId() << 32) | (event.getKeyCode() & 0xffffffffL);
+    }
+
+    private boolean canHandleHardwareKey(int keyCode) {
+        if (!isActive() || !mInputSessionActive || !canCompose || mRime == null || !mRime.isReady()) return false;
+        if (keyCode == KeyEvent.KEYCODE_MENU || keyCode >= Key.getSymbolStart() || Rime.isVoidKeycode(keyCode)) return false;
+        return true;
+    }
+
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        //Log.info("onKeyDown=" + event);
-        if (BuildConfig.DEBUG) android.util.Log.w(TAG, "onKeyDown: " + keyCode);
-        if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER) {
-            try {
-                if (Rime.isComposing()) {
-                    selectCandidate(Rime.getHighlightRimeCandidate());
-                    return true;
-                } else {
-                    onKey(KeyEvent.KEYCODE_ENTER, 0);
+        // ★ 2026-12-01 实体键盘：先观察设备，再按配对机制送进 Rime。
+        if (isActive()) observeHardwareKeyboard(event);
+        if (!canHandleHardwareKey(keyCode)) {
+            // 保留本地原有的 DPAD_CENTER 兜底（在未进入输入会话时也能选字/回车）。
+            if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER) {
+                try {
+                    if (Rime.isComposing()) {
+                        selectCandidate(Rime.getHighlightRimeCandidate());
+                        return true;
+                    } else {
+                        onKey(KeyEvent.KEYCODE_ENTER, 0);
+                    }
+                } catch (Exception e) {
+                    e.printStackTrace();
                 }
-            } catch (Exception e) {
-                e.printStackTrace();
             }
+            return super.onKeyDown(keyCode, event);
         }
-        if (composeEvent(event) && onKeyEvent(event)) {
-            if (BuildConfig.DEBUG) android.util.Log.w(TAG, "onKeyDown:2 " + keyCode);
-            return true;
+        if (keyCode != KeyEvent.KEYCODE_BACK) {
+            mHardwareInput = true;
+            mHardwareBarDismissed = false;
         }
-        return super.onKeyDown(keyCode, event);
+        long id = hardwareKeyId(event);
+        boolean handled;
+        if (KeyEvent.isModifierKey(keyCode)) {
+            // 修饰键只处理一次，避免原 composeEvent + onKeyEvent 重复发送。
+            if (event.getRepeatCount() != 0)
+                return mConsumedHardwareKeys.contains(id) || super.onKeyDown(keyCode, event);
+            mHardwareReleaseKeys.put(id, keyCode);
+            handled = onRimeKey(Event.getRimeEvent(keyCode, 0), false);
+        } else if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER && Rime.isComposing()) {
+            selectCandidate(Rime.getHighlightRimeCandidate());
+            handled = true;
+        } else {
+            handled = onKeyEvent(event);
+        }
+        if (handled && event.getRepeatCount() == 0) mConsumedHardwareKeys.add(id);
+        scheduleHardwareCandidates();
+        return handled || mConsumedHardwareKeys.contains(id) || super.onKeyDown(keyCode, event);
     }
 
     @Override
     public boolean onKeyUp(int keyCode, KeyEvent event) {
-        //Log.info("onKeyUp=" + event);
-        if (composeEvent(event) && keyUpNeeded) {
-            onRelease(keyCode);
-            return true;
+        long id = hardwareKeyId(event);
+        Integer releaseKey = mHardwareReleaseKeys.remove(id);
+        boolean consumed = mConsumedHardwareKeys.remove(id);
+        if (releaseKey != null && isActive() && mInputSessionActive && mRime != null && mRime.isReady()) {
+            onRimeKey(Event.getRimeEvent(releaseKey, Rime.META_RELEASE_ON), false);
+            scheduleHardwareCandidates();
         }
+        // 若按下未被输入法消费，抬起也必须交还应用。
+        if (consumed) return true;
         return super.onKeyUp(keyCode, event);
     }
 
@@ -1384,7 +2086,7 @@ public class TrimeService extends InputMethodService {
         } else { //空格、回車等
             mask = event.getMetaState();
         }
-        ret = handleKey(keyCode, mask);
+        ret = handleKey(keyCode, mask, false);
         if (BuildConfig.DEBUG) android.util.Log.w(TAG, "onKeyDown:3 " + keyCode + ret);
         if (isComposing()) setCandidatesViewShown(canCompose); //藍牙鍵盤打字時顯示候選欄
         return ret;
@@ -1405,7 +2107,13 @@ public class TrimeService extends InputMethodService {
             commitText(((RimeMessage.CommitTextMessage) message).data.getText(),
                     true, mRime.getLastRawInput());
         } else if (message instanceof RimeMessage.SchemaMessage) {
-            mRootInputView.setSchema(((RimeMessage.SchemaMessage) message).getData().getId());
+            String schemaId = ((RimeMessage.SchemaMessage) message).getData().getId();
+            mRootInputView.setSchema(schemaId);
+            // ★ 2026-11-21：统计页「各输入方式」要按方案分桶，这里同步一次当前方案
+            try {
+                TypingStats.get(this).setSchemaId(schemaId);
+            } catch (Exception ignored) {
+            }
             // 切方案：通知词组提醒按新方案的词库在后台重载（主线程零阻塞）
             DictHint.get(this).onSchemaChanged();
         } else if (message instanceof RimeMessage.DeployMessage) {
@@ -1432,7 +2140,11 @@ public class TrimeService extends InputMethodService {
             }
         } else if (message instanceof RimeMessage.CompositionMessage) {
             updateComposing(((RimeMessage.CompositionMessage) message).getData());
-        } else if (message instanceof RimeMessage.CandidateMenuMessage || message instanceof RimeMessage.CandidateListMessage) {
+        } else if (message instanceof RimeMessage.CandidateListMessage) {
+            // ★ 2026-11-21：先缓存候选文本，再刷 UI —— 首选率要靠它反查位置
+            cacheCandidateTexts(((RimeMessage.CandidateListMessage) message).getData());
+            updateCandidate();
+        } else if (message instanceof RimeMessage.CandidateMenuMessage) {
             updateCandidate();
         } else if (message instanceof RimeMessage.OptionMessage) {
             RimeMessage.OptionMessage msg = (RimeMessage.OptionMessage) message;
@@ -1446,6 +2158,11 @@ public class TrimeService extends InputMethodService {
             } else if ("float_mode".equals(msg.getData().getOption())) {
                 Config.setCachedOption("float_mode", msg.getData().isValue());
                 mRootInputView.setFloatMode(msg.getData().isValue());
+            } else if ("zidian".equals(msg.getData().getOption())) {
+                // ★ 2026-11-21：释义开关。开/关都影响候选栏是否画 comment（释义改由浮层显示），
+                //   必须重 bind 一次，否则字间距不会立刻恢复/收紧。
+                Config.setZidianMode(msg.getData().isValue());
+                updateCandidate();
             } else {
                 updateRimeOption();
             }
@@ -1576,7 +2293,6 @@ public class TrimeService extends InputMethodService {
     public void onUpdateCursorAnchorInfo(CursorAnchorInfo cursorAnchorInfo) {
         mRootInputView.onUpdateCursorAnchorInfo(cursorAnchorInfo);
     }
-
 
     @Override
     public void onUpdateSelection(
@@ -1719,6 +2435,26 @@ public class TrimeService extends InputMethodService {
         return mRootInputView.getCandidateView();
     }
 
+    // ═══════════════════════════════════════════════════════════════
+    // ★ 2026-11-21：候选释义浮层（Rime 的 zidian「字典/释义」开关联动）
+    //   用户要求：打开释义开关 → 自动弹出浮层显示当前候选的完整释义；关掉 → 收起。
+    //   挂接点见 SwitchBoard.toggle()（切 zidian 后调 setDefOverlay）。
+    // ═══════════════════════════════════════════════════════════════
+    private DefOverlay mDefOverlay;
+
+    public void setDefOverlay(boolean on) {
+        if (on) {
+            if (mDefOverlay == null) mDefOverlay = new DefOverlay(this);
+            mDefOverlay.show();
+        } else if (mDefOverlay != null) {
+            mDefOverlay.hide();
+        }
+    }
+
+    public boolean isDefOverlayShowing() {
+        return mDefOverlay != null && mDefOverlay.isShowing();
+    }
+
     public void setClipboardSize(int size) {
         mClipboardSize = size;
     }
@@ -1831,6 +2567,43 @@ public class TrimeService extends InputMethodService {
     }
 
     /**
+     * ★ 2026-11-09：编辑盘删除键「上滑清空」—— 把输入框内容整段删光。
+     * 用 setSelection(0,len) + commitText("")，而不是 Ctrl+A / DEL 键事件：
+     * 组合键在部分输入框（短信/搜索）不响应，键事件还可能让焦点跑出输入框
+     * （理由同 {@link #editorMoveToStart()}）。清空后一并复位编辑盘选区锚点。
+     */
+    public void editorClearAll() {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return;
+        boolean batched = false;
+        try {
+            ic.finishComposingText();
+            ExtractedText et = ic.getExtractedText(new ExtractedTextRequest(), 0);
+            int len = (et != null && et.text != null) ? et.startOffset + et.text.length() : 0;
+            // getExtractedText 对超长文本可能只给片段（partial* >= 0）。片段起始不在 0
+            // 就说明前面还有内容，此时按长度清不干净 —— 退回「全选 + 覆盖为空」。
+            boolean partial = et != null && (et.partialStartOffset >= 0 || et.partialEndOffset >= 0);
+            ic.beginBatchEdit();
+            batched = true;
+            if (len > 0 && !partial) {
+                ic.setSelection(0, len);
+            } else if (!ic.performContextMenuAction(android.R.id.selectAll)) {
+                return;     // 既拿不到全长、又不支持全选 ⇒ 不做破坏性操作
+            }
+            ic.commitText("", 1);
+            mEditorSelAnchor = -1;
+        } catch (Exception ignored) {
+        } finally {
+            if (batched) {
+                try {
+                    ic.endBatchEdit();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    /**
      * ★★ 2026-11-01 本地定制：再点一次同一个「切键盘」键 = 回默认键盘。
      *
      * <p>上游 {@link InputView#setKeyboard} 第一句就是
@@ -1852,6 +2625,41 @@ public class TrimeService extends InputMethodService {
 
     private void updateCandidate() {
         mRootInputView.updateCandidate();
+    }
+
+    /** 缓存当前候选列表的文本（首选率反查位置用）。 */
+    private void cacheCandidateTexts(RimeMessage.CandidateListMessage.Data data) {
+        try {
+            CandidateItem[] arr = data == null ? null : data.getCandidates();
+            if (arr == null || arr.length == 0) {
+                mLastCandidates = new String[0];
+                return;
+            }
+            String[] out = new String[arr.length];
+            for (int i = 0; i < arr.length; i++) {
+                out[i] = arr[i] == null ? "" : arr[i].getText();
+            }
+            mLastCandidates = out;
+        } catch (Throwable ignored) {
+            mLastCandidates = new String[0];
+        }
+    }
+
+    /**
+     * 这次上屏的文本是不是候选列表里「第 2 个及以后」的那一项。
+     *
+     * <p>只认**第一次出现**的位置：候选列表里偶尔会有重复文本，取最早那个才不会误判。
+     * 列表为空（自动上屏、没有候选栏）时返回 false ⇒ 算首选。
+     */
+    private boolean isNonFirstCandidate(CharSequence text) {
+        if (text == null) return false;
+        String[] arr = mLastCandidates;
+        if (arr.length <= 1) return false;
+        String t = text.toString();
+        for (int i = 0; i < arr.length; i++) {
+            if (t.equals(arr[i])) return i > 0;
+        }
+        return false;
     }
 
     private void filterCandidate() {
@@ -2089,6 +2897,17 @@ public class TrimeService extends InputMethodService {
 
     // 8. 输入法操作辅助 (Input Helpers)
     public void selectCandidate(int index) {
+        // ★ 2026-11-21：首选率统计 —— index==0 记一次「首选上屏」
+        try {
+            TypingStats.get(this).onCandidateSelected(index == 0);
+        } catch (Exception ignored) {
+        }
+        // ★ 2026-11-21：选字消耗 + 是否首选（算实际击键码长 / 首选率用）。
+        //   圈内口径「首选 +1、第 n 位 +1+n」是给全键盘数字选重算的；
+        //   这是触屏键盘，空格、数字键、点候选都只是**一次触摸** ⇒ 一律按 1 键算，
+        //   不去编一个「第 n 位要 n+1 键」的虚高数字。
+        mPendingSelectCost = 1;
+        mPendingSelectFirst = index == 0;
         mRime.selectCandidate(index);
     }
 
@@ -2825,12 +3644,15 @@ public class TrimeService extends InputMethodService {
     }
 
     private void loadClipboard() {
-        mClipboard = JsonUtil.load(new File(Config.getDataDir(), "clipboard.json"));
+        // ★ 2026-12-01：明文 JSON → App 私有 SQLite（AES-GCM 加密），只迁移一次
+        ClipboardStore.get(this).migrateFromPlainFiles(new File(Config.getDataDir()));
+        mClipboard = new ArrayList<>(ClipboardStore.get(this).load(ClipboardStore.KIND_TEXT));
     }
 
-    /** ★ 2026-10-22 图片剪贴板历史（{@code clipboard_images.json}，只存文件名）。 */
+    /** ★ 2026-12-01 图片剪贴板历史（加密库里只存文件名）。 */
     private void loadClipboardImages() {
-        mClipboardImages = JsonUtil.load(new File(Config.getDataDir(), "clipboard_images.json"));
+        ClipboardStore.get(this).migrateFromPlainFiles(new File(Config.getDataDir()));
+        mClipboardImages = new ArrayList<>(ClipboardStore.get(this).load(ClipboardStore.KIND_IMAGE));
     }
 
     /** 图片历史（完整路径，新的在前）。Lua 剪贴板面板读它画缩略图。 */
@@ -2856,7 +3678,7 @@ public class TrimeService extends InputMethodService {
         for (int i = mClipboardImages.size() - 1; i >= IMAGE_HISTORY_MAX; i--) {
             evicted.add(mClipboardImages.remove(i));
         }
-        JsonUtil.save(new File(Config.getDataDir(), "clipboard_images.json"), mClipboardImages);
+        ClipboardStore.get(this).save(ClipboardStore.KIND_IMAGE, mClipboardImages);
         for (String name : evicted) deleteSyncedFile(name);
     }
 
@@ -2876,7 +3698,7 @@ public class TrimeService extends InputMethodService {
         if (mClipboardImages == null) loadClipboardImages();
         if (i < 0 || i >= mClipboardImages.size()) return;
         String name = mClipboardImages.remove(i);
-        JsonUtil.save(new File(Config.getDataDir(), "clipboard_images.json"), mClipboardImages);
+        ClipboardStore.get(this).save(ClipboardStore.KIND_IMAGE, mClipboardImages);
         deleteSyncedFile(name);
     }
 
@@ -2888,7 +3710,7 @@ public class TrimeService extends InputMethodService {
         if (n == 0) return;
         for (String name : new ArrayList<>(mClipboardImages)) deleteSyncedFile(name);
         mClipboardImages.clear();
-        JsonUtil.save(new File(Config.getDataDir(), "clipboard_images.json"), mClipboardImages);
+        ClipboardStore.get(this).save(ClipboardStore.KIND_IMAGE, mClipboardImages);
         Log.i(TAG, "clearClipboardImages: 清空 " + n + " 张图片历史");
     }
 
@@ -2897,7 +3719,7 @@ public class TrimeService extends InputMethodService {
     public void clearAllClipboard() {
         if (mClipboard != null && !mClipboard.isEmpty()) {
             mClipboard.clear();
-            JsonUtil.save(new File(Config.getDataDir(), "clipboard.json"), mClipboard);
+            ClipboardStore.get(this).save(ClipboardStore.KIND_TEXT, mClipboard);
         }
         clearClipboardImages();
         Log.i(TAG, "clearAllClipboard: 文字 + 图片已全部清空");
@@ -2984,16 +3806,34 @@ public class TrimeService extends InputMethodService {
         for (int size = mClipboard.size() - 1; size >= mClipboardSize; size--) {
             mClipboard.remove(size);
         }
-        JsonUtil.save(new File(Config.getDataDir(), "clipboard.json"), mClipboard);
+        ClipboardStore.get(this).save(ClipboardStore.KIND_TEXT, mClipboard);
     }
 
     public void removeClipboard(int i) {
         mClipboard.remove(i);
-        JsonUtil.save(new File(Config.getDataDir(), "clipboard.json"), mClipboard);
+        ClipboardStore.get(this).save(ClipboardStore.KIND_TEXT, mClipboard);
     }
 
     public List<String> getClipboard() {
         return mClipboard;
+    }
+
+    /** ★ 2026-12-01：剪贴板收藏（Lua 面板专用，数据存加密库，不再落 SD 卡明文）。 */
+    public String getClipboardFavorites() {
+        List<String> lines = ClipboardStore.get(this).load(ClipboardStore.KIND_FAVORITE);
+        StringBuilder sb = new StringBuilder();
+        for (String s : lines) sb.append(s).append('\n');
+        return sb.toString();
+    }
+
+    public void setClipboardFavorites(String data) {
+        List<String> lines = new ArrayList<>();
+        if (data != null) {
+            for (String s : data.split("\n")) {
+                if (!s.isEmpty()) lines.add(s);
+            }
+        }
+        ClipboardStore.get(this).save(ClipboardStore.KIND_FAVORITE, lines);
     }
 
     public void showClipboardView(boolean b) {
@@ -3113,6 +3953,24 @@ public class TrimeService extends InputMethodService {
         if (mRootInputView != null) {
             mRootInputView.setVoiceState(state);
         }
+    }
+
+    /** ★ 2026-11-22：录音音量 → 波形指示条（由 Speech.onAudioLevel 转发）。 */
+    public void setVoiceLevel(float level) {
+        if (mRootInputView != null) mRootInputView.setVoiceLevel(level);
+    }
+
+    /**
+     * ★ 2026-11-22：点波形 = 结束这段录音。
+     *
+     * <p>与语音键的 click 走同一套开关语义（busy ⇒ stop，否则 start），
+     * 但波形只在录音中显示，所以实际永远是「停」。
+     */
+    public void toggleVoiceFromWave() {
+        if (mSpeech == null) return;
+        SpeechLog.i("wave click: busy=" + mSpeech.isBusy());
+        if (mSpeech.isBusy()) mSpeech.stop();
+        else mSpeech.start();
     }
 
     public void restart() {

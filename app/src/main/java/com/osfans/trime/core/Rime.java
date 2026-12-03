@@ -16,12 +16,15 @@ import androidx.core.app.NotificationCompat;
 
 import com.androlua.LuaApplication;
 import com.osfans.trime.BuildConfig;
+import com.osfans.trime.Config;
 import com.osfans.trime.R;
 import com.osfans.trime.TrimeApplication;
 //import com.osfans.trime.core.isStorageAvailable;
 import com.osfans.trime.data.opencc.OpenCCDictManager;
 import com.osfans.trime.util.Function;
 
+import java.io.File;
+import java.io.FileInputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -240,6 +243,18 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
             new java.util.concurrent.atomic.AtomicInteger(0);
     private final int mGeneration = sGeneration.incrementAndGet();
 
+    /**
+     * ★ 2026-12-02 做1：按键代际计数。每投递一次按键（同步或异步）就 +1，
+     * 处理任务在真正执行时若发现已有更新的代际（mInputGeneration 已前进），
+     * 说明本任务是「过期键」，其 composition / candidate / status 刷新一律丢弃，
+     * 只保留 commit（提交是不可丢失的最终态）。
+     *
+     * <p>配合 {@link #processKeyAsync} 的 fire-and-forget：主线程不再等引擎，
+     * 快速连打时中间态被合并，只显示最新一次按键后的候选，杜绝旧键覆盖新键。
+     */
+    private final java.util.concurrent.atomic.AtomicInteger mInputGeneration =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+
     public Rime(Runnable runnable) {
         if (lifecycleImpl.getCurrentState() != RimeLifecycle.State.STOPPED) {
             throw new IllegalStateException("Rime has already been created!");
@@ -385,7 +400,42 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
 
     @Override
     public boolean processKey(int value, long modifiers, boolean isVirtual) {
-        return Boolean.TRUE.equals(withRimeContext(() -> Rime.this.processKeyInner(value, (int) modifiers, isVirtual)));
+        // ★ 2026-12-02 做1：代际在「投递时」递增（与异步路径一致），
+        //   执行时若已有更新键投递，本键按过期丢弃其组成/候选刷新。
+        final int gen = mInputGeneration.incrementAndGet();
+        return Boolean.TRUE.equals(withRimeContext(() ->
+                processKeyInner(value, (int) modifiers, isVirtual, gen)));
+    }
+
+    /**
+     * ★ 2026-12-02 做1：异步投递一个按键到引擎，主线程不等待（fire-and-forget）。
+     *
+     * <p>用于字母/数字这类「引擎几乎必然消费」的组词键：投递后立即返回，
+     * 引擎在后台线程处理，结果经 {@code emitResponse} 异步刷 UI。
+     * 若投递前已有更新的按键，本任务的 composition/candidate/status 会被
+     * {@link #emitResponse(int)} 的过期检查丢弃，只送 commit。
+     *
+     * <p>注意：调用方（{@code handleKey}）已乐观判定本键会被消费并返回 true，
+     * 这里只负责把键送进引擎，不返回消费结果。
+     */
+    public void processKeyAsync(int value, int modifiers, boolean isVirtual) {
+        final int gen = mInputGeneration.incrementAndGet();
+        boolean posted = dispatcher.post(() -> {
+            // 二次检查（与 withRimeContext 一致）：投递到执行之间可能撞上部署/销毁窗口，
+            // 此时 JNI 不可安全调用，直接丢弃本键（部署中打字本就被暂停）。
+            if (!isEngineAvailable()) {
+                if (BuildConfig.DEBUG) {
+                    Log.w("rime", "processKeyAsync: engine unavailable, key dropped gen=" + gen
+                            + " key=" + Integer.toHexString(value));
+                }
+                return;
+            }
+            processKeyInner(value, modifiers, isVirtual, gen);
+        });
+        if (!posted && BuildConfig.DEBUG) {
+            Log.w("rime", "processKeyAsync: dispatcher not running, key dropped gen=" + gen
+                    + " key=" + Integer.toHexString(value));
+        }
     }
 
     @Override
@@ -405,7 +455,9 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
 
     @Override
     public boolean processKey(KeyValue value, KeyModifiers modifiers, boolean isVirtual) {
-        return Boolean.TRUE.equals(withRimeContext(() -> processKeyInner(value.getValue(), modifiers.toInt(), isVirtual)));
+        final int gen = mInputGeneration.incrementAndGet();
+        return Boolean.TRUE.equals(withRimeContext(() ->
+                processKeyInner(value.getValue(), modifiers.toInt(), isVirtual, gen)));
     }
 
     @Override
@@ -609,12 +661,12 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
         return lastRawInput;
     }
 
-    private boolean processKeyInner(int value, int modifiers, boolean isVirtual) {
+    private boolean processKeyInner(int value, int modifiers, boolean isVirtual, int gen) {
         //lastAsciiTipsText = getAsciiTipsText();
         boolean handled = processRimeKey(value, modifiers);
         String raw = getRimeRawInput();
         if (raw != null && !raw.isEmpty()) lastRawInput = raw;
-        emitResponse();
+        emitResponse(gen);
         if (!handled) {
             handleRimeMessage(
                     9, // RimeMessage.MessageType.Key,
@@ -642,8 +694,32 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
         emitResponse(Rime.getRimeCommit());
     }
 
+    /**
+     * ★ 2026-12-02 做1：带代际的响应发射。{@code gen} 为投递该键时的代际，
+     * 执行时若 {@code mInputGeneration} 已前进（更新的键已投递），本键即为过期键。
+     *
+     * <p>过期键的处理：commit 始终发送（提交是最终态，不可丢），
+     * composition / candidate / status 刷新则丢弃 —— 后面更新的键会发来最新状态，
+     * 避免「旧键的候选覆盖新键」的闪变。
+     *
+     * @param gen 投递代际；-1 表示不检查过期（非按键路径，如选字/模拟按键）。
+     */
+    public void emitResponse(int gen) {
+        emitResponse(Rime.getRimeCommit(), gen);
+    }
+
     private void emitResponse(RimeProto.Commit commit) {
+        emitResponse(commit, -1);
+    }
+
+    private void emitResponse(RimeProto.Commit commit, int gen) {
+        // 1) commit 永远送达（无论是否过期）
         handleRimeMessage(4, new Object[]{commit});
+
+        // 2) 过期键：丢弃组成/候选/状态刷新，等更新键的任务发最新状态
+        if (gen != -1 && gen != mInputGeneration.get()) {
+            return;
+        }
 
         RimeProto.Context context = getRimeContext();
         handleRimeMessage(5, new Object[]{context.getComposition()});
@@ -831,10 +907,76 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
             return;
         }
         if (appContext.isStorageAvailable()) {
+            // ★ 2026-11-27 自愈：进程重建（如切换 IME 回中文2）时先清理损坏的用户词库。
+            //   librime 打开损坏的 *.userdb 会在 LevelDb::Open → Fetch 里空指针 SIGSEGV
+            //   （进程被杀/异常退出会让 leveldb 未正常关闭，lost/ 积累损坏数据），
+            //   导致键盘无法唤起、必须进设置跑一次才恢复。见 repairCorruptedUserdb()。
+            repairCorruptedUserdb();
             registerRimeMessageHandler(mMessageHandler);
             lifecycleImpl.emitState(RimeLifecycle.State.STARTING);
             dispatcher.start();
         }
+    }
+
+    /**
+     * ★ 2026-11-27 自愈：启动前检测并隔离损坏的用户词库（leveldb）。
+     *
+     * <p>根因：vivo 后台限制杀掉 IME 进程 / 进程异常退出时，librime 的 *.userdb（leveldb）
+     * 来不及正常关闭，反复累积损坏（lost/ 目录里出现隔离的 log + MANIFEST）。
+     * 下次进程重建（从同文等 IME 切回中文2 会重建进程）打开损坏库，
+     * {@code UserDictionary::Load → LevelDb::Open → MetaFetch → Fetch} 空指针 SIGSEGV，
+     * 进程直接死亡 ⇒ 键盘无法唤起（用户只能"进设置跑一次"触发重建才恢复）。
+     *
+     * <p>检测条件：{@code *.userdb/lost/} 有隔离数据，或 {@code LOG} 含 corruption。
+     * 命中就把整个库改名 {@code <name>.corrupt.bak}（保留现场），librime 启动时自动重建空库
+     * （词频从零积累，但彻底避免启动崩溃）。
+     */
+    private void repairCorruptedUserdb() {
+        try {
+            File userDir = new File(Config.getUserDataDir());
+            File[] dirs = userDir.listFiles();
+            if (dirs == null) return;
+            for (File d : dirs) {
+                if (!d.isDirectory() || !d.getName().endsWith(".userdb")) continue;
+                boolean corrupt = false;
+                File lost = new File(d, "lost");
+                if (lost.isDirectory()) {
+                    String[] ls = lost.list();
+                    if (ls != null && ls.length > 0) corrupt = true;
+                }
+                if (!corrupt) {
+                    File log = new File(d, "LOG");
+                    if (log.isFile() && log.length() > 0) {
+                        byte[] buf = new byte[(int) Math.min(log.length(), 64 * 1024)];
+                        int n;
+                        try (FileInputStream in = new FileInputStream(log)) {
+                            n = in.read(buf);
+                        }
+                        if (n > 0) {
+                            String s = new String(buf, 0, n, "UTF-8");
+                            if (s.contains("Corruption") || s.contains("corruption")) corrupt = true;
+                        }
+                    }
+                }
+                if (corrupt) {
+                    File bak = new File(d.getParent(), d.getName() + ".corrupt.bak");
+                    if (bak.exists()) deleteRecursive(bak);
+                    if (d.renameTo(bak)) {
+                        engineLog("corrupted userdb quarantined -> " + bak.getName());
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            engineLog("repairCorruptedUserdb error: " + t);
+        }
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) deleteRecursive(k);
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
     }
 
     public void finalize() {

@@ -52,8 +52,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.osfans.trime.core.Rime
 import com.osfans.trime.dialog.DeployDialog
-import com.osfans.trime.dialog.OptionsDialog
-import com.osfans.trime.dialog.SchemaGroupDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.compose.foundation.BorderStroke
@@ -94,6 +92,8 @@ internal fun SchemaPage(onBack: () -> Unit) {
     // 当前正在使用的方案（Rime 的 current schema），与「已启用」是两件事：
     // 已启用 = 可以在方案选单里切到，current = 现在实际在用的那个。
     var currentId by remember { mutableStateOf("") }
+    // ★ 2026-11-26：方案相关对话框 Compose 化，由本页统一管理显隐
+    var schemaDlg by remember { mutableStateOf<SchemaDlg?>(null) }
 
     LaunchedEffect(Unit) {
         group = runCatching { Config.getGroup() }.getOrDefault("default")
@@ -129,14 +129,14 @@ internal fun SchemaPage(onBack: () -> Unit) {
                             text = { Text("输入方案选项") },
                             onClick = {
                                 menu = false
-                                OptionsDialog(context).show()
+                                schemaDlg = SchemaDlg.OPTIONS
                             },
                         )
                         DropdownMenuItem(
                             text = { Text("方案组管理") },
                             onClick = {
                                 menu = false
-                                SchemaGroupDialog(context).show()
+                                schemaDlg = SchemaDlg.GROUP
                             },
                         )
                     }
@@ -207,7 +207,7 @@ internal fun SchemaPage(onBack: () -> Unit) {
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { SchemaGroupDialog(context).show() },
+                        .clickable { schemaDlg = SchemaDlg.GROUP },
                     shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
                 ) {
@@ -270,7 +270,23 @@ internal fun SchemaPage(onBack: () -> Unit) {
             }
         }
     }
+
+    when (schemaDlg) {
+        SchemaDlg.OPTIONS -> SchemaOptionsDialog(
+            onManage = { schemaDlg = SchemaDlg.MANAGE },
+            onClose = { schemaDlg = null },
+        )
+        SchemaDlg.MANAGE -> SchemaManageDialog(onClose = { schemaDlg = null })
+        SchemaDlg.GROUP -> SchemaGroupDialog(
+            onPickSchema = { schemaDlg = SchemaDlg.OPTIONS },
+            onClose = { schemaDlg = null },
+        )
+        null -> Unit
+    }
 }
+
+/** 方案相关对话框枚举（Compose 化后由 SchemaPage 统一管理）。 */
+private enum class SchemaDlg { OPTIONS, MANAGE, GROUP }
 
 /** 单个方案卡片：名字 + 状态说明 + 右侧开关。 */
 @Composable

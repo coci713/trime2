@@ -115,6 +115,20 @@ public class DoubaoRecognizer implements Recognizer {
     private long mAudioFrames = 0;
     private long mAudioBytes = 0;
 
+    // ★ 2026-11-23：波形音量的自适应归一化状态（见 computeLevel）
+    //   窗口存最近 5 帧（5×20ms=100ms）的 dBFS，取**中位数**当「当前电平」。
+    //   用中位数而不是瞬时值，是因为静音时单帧会蹦出 -28dB 的尖峰（实测与正常说话同电平），
+    //   中位数能把 1~2 帧的孤立尖峰直接滤掉，而持续说话不会被滤。
+    //   ⚠️ 窗口别开大：之前用 8 帧 × 60ms 采样 = 480ms，太迟钝，跟不上说话节奏。
+    private static final int LVL_WIN = 5;
+    private final float[] mLvlWin = new float[LVL_WIN];
+    private int mLvlWinN = 0;
+    private int mLvlWinPos = 0;
+    private final float[] mLvlSort = new float[LVL_WIN];
+    private float mFloorDb = 0f;      // 噪声地板（0 = 未初始化）
+    private long mAudioMs = 0;        // 本场已采集时长（ms），用于起播预热
+    private long mLastLvlLogMs = -1000;
+
     private boolean mTaskStarted = false;
     private boolean mSessionStarted = false;
     private boolean mSessionFinished = false;
@@ -317,6 +331,12 @@ public class DoubaoRecognizer implements Recognizer {
             mOpusFrames = 0;
             mAudioFrames = 0;
             mAudioBytes = 0;
+            // 波形音量状态也要清：窗口里残留上一场的 dB 会让噪声地板判断错位
+            mLvlWinN = 0;
+            mLvlWinPos = 0;
+            mFloorDb = 0f;
+            mAudioMs = 0;
+            mLastLvlLogMs = -1000;
             mSeq = 0;
             mTaskId = UUID.randomUUID().toString(); // 每场会话一个独立 taskId
             mPendingAudio.clear();
@@ -364,14 +384,32 @@ public class DoubaoRecognizer implements Recognizer {
                 //   再开口时前一句只收到半截。所以——
                 //     · 拿到定稿帧（is_vad_finished）= 服务端确认这句说完了 ⇒ 1.2s 收
                 //     · 没拿到 = 可能只是中途停顿 ⇒ 老老实实等 3s
-                long now = System.currentTimeMillis();
-                long stableMs = mTextChangedAt > 0 ? now - mTextChangedAt : -1;
-                long idleMs = mLastActivityAt > 0 ? now - mLastActivityAt : -1;
-                long stableLimit = mGotFinal ? FINAL_IDLE_MS : IDLE_NO_FINAL_MS;
-                if (stableMs > stableLimit || idleMs > IDLE_NO_FINAL_MS) {
-                    Log.i(TAG, "finish session: text stable " + stableMs + "ms/limit " + stableLimit
-                            + "ms, no frame " + idleMs + "ms (final=" + mGotFinal + ")");
-                    break;
+                // ★ 2026-11-22：「一直保持收音」模式（voice_hold_to_talk）——
+                //   关掉停顿自动收尾，只有用户点语音键 stop()/cancel() 才结束（豆包行为）。
+                //   服务端 60s 硬上限（deadline）保留：协议限制，到了必须握手收尾，
+                //   否则会话超时反而拿不到结果。
+                boolean holdMode;
+                int stopSecs;
+                try {
+                    holdMode = Function.getPref(mService).getBoolean("voice_hold_to_talk", false);
+                    stopSecs = Function.getPref(mService).getInt("voice_stop_secs", 3);
+                } catch (Throwable t) {
+                    holdMode = false;
+                    stopSecs = 3;
+                }
+                if (!holdMode) {
+                    // 用户选的停顿时长（2/3 秒）作为主阈值；服务端已出定稿帧时用更快的
+                    // 1.2s 收尾（保留「说完立刻回灰」的体验），但绝不超过用户设定值。
+                    long noFinalLimit = stopSecs * 1000L;
+                    long now = System.currentTimeMillis();
+                    long stableMs = mTextChangedAt > 0 ? now - mTextChangedAt : -1;
+                    long idleMs = mLastActivityAt > 0 ? now - mLastActivityAt : -1;
+                    long stableLimit = mGotFinal ? Math.min(FINAL_IDLE_MS, noFinalLimit) : noFinalLimit;
+                    if (stableMs > stableLimit || idleMs > noFinalLimit) {
+                        Log.i(TAG, "finish session: text stable " + stableMs + "ms/limit " + stableLimit
+                                + "ms, no frame " + idleMs + "ms (final=" + mGotFinal + ", stopSecs=" + stopSecs + ")");
+                        break;
+                    }
                 }
             }
             finishSession(gen);
@@ -738,6 +776,13 @@ public class DoubaoRecognizer implements Recognizer {
                     if (fill < CHUNK) continue; // 没读满一帧，继续攒
                     fill = 0;
                     if (!mRunning || mStopped || stale(gen)) break;
+                    // 本场已采集时长（640B = 320 采样 = 20ms @16kHz），起播预热判据用
+                    mAudioMs += CHUNK * 1000L / (SAMPLE_RATE * 2);
+                    // ★ 2026-11-22：算这一帧的音量 → 波形指示条
+                    // ★ 2026-11-23：改成**每帧**都算（20ms）。之前每 3 帧（60ms）一次，
+                    //   配合大窗口显得迟钝；豆包那边是峰值保持 + 立即响应，采样要密。
+                    final float lv = computeLevel(frame);
+                    post(() -> mListener.onAudioLevel(lv));
                     sendOpus(frame); // sendOpus 是同步的，不持有 frame 引用 ⇒ 可安全复用
                 }
                 // 收尾残帧：只在**本场会话**有效时补发（restart 后旧线程的残帧
@@ -1881,6 +1926,107 @@ public class DoubaoRecognizer implements Recognizer {
         return new int[]{result, i};
     }
 
+    /**
+     * ★ 2026-11-23：把一帧 PCM 换算成波形要用的音量等级（0..1）。
+     *
+     * <p>旧实现是 `rms / 2500` 线性映射，问题很实在：正常说话 RMS 就 2000+，
+     * 一下就顶到 1.0，静音时也有 0.1~0.2 ⇒ 波形永远在抖。
+     *
+     * <p>★★ 2026-11-23 实测数据（vivo，日志见 speech_debug.log 的 `audio lvl`）：
+     * <pre>
+     *   静音：db 在 -47 ~ -28 之间乱跳，floor≈-40      ← 单帧尖峰能到 -28
+     *   说话：db -28 ~ -36，floor≈-51                  ← 说话时 AGC 压增益，底噪更低
+     * </pre>
+     * 两个关键结论：
+     * <ol>
+     *   <li><b>这台机器的麦克风开了 AGC</b>：静音时把底噪抬到 -40，说话时压到 -51。
+     *       所以**绝对 dB 不可用**，只能看「比当前底噪高多少」；</li>
+     *   <li><b>但相对值也分不开静音尖峰和说话</b>（都是 +12~15dB）。
+     *       唯一可靠判据是**持续时间** —— 说话是持续的，尖峰只有一两帧。
+     *       所以先对最近 5 帧（100ms）取<b>中位数</b>，把孤立尖峰滤掉。</li>
+     * </ol>
+     *
+     * <p>算法：
+     * <ol>
+     *   <li>算本帧 dBFS（满量程 32768 = 0dB）；</li>
+     *   <li>取最近 5 帧的中位数 med 当「当前电平」（抗 1~2 帧尖峰，窗口只有 100ms，不迟钝）；</li>
+     *   <li>噪声地板：med 比地板低 ⇒ 快速跟下（0.30）；只比地板高不到 6dB ⇒
+     *       极慢上抬（0.02，静音时 AGC 增益变化要能跟上）；高出 6dB 以上 ⇒
+     *       判定为在说话，<b>地板冻结</b>（否则连续说话会把地板顶上去，波形反而塌掉）；</li>
+     *   <li>比地板高 5dB 起算、高 22dB 算满，线性归一化；</li>
+     *   <li>再套一层 `sin(x·π/2)` 软曲线（借豆包的形状），让中段更饱满。</li>
+     * </ol>
+     *
+     * <p>起播前 400ms 强制返回 0：麦克风刚打开时 AGC 爬坡、还有启动爆音，读数不可信。
+     */
+    private float computeLevel(byte[] frame) {
+        long sq = 0;
+        for (int i = 0; i + 1 < frame.length; i += 2) {
+            int s = (frame[i] & 0xff) | ((frame[i + 1] & 0xff) << 8);
+            if (s >= 0x8000) s -= 0x10000;
+            sq += (long) s * s;
+        }
+        double rms = Math.sqrt((double) sq / (frame.length / 2));
+        float db = (float) (20 * Math.log10(rms / 32768.0 + 1e-7));
+        if (db < -90f) db = -90f;
+
+        // 环形窗口
+        mLvlWin[mLvlWinPos] = db;
+        mLvlWinPos = (mLvlWinPos + 1) % LVL_WIN;
+        if (mLvlWinN < LVL_WIN) mLvlWinN++;
+
+        // 中位数（5 帧 = 100ms 窗口，能滤掉 1~2 帧的孤立尖峰）
+        System.arraycopy(mLvlWin, 0, mLvlSort, 0, mLvlWinN);
+        java.util.Arrays.sort(mLvlSort, 0, mLvlWinN);
+        float med = mLvlSort[mLvlWinN / 2];
+
+        // 噪声地板
+        // ⚠️ 2026-11-23 血泪：录音**第一帧是纯数字静音（-90dB）**。原来直接拿它当种子
+        //   ⇒ floor=-92；而「缓慢上抬」只在 med < floor+6 时触发，真实电平 -47 比 -92
+        //   高 45dB，永远进不了那个分支 ⇒ 地板一辈子卡在 -92，lv 恒等 100%，
+        //   柱子一直顶满（用户看到的「一直是那个样子」）。两条修正：
+        //   ① 种子跳过数字静音帧（med < -70 不采信）；
+        //   ② 上抬不再是「只在 6dB 内」，而是始终允许，按距离分两档速率。
+        float lv;
+        boolean muted = med < -70f;   // 数字静音 / 门限以下：不采信，也不更新地板
+        if (muted) {
+            lv = 0f;
+        } else {
+            if (mFloorDb == 0f) {
+                mFloorDb = med - 1f;                       // 用可信的第一帧做种子
+            } else if (med < mFloorDb) {
+                mFloorDb += (med - mFloorDb) * 0.30f;      // 快速跟随下降
+            } else {
+                // 上抬：离得近（<12dB，基本是静音/环境噪声漂移）走得快，
+                //       离得远（≥12dB，在说话）几乎不动 —— 防止连说几秒把地板顶上去。
+                float gap = med - mFloorDb;
+                mFloorDb += gap * (gap < 12f ? 0.02f : 0.0005f);
+            }
+
+            // ★ 2026-11-23：跨度从 22dB 收到 16dB —— 用户实测「幅度没有豆包大」。
+            //   豆包那条曲线是 sin(v·π)×2.5，v≈0.13 就顶满，非常敏感；
+            //   我们这边 16dB 跨度等价于「比底噪高 21dB 就算满」，跟它的手感接近。
+            lv = (med - mFloorDb - 5f) / 16f;
+            if (lv < 0.06f) lv = 0f;                        // 死区：底噪抖动直接归零
+            else if (lv > 1f) lv = 1f;
+            // ★ 豆包的软曲线：中段更饱满（`sin(x*π/2)`，0→0、0.5→0.71、1→1）。
+            //   豆包原版是 `sin(v*π)*2.5` 后截断，但那套是按它自己的 PCM 量级调的，
+            //   我们这里已经在 dB 上归一化过了，只需要借它的「软膝」形状。
+            lv = (float) Math.sin(lv * Math.PI / 2.0);
+        }
+        // 起播预热：读数不可信，先让波形保持安静
+        if (mAudioMs < 400) lv = 0f;
+
+        // 每秒落一条，方便回头校准（5f 起算 / 22f 满幅 / 0.06 死区）
+        if (mAudioMs - mLastLvlLogMs >= 1000) {
+            mLastLvlLogMs = mAudioMs;
+            SpeechLog.i("audio lvl db=" + Math.round(db) + " med=" + Math.round(med)
+                    + " floor=" + Math.round(mFloorDb)
+                    + " lv=" + Math.round(lv * 100) + "% ms=" + mAudioMs);
+        }
+        return lv;
+    }
+
     private String buildSessionPayload(Identity id) {
         try {
             JSONObject audioInfo = new JSONObject();
@@ -1901,6 +2047,42 @@ public class DoubaoRecognizer implements Recognizer {
             extra.put("end_smooth_window_ms", 800);
             extra.put("input_mode", "tool");
             extra.put("use_twopass_retry", true);
+            // ★ 2026-11-22：排版口径 —— 这些键在豆包 APK 里是**语音识别请求**的参数
+            //   （`SdkImpl` 构造 SAMICoreAsrContextCreateParameter.extra 时逐个 put）。
+            //   实测把它们塞进 text_organization 的 body / query 都会被忽略（8 种组合输出一致），
+            //   所以只能在 ASR 这一层给。
+            // ★ 2026-11-23：键名与取值全部按豆包 1.5.6 classes.dex 反汇编对齐：
+            //   - show_punc_type：`voice_input_punctuation_setting` 0..3，
+            //     但上游 `if-eq` 链是 1→1 / 2→2 / 3→3 / **其余→4**，
+            //     也就是「智能添加标点」要送 4 而不是 0。
+            //   - format_space_at_newline：上游是 `put(String,int)`，1/0。
+            //   - strong_ddc：布尔，`voice_input_words_model_setting == "jump"` 时为 true。
+            //     这才是口水词档位；`enable_text_filter` 是「开了语音保存时固定写 false」
+            //     的另一个开关，跟口水词无关（之前用错了）。
+            try {
+                android.content.SharedPreferences sp = Function.getPref(mService);
+                // getInt/getBoolean 在类型不符时会抛 ClassCastException（老版本存过 int），
+                // 统一走 all() 取值再自己判类型，别让一个键把整块参数带崩。
+                java.util.Map<String, ?> all = sp.getAll();
+                Object puncRaw = all.get("voice_punc_type");
+                int punc = puncRaw instanceof Integer ? (Integer) puncRaw : 0;
+                extra.put("show_punc_type", (punc >= 1 && punc <= 3) ? punc : 4);
+
+                Object blankRaw = all.get("voice_para_blank");
+                boolean blank = !(blankRaw instanceof Boolean) || (Boolean) blankRaw;
+                extra.put("format_space_at_newline", blank ? 1 : 0);
+
+                Object oralRaw = all.get("voice_oral_mode");
+                boolean jump = "jump".equals(oralRaw)
+                        || (oralRaw instanceof Integer && (Integer) oralRaw == 2);
+                extra.put("strong_ddc", jump);
+
+                SpeechLog.i("asr params: show_punc_type=" + extra.opt("show_punc_type")
+                        + " format_space_at_newline=" + extra.opt("format_space_at_newline")
+                        + " strong_ddc=" + extra.opt("strong_ddc")
+                        + " (raw punc=" + puncRaw + " blank=" + blankRaw + " oral=" + oralRaw + ")");
+            } catch (Throwable ignored) {
+            }
 
             JSONObject p = new JSONObject();
             p.put("audio_info", audioInfo);

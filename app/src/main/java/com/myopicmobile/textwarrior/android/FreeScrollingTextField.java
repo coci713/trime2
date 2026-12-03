@@ -3760,4 +3760,17 @@ public class FreeScrollingTextField extends View
             return false;
         }
     }// end inner class
+
+    // ★ 2026-12-03 移植上游 0.9.5 的 YAML 编辑模式开关（可视化样式编辑器用它区分
+    // Lua/YAML 两套高亮）。上游同名字段还挂着 YamlCompletionPanel 补全面板，
+    // fork 只取「模式开关」这层最小实现，不引补全面板（省掉 YamlLexer 依赖链）。
+    private boolean yamlMode;
+
+    public boolean isYamlMode() {
+        return yamlMode;
+    }
+
+    public void setYamlMode(boolean enable) {
+        yamlMode = enable;
+    }
 }

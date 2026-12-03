@@ -6,6 +6,7 @@
 package com.osfans.trime
 
 import android.content.SharedPreferences
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -38,6 +39,11 @@ import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Sms
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.ViewHeadline
+import androidx.compose.material.icons.outlined.VolumeUp
+import androidx.compose.material.icons.outlined.VolumeOff
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Vibration
+import androidx.compose.material.icons.outlined.DoNotDisturb
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -105,6 +111,11 @@ fun KeyboardPrefPage(onBack: () -> Unit) {
     val prefs = remember { Function.getPref(context) }
     var refresh by remember { mutableIntStateOf(0) }
 
+    // ★ 2026-11-24：低频组做成二级子页，缩短主页列表。
+    //   null=主页，"feedback"=按键反馈，"keys"=键盘行为设置（Shift 行为 + 物理键盘快捷键）。
+    var subPage by remember { mutableStateOf<String?>(null) }
+    BackHandler(enabled = subPage != null) { subPage = null }
+
     // 任何偏好变化 → 广播 tick，所有订阅行重读（与 PreferenceFragment 的 summary 更新等价）
     DisposableEffect(Unit) {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> refresh++ }
@@ -133,15 +144,24 @@ fun KeyboardPrefPage(onBack: () -> Unit) {
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = { Text("虚拟键盘") },
+                    title = {
+                        Text(
+                            when (subPage) {
+                                "feedback" -> "按键反馈"
+                                "keys" -> "键盘行为设置"
+                                else -> "虚拟键盘"
+                            }
+                        )
+                    },
                     navigationIcon = {
-                        IconButton(onClick = onBack) {
+                        IconButton(onClick = { if (subPage != null) subPage = null else onBack() }) {
                             Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
                         }
                     },
                 )
             },
         ) { padding ->
+          if (subPage == null) {
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
@@ -156,74 +176,24 @@ fun KeyboardPrefPage(onBack: () -> Unit) {
 
                 // ────────── 默认键盘（原首页独立入口，并入本页）──────────
                 item {
-                    PrefGroupCard("默认键盘", Icons.Outlined.Keyboard, "键盘整体布局，如 40 键 / 26 键") {
+                    PrefGroupCard("默认键盘", Icons.Outlined.Keyboard) {
                         DefaultKeyboardRow()
                     }
                 }
 
-                // ────────── 按键反馈 ──────────
+                // ────────── 按键反馈（二级子页）──────────
                 item {
-                    subscribePrefs()
-                    val soundMode = prefs.getString(KeyboardPrefs.SOUND_MODE, KeyboardPrefs.FB_FOLLOW)
-                    val vibrateMode = prefs.getString(KeyboardPrefs.VIBRATE_MODE, KeyboardPrefs.FB_FOLLOW)
-                    PrefGroupCard("按键反馈", Icons.Outlined.GraphicEq, "按键时的声音与振动") {
-                        PrefChoiceRow(
-                            title = "按键声音",
-                            key = KeyboardPrefs.SOUND_MODE,
-                            def = KeyboardPrefs.FB_FOLLOW,
-                            entries = arrayOf("跟随主题（主题配了才响）", "总是出声（所有按键）", "关闭声音（彻底不响）"),
-                            values = arrayOf("follow", "always", "never"),
-                            summary = soundModeSummary(),
-                            prefs = prefs,
-                            onPref = ::onPref,
-                        )
-                        DividerLine()
-                        // 选「关闭声音」→ 隐藏下面的按键音量
-                        if (soundMode != KeyboardPrefs.FB_NEVER) {
-                            PrefSliderRow(
-                                title = "按键音量",
-                                key = KeyboardPrefs.KEY_SOUND_VOLUME,
-                                min = 0, max = 100, def = -1,
-                                valueText = { v -> if (v <= 0) "系统默认" else "$v%" },
-                                prefs = prefs,
-                                onPref = ::onPref,
-                            )
-                            DividerLine()
-                        }
-                        PrefChoiceRow(
-                            title = "按键振动",
-                            key = KeyboardPrefs.VIBRATE_MODE,
-                            def = KeyboardPrefs.FB_FOLLOW,
-                            entries = arrayOf("跟随主题（主题配了才振）", "总是振动（所有按键）", "关闭振动（彻底不振）"),
-                            values = arrayOf("follow", "always", "never"),
-                            summary = vibrateModeSummary(),
-                            prefs = prefs,
-                            onPref = ::onPref,
-                        )
-                        // 选「关闭振动」→ 隐藏下面的长按重复时振动
-                        if (vibrateMode != KeyboardPrefs.FB_NEVER) {
-                            DividerLine()
-                            PrefSwitchRow(
-                                title = "长按重复时振动",
-                                summary = "仅在「按键振动」为「跟随主题」时额外生效；选「关闭振动」则一律不振",
-                                key = KeyboardPrefs.VIBRATE_ON_KEY_REPEAT,
-                                def = false,
-                                prefs = prefs,
-                                onPref = ::onPref,
-                            )
-                        }
-                    }
+                    SubPageEntry("按键反馈", Icons.Outlined.GraphicEq) { subPage = "feedback" }
                 }
 
                 // ────────── 手势与延时 ──────────
                 item {
-                    PrefGroupCard("手势与延时", Icons.Outlined.Gesture, "长按、滑动、重复的触发节奏") {
+                    PrefGroupCard("手势与延时", Icons.Outlined.Gesture) {
                         subscribePrefs()  // 让 follow/followRep 随开关切换响应式更新
                         val follow = prefs.getBoolean(KeyboardPrefs.FOLLOW_LONG_PRESS_TIMEOUT, true)
                         val themeVal = KeyboardPrefs.themeLongClickTime()
                         PrefSwitchRow(
                             title = "长按延时跟随主题",
-                            summary = "开启时用主题 key 样式里的 long_click_time（当前 $themeVal ms）；关闭后可自己拖",
                             key = KeyboardPrefs.FOLLOW_LONG_PRESS_TIMEOUT,
                             def = true,
                             prefs = prefs,
@@ -254,7 +224,6 @@ fun KeyboardPrefPage(onBack: () -> Unit) {
                         val themeRep = KeyboardPrefs.themeRepeatInterval()
                         PrefSwitchRow(
                             title = "重复间隔跟随主题",
-                            summary = "开启时用主题 key 样式里的 repeat_click_time（当前 $themeRep ms）；关闭后可自己拖",
                             key = KeyboardPrefs.FOLLOW_REPEAT_INTERVAL,
                             def = true,
                             prefs = prefs,
@@ -293,14 +262,13 @@ fun KeyboardPrefPage(onBack: () -> Unit) {
 
                 // ────────── 横屏键盘 ──────────
                 item {
-                    PrefGroupCard("横屏键盘", Icons.Outlined.ScreenRotation, "横屏时如何分体") {
+                    PrefGroupCard("横屏键盘", Icons.Outlined.ScreenRotation) {
                         PrefChoiceRow(
                             title = "横屏模式",
                             key = KeyboardPrefs.LANDSCAPE_MODE,
                             def = "1",
                             entries = arrayOf("Never", "Only in landscape mode", "Auto (In wide screen or landscape mode)", "Always"),
                             values = arrayOf("0", "1", "2", "3"),
-                            summary = "横屏时把键盘分成左右两半、中间留一道缝（双手拇指操作）",
                             prefs = prefs,
                             onPref = ::onPref,
                         )
@@ -336,7 +304,7 @@ fun KeyboardPrefPage(onBack: () -> Unit) {
                             loaded + fromTheme.filter { it !in seen }.map { placeholderIcon(it) }
                         }
                     }
-                    PrefGroupCard("顶部工具栏", Icons.Outlined.ViewHeadline, "显示哪些图标、如何排列") {
+                    PrefGroupCard("顶部工具栏", Icons.Outlined.ViewHeadline) {
                         if (toolbarIcons.isEmpty()) {
                             PrefInfoRow(
                                 "工具栏",
@@ -354,7 +322,6 @@ fun KeyboardPrefPage(onBack: () -> Unit) {
                         DividerLine()
                         PrefActionRow(
                             title = "工具栏图标排序",
-                            summary = null,
                             onClick = {
                                 runCatching {
                                     context.startActivity(
@@ -368,24 +335,14 @@ fun KeyboardPrefPage(onBack: () -> Unit) {
                     }
                 }
 
-                // ────────── Shift 行为 ──────────
+                // ────────── 键盘行为设置（二级子页，含 Shift + 物理快捷键）──────────
                 item {
-                    PrefGroupCard("Shift 行为", Icons.Outlined.ArrowUpward, "Shift 键与其它键的配合") {
-                        PrefSwitchRow("点空格时忽略 Shift 状态", null, KeyboardPrefs.HOOK_SHIFT_SPACE, false, prefs, ::onPref)
-                        DividerLine()
-                        PrefSwitchRow("点 0-9 时忽略 Shift 状态", null, KeyboardPrefs.HOOK_SHIFT_NUM, false, prefs, ::onPref)
-                        DividerLine()
-                        PrefSwitchRow("点符号键时忽略 Shift 状态", null, KeyboardPrefs.HOOK_SHIFT_SYMBOL, false, prefs, ::onPref)
-                        DividerLine()
-                        PrefSwitchRow("点方向键时保持 Shift 锁定", null, KeyboardPrefs.HOOK_SHIFT_ARROW, true, prefs, ::onPref)
-                        DividerLine()
-                        PrefSwitchRow("双击 Shift 锁定大写", null, KeyboardPrefs.HOOK_SHIFT_LOCK, false, prefs, ::onPref)
-                    }
+                    SubPageEntry("键盘行为设置", Icons.Outlined.Keyboard) { subPage = "keys" }
                 }
 
                 // ────────── 词组提醒 ──────────
                 item {
-                    PrefGroupCard("词组提醒", Icons.Outlined.Lightbulb, "上屏字成词时的浮动提示") {
+                    PrefGroupCard("词组提醒", Icons.Outlined.Lightbulb) {
                         PrefSwitchRow(
                             "上屏字可成词时提醒",
                             null,
@@ -402,7 +359,7 @@ fun KeyboardPrefPage(onBack: () -> Unit) {
 
                 // ────────── 短信验证码 ──────────
                 item {
-                    PrefGroupCard("短信验证码", Icons.Outlined.Sms, "验证码一键填入") {
+                    PrefGroupCard("短信验证码", Icons.Outlined.Sms) {
                         PrefSwitchRow(
                             "验证码一键填入",
                             null,
@@ -441,10 +398,9 @@ fun KeyboardPrefPage(onBack: () -> Unit) {
                 item {
                     subscribePrefs()
                     val aiCustom = prefs.getBoolean("ai_custom_enabled", false)
-                    PrefGroupCard("AI 接口", Icons.Outlined.SmartToy, "自定义模型接口，不用可关") {
+                    PrefGroupCard("AI 接口", Icons.Outlined.SmartToy) {
                         PrefSwitchRow(
                             title = "接口自定义",
-                            summary = "开启后用下面自填的接口；关闭则走主题配置/内置",
                             key = "ai_custom_enabled",
                             def = false,
                             prefs = prefs,
@@ -468,7 +424,7 @@ fun KeyboardPrefPage(onBack: () -> Unit) {
 
                 // ────────── 剪贴板同步 ──────────
                 item {
-                    PrefGroupCard("剪贴板同步", Icons.Outlined.Sync, "SyncClipboard 双向同步") {
+                    PrefGroupCard("剪贴板同步", Icons.Outlined.Sync) {
                         ClipSyncStatusRow()
                         DividerLine()
                         PrefSwitchRow(
@@ -485,42 +441,126 @@ fun KeyboardPrefPage(onBack: () -> Unit) {
                     }
                 }
 
-                // ────────── 物理键盘快捷键 ──────────
-                item {
-                    PrefGroupCard("物理键盘快捷键", Icons.Outlined.Keyboard, "外接键盘的组合键拦截") {
-                        PrefSwitchRow("拦截 Ctrl+A（全选）", null, KeyboardPrefs.HOOK_CTRL_A, true, prefs, ::onPref)
-                        DividerLine()
-                        PrefSwitchRow("拦截 Ctrl+C / X / V（复制/剪切/粘贴）", null, KeyboardPrefs.HOOK_CTRL_CV, true, prefs, ::onPref)
-                        DividerLine()
-                        PrefSwitchRow("拦截 Ctrl+Z / Y（撤销/重做）", null, KeyboardPrefs.HOOK_CTRL_ZY, true, prefs, ::onPref)
-                    }
-                }
 
                 item { Spacer(Modifier.height(4.dp)) }
             }
+          } else {
+            // ══════════ 二级子页：Shift 行为 / 物理键盘快捷键 ══════════
+            subscribePrefs()
+            LazyColumn(
+                modifier = Modifier.fillMaxSize().padding(padding),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                    start = 12.dp, end = 12.dp, top = 8.dp, bottom = 24.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                when (subPage) {
+                    "feedback" -> {
+                        item {
+                            Text("按键声音", fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(start = 6.dp, top = 4.dp, bottom = 2.dp))
+                        }
+                        item {
+                            // ★ 2026-11-27：必须在 item 的 Composable 作用域内订阅 + 读取。
+                            //   原来在 LazyColumn content(DSL) 层读取后当参数传入，LazyColumn
+                            //   懒加载判定 item 未变 → 点击后不重组，高亮要退出重进才变。
+                            subscribePrefs()
+                            val soundMode = prefs.getString(KeyboardPrefs.SOUND_MODE, KeyboardPrefs.FB_FOLLOW)
+                            Card(
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                            ) {
+                                Text("换一种按键声音，选好立即生效", fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(start = 16.dp, top = 14.dp))
+                                ChoiceCards(
+                                    items = listOf(
+                                        Triple(Icons.Outlined.Notifications, "跟随主题", KeyboardPrefs.FB_FOLLOW),
+                                        Triple(Icons.Outlined.VolumeUp, "总是出声", KeyboardPrefs.FB_ALWAYS),
+                                        Triple(Icons.Outlined.VolumeOff, "关闭声音", KeyboardPrefs.FB_NEVER),
+                                    ),
+                                    current = soundMode ?: KeyboardPrefs.FB_FOLLOW,
+                                    onSelect = { prefs.edit().putString(KeyboardPrefs.SOUND_MODE, it).apply(); onPref(KeyboardPrefs.SOUND_MODE) },
+                                )
+                                if (soundMode != KeyboardPrefs.FB_NEVER) {
+                                    DividerLine()
+                                    PrefSliderRow(
+                                        title = "音量大小",
+                                        key = KeyboardPrefs.KEY_SOUND_VOLUME,
+                                        min = 0, max = 100, def = -1,
+                                        valueText = { v -> if (v <= 0) "系统默认" else "$v%" },
+                                        prefs = prefs,
+                                        onPref = ::onPref,
+                                    )
+                                }
+                            }
+                        }
+                        item {
+                            Text("振动反馈", fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(start = 6.dp, top = 8.dp, bottom = 2.dp))
+                        }
+                        item {
+                            subscribePrefs()
+                            val vibrateMode = prefs.getString(KeyboardPrefs.VIBRATE_MODE, KeyboardPrefs.FB_FOLLOW)
+                            Card(
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                            ) {
+                                Text("触觉反馈模式", fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(start = 16.dp, top = 14.dp))
+                                ChoiceCards(
+                                    items = listOf(
+                                        Triple(Icons.Outlined.Notifications, "跟随主题", KeyboardPrefs.FB_FOLLOW),
+                                        Triple(Icons.Outlined.Vibration, "启用", KeyboardPrefs.FB_ALWAYS),
+                                        Triple(Icons.Outlined.DoNotDisturb, "关闭", KeyboardPrefs.FB_NEVER),
+                                    ),
+                                    current = vibrateMode ?: KeyboardPrefs.FB_FOLLOW,
+                                    onSelect = { prefs.edit().putString(KeyboardPrefs.VIBRATE_MODE, it).apply(); onPref(KeyboardPrefs.VIBRATE_MODE) },
+                                )
+                                if (vibrateMode != KeyboardPrefs.FB_NEVER) {
+                                    DividerLine()
+                                    PrefSwitchRow(
+                                        title = "长按重复时振动",
+                                        key = KeyboardPrefs.VIBRATE_ON_KEY_REPEAT,
+                                        def = false,
+                                        prefs = prefs,
+                                        onPref = ::onPref,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    "keys" -> {
+                        item {
+                            PrefGroupCard("Shift 行为", Icons.Outlined.ArrowUpward) {
+                                PrefSwitchRow("点空格时忽略 Shift 状态", null, KeyboardPrefs.HOOK_SHIFT_SPACE, false, prefs, ::onPref)
+                                DividerLine()
+                                PrefSwitchRow("点 0-9 时忽略 Shift 状态", null, KeyboardPrefs.HOOK_SHIFT_NUM, false, prefs, ::onPref)
+                                DividerLine()
+                                PrefSwitchRow("点符号键时忽略 Shift 状态", null, KeyboardPrefs.HOOK_SHIFT_SYMBOL, false, prefs, ::onPref)
+                                DividerLine()
+                                PrefSwitchRow("点方向键时保持 Shift 锁定", null, KeyboardPrefs.HOOK_SHIFT_ARROW, true, prefs, ::onPref)
+                                DividerLine()
+                                PrefSwitchRow("双击 Shift 锁定大写", null, KeyboardPrefs.HOOK_SHIFT_LOCK, false, prefs, ::onPref)
+                            }
+                        }
+                        item {
+                            PrefGroupCard("物理键盘快捷键", Icons.Outlined.Keyboard) {
+                                PrefSwitchRow("拦截 Ctrl+A（全选）", null, KeyboardPrefs.HOOK_CTRL_A, true, prefs, ::onPref)
+                                DividerLine()
+                                PrefSwitchRow("拦截 Ctrl+C / X / V（复制/剪切/粘贴）", null, KeyboardPrefs.HOOK_CTRL_CV, true, prefs, ::onPref)
+                                DividerLine()
+                                PrefSwitchRow("拦截 Ctrl+Z / Y（撤销/重做）", null, KeyboardPrefs.HOOK_CTRL_ZY, true, prefs, ::onPref)
+                            }
+                        }
+                    }
+                }
+            }
+          }
         }
-    }
-}
-
-// ═══════════════════════════ 动态摘要 ═══════════════════════════
-
-private fun soundModeSummary(): String {
-    val m = KeyboardPrefs.soundMode()
-    return when (m) {
-        KeyboardPrefs.FB_NEVER -> "已关闭：任何按键都不出声"
-        KeyboardPrefs.FB_ALWAYS -> "所有按键都出声（无视主题样式）"
-        else -> if (KeyboardPrefs.themeSoundEnabled()) "跟随主题：当前主题的 key 样式已开启声音"
-        else "跟随主题：当前主题的 key 样式没有配置声音，按键不会出声"
-    }
-}
-
-private fun vibrateModeSummary(): String {
-    val m = KeyboardPrefs.vibrateMode()
-    return when (m) {
-        KeyboardPrefs.FB_NEVER -> "已关闭：任何按键都不振动"
-        KeyboardPrefs.FB_ALWAYS -> "所有按键都振动（无视主题样式）"
-        else -> if (KeyboardPrefs.themeVibrateEnabled()) "跟随主题：当前主题的 key 样式已开启振动"
-        else "跟随主题：当前主题的 key 样式没有配置振动，按键不会振动"
     }
 }
 
@@ -555,24 +595,12 @@ private fun HeroCard(theme: String) {
                 )
             }
             Spacer(Modifier.width(12.dp))
-            Column {
-                Text(
-                    "当前主题",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
-                )
-                Text(
-                    theme,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-                Text(
-                    "所有改动即时生效，无需重启输入法",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
-                )
-            }
+            Text(
+                theme,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
         }
     }
 }
@@ -582,7 +610,6 @@ private fun HeroCard(theme: String) {
 private fun PrefGroupCard(
     title: String,
     icon: ImageVector,
-    summary: String,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Card(
@@ -604,13 +631,86 @@ private fun PrefGroupCard(
                     modifier = Modifier.size(20.dp),
                 )
                 Spacer(Modifier.width(10.dp))
-                Column {
-                    Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
-                    Text(summary, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+                Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
             }
             content()
             Spacer(Modifier.height(4.dp))
+        }
+    }
+}
+
+/** 二级子页入口行：图标 + 标题 + 右箭头，整行可点。 */
+@Composable
+private fun SubPageEntry(title: String, icon: androidx.compose.ui.graphics.vector.ImageVector, onClick: () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(10.dp))
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
+            Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+/**
+ * 大卡片三选一（照截图的按键音色样式）：三张等宽卡片横排，每张一个图标 + 文字，
+ * 选中的用主色描边 + 主色淡底 + 主色文字。点一下即选中并写回偏好。
+ */
+@Composable
+private fun ChoiceCards(
+    items: List<Triple<androidx.compose.ui.graphics.vector.ImageVector, String, String>>,
+    current: String,
+    onSelect: (String) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        items.forEach { (icon, label, value) ->
+            val selected = current == value
+            Card(
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { onSelect(value) },
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer
+                    else MaterialTheme.colorScheme.surfaceContainerLow,
+                ),
+                border = androidx.compose.foundation.BorderStroke(
+                    width = if (selected) 2.dp else 1.dp,
+                    color = if (selected) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp, horizontal = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(
+                        icon,
+                        contentDescription = null,
+                        tint = if (selected) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(26.dp),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        label,
+                        fontSize = 13.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (selected) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
         }
     }
 }
@@ -645,7 +745,7 @@ private fun PrefRowTitle(title: String, summary: String?, modifier: Modifier = M
 @Composable
 private fun PrefSwitchRow(
     title: String,
-    summary: String?,
+    summary: String? = null,
     key: String,
     def: Boolean,
     prefs: SharedPreferences,
@@ -744,7 +844,6 @@ private fun PrefChoiceRow(
     def: String,
     entries: Array<String>,
     values: Array<String>,
-    summary: String,
     prefs: SharedPreferences,
     onPref: (String?) -> Unit,
 ) {
@@ -770,12 +869,6 @@ private fun PrefChoiceRow(
                     color = MaterialTheme.colorScheme.primary,
                 )
             }
-            Text(
-                summary,
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 2.dp),
-            )
         }
         Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
@@ -891,7 +984,7 @@ private fun PrefTextRow(
 }
 
 @Composable
-private fun PrefActionRow(title: String, summary: String?, onClick: () -> Unit) {
+private fun PrefActionRow(title: String, summary: String? = null, onClick: () -> Unit) {
     subscribePrefs()
     Row(
         Modifier

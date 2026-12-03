@@ -339,6 +339,19 @@ public class Config {
     private static volatile boolean sFloatModeCached = false;
     private static volatile boolean sFloatModeLoaded = false;
 
+    // ★ 2026-11-21：Rime 的 zidian「字典/释义」开关缓存。
+    //   释义开启时，释义全部交给 DefOverlay 浮层显示，候选栏**不再**画 comment ——
+    //   否则每个候选都被长释义撑开、字间距大得没法选（用户反馈）。
+    private static volatile boolean sZidianMode = false;
+
+    public static void setZidianMode(boolean b) {
+        sZidianMode = b;
+    }
+
+    public static boolean isZidianMode() {
+        return sZidianMode;
+    }
+
     /** 部署/重建 session 后，运行时 option 回到默认值 false。 */
     public static void resetCachedOptions() {
         sSmallModeCached = false;

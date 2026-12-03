@@ -22,6 +22,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -88,6 +89,53 @@ internal fun IconChip(icon: ImageVector) {
             tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(21.dp),
         )
+    }
+}
+
+/**
+ * 一行「左侧图标 + 标题/开关同一行 + 说明下沉两行」。
+ *
+ * <p>★ 2026-11-24：照豆包「连续语音」开关的版式做的。图标在左侧竖跨整行，
+ * 右边上排是「标题 + 开关」垂直居中，下排是说明（可自动折成两行）。
+ * 这样既保留咱们设置页「标题与开关同行」的铁律，又有截图的层次感。
+ */
+@Composable
+internal fun IconSwitchRow(
+    icon: ImageVector,
+    title: String,
+    summary: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        IconChip(icon)
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    title,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+                Switch(checked = checked, onCheckedChange = onCheckedChange)
+            }
+            Text(
+                summary,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp, end = 4.dp),
+            )
+        }
     }
 }
 

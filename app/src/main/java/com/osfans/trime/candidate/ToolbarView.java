@@ -1276,6 +1276,45 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         return mHide;
     }
 
+    /**
+     * ★ 2026-11-22：工具栏「真正的底色」所在的 Drawable。
+     *
+     * <p>工具栏的底色不是画在 ToolbarView 自己身上，而是画在内部的 {@code mRoot}
+     * （横向 LinearLayout，带 elevation 与底边留白）上。录音波形要顶掉这一行的图标，
+     * 但**必须保留这个底色** —— 早先直接 setVisibility(INVISIBLE) 露出的是候选栏的底，
+     * 用户一眼就看出颜色变了。
+     */
+    public android.graphics.drawable.Drawable getContentBackground() {
+        return mRoot == null ? null : mRoot.getBackground();
+    }
+
+    /**
+     * ★ 2026-11-22：只隐藏工具栏里的**图标**，保留这一行的底色与阴影。
+     *
+     * <p>录音波形要顶掉图标；但整块 {@code setVisibility(INVISIBLE)} 会把 mRoot 上的
+     * 底色一起藏掉，露出候选栏的底 ⇒ 用户看到的就是「换了个颜色」。
+     * 这里逐个把 mRoot 的子 View 设成 INVISIBLE（记录原状态，退出时还原），
+     * 底色照旧由 mRoot 画，观感与不录音时完全一致。
+     */
+    public void setContentHidden(boolean hidden) {
+        if (mRoot == null) return;
+        if (hidden) {
+            if (!mHiddenChildren.isEmpty()) return;
+            for (int i = 0; i < mRoot.getChildCount(); i++) {
+                View c = mRoot.getChildAt(i);
+                mHiddenChildren.put(c, c.getVisibility());
+                c.setVisibility(View.INVISIBLE);
+            }
+        } else {
+            for (java.util.Map.Entry<View, Integer> e : mHiddenChildren.entrySet()) {
+                e.getKey().setVisibility(e.getValue());
+            }
+            mHiddenChildren.clear();
+        }
+    }
+
+    private final java.util.HashMap<View, Integer> mHiddenChildren = new java.util.HashMap<>();
+
     // ══════════════════════════════════════════════════════════════════════════
     // ★★ 2026-10-17 本地定制：打字速度（移植自中文1 trime_pro）
     //   中文1 是显示在「候选栏第一个候选的提示码」上；中文2 的候选栏只在组合中

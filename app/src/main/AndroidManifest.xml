@@ -99,6 +99,16 @@ SPDX-License-Identifier: GPL-3.0-or-later
             </intent-filter>
         </activity>
         <activity android:name="com.osfans.trime.ToolActivity" />
+        <!-- ★ 2026-12-03：从官方 0.9.5（上游 e131ebda/0fc2cf1a/5025587b）移植的可视化样式编辑器。
+             预览画布用 LiquidGlassFrameLayout 渲染，故本 fork 需先有那套玻璃管线。 -->
+        <activity
+            android:name="com.osfans.trime.editor.EditorActivity"
+            android:exported="false" />
+        <!-- ★ 2026-12-03：编辑器/主题资源导入导出分享页（share 包） -->
+        <activity
+            android:name="com.osfans.trime.share.ResourceShareActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
         <!-- ★ 2026-10-15：虚拟键盘设置页（AppCompat 主题，AppCompatActivity 要求） -->
         <activity
             android:name="com.osfans.trime.KeyboardPrefActivity"

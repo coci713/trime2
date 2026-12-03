@@ -619,4 +619,22 @@ public class LuaBitmapDrawable extends Drawable implements Runnable, LuaGcable, 
     public boolean isGc() {
         return mGc;
     }
+
+    // ★ 2026-12-03 移植上游 0.9.5「液体玻璃」动态帧接口（keyboard.GlassFrameSource）。
+    // 上游把 draw(Canvas) 重构成 drawInternal(canvas, snapshot)，靠 snapshot=true 取
+    // 「不推进播放时间」的帧；fork 未做该重构（要保留自有的 restartAnimation GIF 重播），
+    // 这里做最小实现：hasDynamicGlassFrames() 返回 false → LiquidGlassFrameLayout
+    // 直接走静态玻璃路径。玻璃折射/高光/轮廓等效果不受影响，
+    // 只少「键盘背景随 GIF 帧流动」这一层。
+    public boolean hasDynamicGlassFrames() {
+        return false;
+    }
+
+    public long getGlassFrameVersion() {
+        return 0;
+    }
+
+    public void drawGlassFrame(Canvas canvas) {
+        draw(canvas);
+    }
 }

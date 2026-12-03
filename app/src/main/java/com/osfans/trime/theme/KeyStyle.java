@@ -321,19 +321,21 @@ public class KeyStyle extends Style {
 
     // ★ 2026-10-15：「虚拟键盘」设置页的全局覆盖。keyLongPressTimeout/keyRepeatInterval 默认 -1
     //   （= 跟随主题样式），用户显式设置后才覆盖样式值。
+    // ★ 2026-11-21：用户显式设置的值必须每次现读。
+    //   KeyStyle 实例被 Style.mKeyStyleCache 长期复用（每键名一个，主题加载时建一次），
+    //   若这里跟着缓存，设置页改完要重启输入法才生效。偏好读的是内存 map，按下键才调一次，
+    //   开销可忽略。跟随主题的分支仍保留缓存 —— 主题文件变更本来就靠重载主题刷新。
     public long getLongClickTime() {
-        if (mLongClickTime == 0) {
-            int g = KeyboardPrefs.keyLongPressTimeout();
-            mLongClickTime = g >= 0 ? g : get("long_click_time").optlong(1000);
-        }
+        int g = KeyboardPrefs.keyLongPressTimeout();
+        if (g >= 0) return g;
+        if (mLongClickTime == 0) mLongClickTime = get("long_click_time").optlong(1000);
         return mLongClickTime;
     }
 
     public long getRepeatClickTime() {
-        if (mRepeatClickTime == 0) {
-            int g = KeyboardPrefs.keyRepeatInterval();
-            mRepeatClickTime = g >= 0 ? g : get("repeat_click_time").optlong(200);
-        }
+        int g = KeyboardPrefs.keyRepeatInterval();
+        if (g >= 0) return g;
+        if (mRepeatClickTime == 0) mRepeatClickTime = get("repeat_click_time").optlong(200);
         return mRepeatClickTime;
     }
 

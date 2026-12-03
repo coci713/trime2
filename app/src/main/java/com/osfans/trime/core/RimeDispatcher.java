@@ -3,6 +3,7 @@ package com.osfans.trime.core;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -86,13 +87,33 @@ public final class RimeDispatcher {
         }
 
         FutureTask<T> task = new FutureTask<>(job);
-        queue.offer(new WrappedRunnable(task));
+        WrappedRunnable wrapped = new WrappedRunnable(task);
+        queue.offer(wrapped);
 
+        // ★ 2026-12-02 参考上游：超时语义区分「还没执行」和「已进 JNI」。
+        //   还在队列 → 取消是安全的；已被 rime-main 取走/已进 JNI → 不能强行中断，
+        //   必须 awaitCompletion 等真实结果，否则会出现「调用方以为失败、任务却迟到上屏」
+        //   （返回失败后又迟到上屏的状态不一致 bug）。
         T result = null;
         try {
             result = task.get(timeoutMs, TimeUnit.MILLISECONDS);
-        } catch (Exception e) {
-            e.printStackTrace();
+        } catch (TimeoutException e) {
+            if (queue.remove(wrapped)) {
+                task.cancel(false);
+            } else {
+                result = awaitCompletion(task);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (queue.remove(wrapped)) {
+                task.cancel(false);
+            } else {
+                result = awaitCompletion(task);
+            }
+        } catch (CancellationException e) {
+            // 任务被取消（例如 stop() 的 cancelPending），没有结果。
+        } catch (ExecutionException e) {
+            e.getCause().printStackTrace();
         }
 
         if (debug) {
@@ -101,6 +122,33 @@ public final class RimeDispatcher {
             perfRecord(waitNs, execNs, onMain);
         }
         return result;
+    }
+
+    /**
+     * ★ 2026-12-02 参考上游：等一个「已经进入执行阶段」的任务到真实结果。
+     *
+     * <p>只有当任务已被 rime-main 取走（{@code queue.remove} 失败）才走这里：
+     * 此时任务正在跑 JNI，不能中断（否则引擎状态错乱），必须等它完成。
+     * 若本线程被中断，记录标志并在退出前恢复中断状态。
+     */
+    private static <T> T awaitCompletion(Future<T> task) {
+        boolean interrupted = false;
+        try {
+            while (true) {
+                try {
+                    return task.get();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                } catch (CancellationException e) {
+                    return null;
+                } catch (ExecutionException e) {
+                    e.getCause().printStackTrace();
+                    return null;
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
+        }
     }
 
     // ===== 临时埋点（分析用，测完删除） =====

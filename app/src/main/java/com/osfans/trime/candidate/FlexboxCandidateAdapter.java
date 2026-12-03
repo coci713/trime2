@@ -175,7 +175,7 @@ public class FlexboxCandidateAdapter extends RecyclerView.Adapter<FlexboxCandida
     @Override
     public void onBindViewHolder(@NonNull FlexboxCandidateAdapter.CandidateViewHolder holder, int position) {
         final CandidateItem data = mData.get(position);
-        if (!hasComment(mData) || Config.is_hide_comment()) {
+        if (!hasComment(mData) || Config.is_hide_comment() || Config.isZidianMode()) {
             holder.tvComment.setVisibility(View.GONE);
         } else {
             holder.tvComment.setVisibility(View.VISIBLE);
