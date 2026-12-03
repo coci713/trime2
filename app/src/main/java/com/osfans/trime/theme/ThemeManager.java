@@ -200,7 +200,19 @@ public class ThemeManager {
             if (func.isfunction()) {
                 func.call();
                 try { LuaPatchManager.applyFile(mGlobals, mColor, base); }
-                catch (Exception e) { sendMsg("配色补丁: " + e); }
+                catch (Exception e) {
+                    // ★ 2026-12-03：主题/样式 lua 随版本升级更新后，旧「配色补丁」头部的
+                    //   base-sha256 不再匹配 ⇒ verifyBase 抛「原始 Lua 文件已变化」。
+                    //   这是补丁机制的预期行为（delta 绑定旧 base，不能套到新 base），
+                    //   不是真正的错误。降级为日志，避免每次切换该样式/应用主题都弹 Toast 打扰用户。
+                    //   用户重新在样式编辑器里调一次配色即可生成绑定新 base 的补丁。
+                    if (e instanceof IllegalArgumentException && e.getMessage() != null
+                            && e.getMessage().contains("原始 Lua 文件已变化")) {
+                        Log.w("theme", "配色补丁已失效(样式文件已更新)，跳过应用: " + base);
+                    } else {
+                        sendMsg("配色补丁: " + e);
+                    }
+                }
                 lastStyleLuaCost = System.currentTimeMillis() - tLua;
                 return;
             } else {
