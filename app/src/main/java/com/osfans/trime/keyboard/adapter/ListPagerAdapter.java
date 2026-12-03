@@ -116,15 +116,9 @@ public class ListPagerAdapter extends RecyclerView.Adapter<ListPagerAdapter.List
                 }
             }
         };
-        // 1. 主轴设为横向 (ROW)
-        flexManager.setFlexDirection(FlexDirection.ROW);
-        flexManager.setFlexWrap(FlexWrap.WRAP);             // 开启换行（换列）
-        // 4. 设置对齐方式
-        // 1. 改为左对齐，配合 Adapter 里的 flexGrow 实现整齐填充
-        flexManager.setJustifyContent(JustifyContent.FLEX_START);
-        //flexManager.setAlignItems(AlignItems.CENTER);
-        flexManager.setAlignItems(AlignItems.STRETCH);
-        recyclerView.setLayoutManager(flexManager);
+        // ★ 2026-10-25 本地定制：GridLayoutManager（替代上游 FlexboxLayoutManager，见类注释）。
+        //   glass 面板时仍注册滚动刷新（上游 0.9.6 玻璃在 ListPager 的接入）。
+        recyclerView.setLayoutManager(grid);
         if (com.osfans.trime.theme.ThemeManager.getStyle().getStyle("symbol").getBoolean("glass_panel_styles", false)) {
             recyclerView.addOnScrollListener(new RecyclerView.OnScrollListener() {
                 @Override public void onScrolled(@NonNull RecyclerView rv, int dx, int dy) {
