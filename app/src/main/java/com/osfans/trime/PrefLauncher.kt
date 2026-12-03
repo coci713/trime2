@@ -305,8 +305,14 @@ private fun SettingsHomeScreen(
                         label = "样式编辑器",
                         summary = "可视化编辑键盘样式与主题",
                         onClick = {
+                            // ★ 2026-12-03：官方 e131ebda 的 openEditor(1) 给「样式编辑器」传 MODE=1（配色），
+                            //   本地 Compose 化时漏传 MODE extra ⇒ getIntExtra(MODE,0)=0 ⇒ 打开成「主题编辑器」。
+                            //   用户反馈「样式编辑器打开的不是配色、是主题」→ 补传 MODE=1 对齐原版。
                             editorContext.startActivity(
-                                Intent(editorContext, com.osfans.trime.editor.EditorActivity::class.java)
+                                Intent(
+                                    editorContext,
+                                    com.osfans.trime.editor.EditorActivity::class.java,
+                                ).putExtra(com.osfans.trime.editor.EditorActivity.MODE, 1)
                             )
                         },
                     )
