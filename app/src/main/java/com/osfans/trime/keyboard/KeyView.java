@@ -292,6 +292,15 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     private boolean applyStyleToExisting() {
         if (keyRoot == null || mClick == null) return false;
 
+        // ★ 2026-12-03：液体玻璃状态变化必须重建容器（普通 FrameLayout ↔ LiquidGlassFrameLayout）。
+        //   快路径只把颜色「涂」到已有 View 上、从不换容器 —— 所以「普通样式 → 玻璃样式」切换时
+        //   keyRoot 仍是普通 FrameLayout，玻璃不生效。用户反馈「首次切液态玻璃只有空格键对、
+        //   切走再切回才对」：空格键因 preview/mask 条件不同走了 rebuildChildren 重建成玻璃，
+        //   其它键走快路径没换容器 ⇒ 不玻璃。这里检测到玻璃状态与容器不符就返回 false 强制重建。
+        final boolean needGlass = mKeyStyle.get("liquid_glass").optboolean(false);
+        final boolean isGlass = keyRoot instanceof LiquidGlassFrameLayout;
+        if (needGlass != isGlass) return false;
+
         final boolean needPreview = mKeyStyle.hasKey("preview");
         if (needPreview != (keyPreview != null)) return false;
         KeyStyle maskStyle = mPressedStyle.getKeyStyle("mask");
