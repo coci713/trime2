@@ -752,12 +752,4 @@ public class LuaEditor extends FreeScrollingTextField {
         return super.performAccessibilityAction(action, arguments);
     }
 
-    // ★ 2026-12-03 移植上游 0.9.5 的 YAML 模式开关：可视化样式编辑器
-    // （editor.EditorActivity）在打开 .yaml 方案时调 codeEditor.setYamlMode(true)。
-    // 上游这里还切换了一套 YAML 配色（rememberLuaColors/applyYamlColors），
-    // fork 未移植那套配色，只做模式透传给父类 FreeScrollingTextField。
-    @Override public void setYamlMode(boolean enable) {
-        super.setYamlMode(enable);
-    }
-
 }

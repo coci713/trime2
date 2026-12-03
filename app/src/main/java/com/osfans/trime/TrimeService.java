@@ -1946,6 +1946,13 @@ public class TrimeService extends InputMethodService {
         return ret;
     }
 
+    /** Switcher 使用临时 .default schema；有菜单时不能当成"无方案"（对应上游 0.9.6 新增）。 */
+    public boolean isRimeSwitcherMenu() {
+        if (mRime == null || !mRime.isReady() || !Rime.hasMenu()) return false;
+        RimeProto.Status status = mRime.getStatusCached();
+        return status != null && ".default".equals(status.getSchemaId());
+    }
+
 
     private boolean composeEvent(KeyEvent event) {
         int keyCode = event.getKeyCode();
