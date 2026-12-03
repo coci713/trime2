@@ -187,6 +187,17 @@ public class Event {
 
     public Event(String s) {
         mRaw = s;
+        // ★ 2026-12-03：清除全部统一改走 KEYCODE_CLEAR。
+        //   Q/A 下滑「swipe_down: Clear」解析到 preset Clear = {label="清除", text="{Control+a}{BackSpace}"}，
+        //   该文本序列在 Rime 模式下 {Control+a} 全选不稳定、{BackSpace} 被引擎消费成「删一个组词字」
+        //   ⇒ 用户看到「只删一个字」而非「全部清空」（此前 case KEYCODE_CLEAR 因 code=0 永不命中）。
+        //   这里直接把 Clear / 清空序列归一化为 KEYCODE_CLEAR，交给 onEvent 的
+        //   editorClearAll()（finishComposing + 全选 + 提交空文本），彻底绕过 Rime，稳定清空。
+        if ("Clear".equals(s) || "{Control+a}{BackSpace}".equals(s)) {
+            code = KeyEvent.KEYCODE_CLEAR;
+            label = "清除";
+            return;
+        }
         if (s.matches("\\{[^\\{\\}]+\\}")) { //{send|key}
             label = s.substring(1, s.length() - 1);
             int[] sends = parseSend(label); //send
