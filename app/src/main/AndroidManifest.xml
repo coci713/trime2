@@ -131,11 +131,6 @@ SPDX-License-Identifier: GPL-3.0-or-later
             android:exported="false"
             android:noHistory="true" />
         <activity
-            android:name="com.osfans.trime.share.ResourceShareActivity"
-            android:exported="false"
-            android:configChanges="orientation|screenSize|keyboardHidden" />
-        <activity android:name="com.osfans.trime.editor.EditorActivity" android:exported="false" />
-        <activity
             android:name="com.androlua.LuaActivity"
             android:theme="@android:style/Theme.DeviceDefault"
             android:configChanges="orientation|screenSize|keyboardHidden"

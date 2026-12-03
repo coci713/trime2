@@ -1400,6 +1400,12 @@ public class TrimeService extends InputMethodService {
                     if (mSwitchBoard == null) mSwitchBoard = new SwitchBoard(this);
                     mSwitchBoard.toggle();
                     break;
+                case KeyEvent.KEYCODE_CLEAR:
+                    // ★ 2026-12-03：Q/A 下滑「swipe_down: Clear」= 删除全部（全选+清空）。
+                    //   此前 Clear 落到 default → onKey(KEYCODE_CLEAR) 无对应处理 ⇒ 下滑失效。
+                    //   （用户反馈 Q/A 下滑「全选加清空」失效，根因见 handleKey 注释）
+                    editorClearAll();
+                    break;
                 default:
                     onKey(event.getCode(), event.getMask());
                     break;
