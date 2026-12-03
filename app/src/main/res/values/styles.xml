@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ★★ 2026-10-10 本地定制：符号面板类目页签样式。
+         让 TabLayout 在构造时直接从该样式读取 tabPaddingStart/End（默认 12dp），
+         从而把类目标签间距收窄。Material 的 TabView.update() 每次都按这两个字段重设
+         padding，所以必须从样式/字段层面改，外部 setPadding 会被重置。 -->
+    <!-- ★★ 2026-10-10 本地定制：符号面板类目页签样式。
+         父主题必须继承 Material 主题 —— SymbolsTabLayoutStyle 是 Material 的
+         Widget.MaterialComponents.TabLayout，它引用的 Material 属性（如 tabIndicator
+         相关）只有 Material 主题链才定义；若继承 AppCompat 主题会在 TabLayout 构造时
+         抛 `Failed to resolve attribute` 崩溃。DayNight 自动适配深/浅色。 -->
+    <style name="SymbolsTabTheme" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="tabStyle">@style/SymbolsTabLayoutStyle</item>
+    </style>
+
+    <style name="SymbolsTabLayoutStyle" parent="Widget.MaterialComponents.TabLayout">
+        <item name="tabPaddingStart">2dp</item>
+        <item name="tabPaddingEnd">2dp</item>
+    </style>
+</resources>

@@ -17,4 +17,12 @@ public interface Recognizer {
     public void updateUserData();
     public void setLanguage(String language);
 
+    /**
+     * 本次输入会话是否仍在进行（还没 stop/cancel/结束）。
+     * Speech 用它区分「一句话的最终结果（可结束变灰）」和「长会话中某一 VAD 分段的
+     * 中间结果（应保持正在听的红色，用户还在说）」。
+     */
+    default boolean isActive() {
+        return false;
+    }
 }

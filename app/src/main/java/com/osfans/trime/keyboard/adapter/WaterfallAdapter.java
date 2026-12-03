@@ -57,7 +57,8 @@ public class WaterfallAdapter extends RecyclerView.Adapter<WaterfallAdapter.View
             int position = holder.getBindingAdapterPosition(); // 获取当前实时位置
             if (position != RecyclerView.NO_POSITION && mData != null) {
                 String item = mData.get(position);
-                TrimeService.getInstance().commitText(item);
+                // ★ 2026-10-20：瀑布流项是整段提交，不进词组词流
+                TrimeService.getInstance().commitText(item, false);
             }
         });
         holder.itemView.setOnLongClickListener(v -> {

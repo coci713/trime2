@@ -16,17 +16,20 @@ import androidx.core.app.NotificationCompat;
 
 import com.androlua.LuaApplication;
 import com.osfans.trime.BuildConfig;
+import com.osfans.trime.Config;
 import com.osfans.trime.R;
 import com.osfans.trime.TrimeApplication;
 //import com.osfans.trime.core.isStorageAvailable;
 import com.osfans.trime.data.opencc.OpenCCDictManager;
 import com.osfans.trime.util.Function;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.Callable;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -42,22 +45,22 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
     public static final int META_CTRL_ON = RimeKeyEvent.getModifierByName("Control");
     public static final int META_ALT_ON = RimeKeyEvent.getModifierByName("Alt");
     public static final int META_RELEASE_ON = RimeKeyEvent.getModifierByName("Release");
-    private static volatile boolean isAsciiMode;
+    private static boolean isAsciiMode;
     private final RimeLifecycleImpl lifecycleImpl = new RimeLifecycleImpl();
 
     // WARNING: Kotlin Flows cannot be directly mapped to standard Java, this is a conceptual conversion.
     private static final SharedFlowImpl<RimeMessage> messageFlow_ = new SharedFlowImpl<>(15);
     //TODO 获取 LuaApplication.getInstance().getApplicationContext();
     private final TrimeApplication appContext = LuaApplication.getInstance();
-    private static volatile boolean isComposing = false;
-    private static volatile boolean hasMenu = false;
-    private static volatile boolean paging = false;
+    private static boolean isComposing = false;
+    private static boolean hasMenu = false;
+    private static boolean paging = false;
 
     public static boolean isComposing() {
         return isComposing;
     }
 
-    public static synchronized void toggleOption(String toggle) {
+    public static void toggleOption(String toggle) {
         setRimeOption(toggle, !getRimeOption(toggle));
         if(toggle.equals("ascii_mode"))
            isAsciiMode =getRimeOption(toggle);
@@ -126,7 +129,7 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
 
     @Override
     public boolean isReady() {
-        return !closing && !reloading && lifecycleImpl.getCurrentState() == RimeLifecycle.State.READY;
+        return lifecycleImpl.getCurrentState() == RimeLifecycle.State.READY;
     }
 
     @Override
@@ -150,10 +153,10 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
     }
 
 
-    private volatile RimeSchema schemaCached;
-    private volatile RimeProto.Status statusCached = new RimeProto.Status();
-    private volatile RimeProto.Context.Composition compositionCached = new RimeProto.Context.Composition();
-    private volatile RimeProto.Context.Menu menuCached = new RimeProto.Context.Menu();
+    private RimeSchema schemaCached;
+    private RimeProto.Status statusCached = new RimeProto.Status();
+    private RimeProto.Context.Composition compositionCached = new RimeProto.Context.Composition();
+    private RimeProto.Context.Menu menuCached = new RimeProto.Context.Menu();
 
     // Simulating delegated property: AppPrefs.defaultInstance().general.asciiSwitchTips
     private boolean getShowAsciiSwitchTips() {
@@ -166,73 +169,177 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
     private AtomicReference<ScheduledFuture<?>> asciiSwitchTipsJob = new AtomicReference<>(null);
 
+    // Executor for Rime context operations (simulating CoroutineDispatcher)
     private final RimeDispatcher dispatcher;
-    private final Object lifecycleLock = new Object();
-    private volatile boolean closing;
-    private volatile boolean reloading;
-    // 仅由 rime-main 读写，记录是否需要执行 Native 销毁。
-    private boolean nativeStarted;
+
+    /**
+     * 引擎「不可用窗口」的截止时间（{@link SystemClock#elapsedRealtime()}），0 表示当前可用。
+     *
+     * <p>⚠️ 为什么需要它（2026-10-25 22:12 / 10-26 13:39 两次真机崩溃的根因）：
+     * {@code startupRime()} 里最后一步是 {@code rime->start_maintenance(fullCheck)}，
+     * 而 librime 的 {@code Deployer::StartMaintenance()} 是**起一条后台线程**去重写
+     * build/*.table.bin / *.prism.bin 的，函数立刻返回（见 librime src/rime/deployer.cc）。
+     * 也就是说 <b>startRime() 返回 ≠ 部署完成</b>。
+     *
+     * <p>部署（{@code deploy()}）的实现是 {@code exitRime() → startRime()}：session 被销毁后，
+     * 这条后台线程还在重写词库文件。此时任何 JNI 调用都会走到
+     * {@code Rime::session()} 去懒创建 session，进而 {@code Dictionary::Load()} 读到半写好的
+     * 词库文件，表现为 marisa::StringTable / __strncmp 的 SIGSEGV。
+     *
+     * <p>所以：窗口期内 {@link #withRimeContext} 直接短路，UI 侧的直调 JNI 统一用
+     * {@link #isEngineAvailable()} 挡住；窗口由 librime 的 deploy success/failure 消息关闭
+     * （{@code Deployer::Run()} 必定成对发出 start 与 success/failure），另加看门狗兜底。
+     */
+    private static volatile long sEngineDownUntil = 0L;
+
+    /** 引擎当前是否可安全调用 JNI（不在部署/销毁窗口里）。 */
+    public static boolean isEngineAvailable() {
+        long until = sEngineDownUntil;
+        return until == 0L || SystemClock.elapsedRealtime() > until;
+    }
+
+    private static void enterEngineDownWindow(long timeoutMs) {
+        sEngineDownUntil = SystemClock.elapsedRealtime() + timeoutMs;
+    }
+
+    private static void exitEngineDownWindow() {
+        sEngineDownUntil = 0L;
+    }
+
+    // 部署消息的「安静期」释放。
+    // librime 的 Deployer::Run() 是 do-while：一个批次跑完就发一次 success，之后可能还有后续批次
+    // （见 librime src/rime/deployer.cc）。所以收到 success/failure 不能立刻放开窗口，
+    // 要等一段时间内没有新消息、确认维护线程真的收工了再放开。
+    private static final android.os.Handler sGateHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private static final Runnable sEngineRelease = Rime::exitEngineDownWindow;
+
+    private static void scheduleEngineRelease(long delayMs) {
+        sGateHandler.removeCallbacks(sEngineRelease);
+        sGateHandler.postDelayed(sEngineRelease, delayMs);
+    }
+
+    private static void cancelEngineRelease() {
+        sGateHandler.removeCallbacks(sEngineRelease);
+    }
+
+    /**
+     * 实例代际计数。每 new 一个 Rime 就 +1。
+     *
+     * <p>⚠️ 2026-11-01 修复「切到别的输入法再切回来就打不了字，只有重新部署才好」：
+     * IME 服务被销毁 ≠ 进程退出。用户切走时 Android 会 destroy 本服务（进程仍在），
+     * 切回来时重建服务、重建 Rime 实例。而 {@link #sEngineDownUntil} 是 <b>static</b>，
+     * 会被上一代实例的 {@code nativeFinalize()} 写成「24 小时后」并残留下来 ⇒
+     * 新引擎其实已经起来了，{@link #isEngineAvailable()} 却一直返回 false，
+     * 所有 JNI（含 processKey）被 {@link #withRimeContext} 短路 ⇒ 按键完全无反应。
+     * 「重新部署」之所以能救，是因为 {@code deploy()} 走 {@code dispatcher.post()} 绕过了这个检查，
+     * 部署完成后 librime 的 deploy success 消息会把窗口清零。
+     *
+     * <p>修法：① 新实例 {@code nativeStartup()} 时无条件清掉上一代留下的窗口；
+     * ② {@code nativeFinalize()} 只在「自己仍是最新一代」时才设窗口，避免旧实例晚到的销毁
+     * 把新一代实例的引擎又关掉。
+     */
+    private static final java.util.concurrent.atomic.AtomicInteger sGeneration =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private final int mGeneration = sGeneration.incrementAndGet();
+
+    /**
+     * ★ 2026-12-02 做1：按键代际计数。每投递一次按键（同步或异步）就 +1，
+     * 处理任务在真正执行时若发现已有更新的代际（mInputGeneration 已前进），
+     * 说明本任务是「过期键」，其 composition / candidate / status 刷新一律丢弃，
+     * 只保留 commit（提交是不可丢失的最终态）。
+     *
+     * <p>配合 {@link #processKeyAsync} 的 fire-and-forget：主线程不再等引擎，
+     * 快速连打时中间态被合并，只显示最新一次按键后的候选，杜绝旧键覆盖新键。
+     */
+    private final java.util.concurrent.atomic.AtomicInteger mInputGeneration =
+            new java.util.concurrent.atomic.AtomicInteger(0);
 
     public Rime(Runnable runnable) {
+        if (lifecycleImpl.getCurrentState() != RimeLifecycle.State.STOPPED) {
+            throw new IllegalStateException("Rime has already been created!");
+        }
+
         this.dispatcher = new RimeDispatcher(new RimeDispatcher.RimeController() {
             @Override
             public void nativeStartup() {
-                // 兼容仍直接调用静态 JNI 接口的 Java/Lua 代码：启动、恢复方案、
-                // 首次 session/status 查询作为一个整体，与这些接口互斥。
-                synchronized (Rime.class) {
-                    if (closing) return;
-                    Log.w("rime", "nativeStartup: ");
-                    startRime(false);
-                    nativeStarted = true;
-                    if (closing) return;
-                    runnable.run();
-                    RimeProto.Status status = readCurrentStatus();
-                    cacheInitialStatus(status);
-                    synchronized (lifecycleLock) {
-                        if (closing) return;
-                        lifecycleImpl.emitState(RimeLifecycle.State.READY);
-                    }
-                    publishCurrentStatus(status);
-                }
+                Log.w("rime", "nativeStartup: " );
+                // ★★ 2026-11-01：新引擎已起来 ⇒ 上一代实例 finalize 留下的「不可用窗口」必须作废，
+                //   否则本进程内所有 JNI 都会被 isEngineAvailable() 挡掉（切输入法后打不了字的根因）。
+                //   顺带撤掉上一代可能还挂着的「安静期后放开窗口」延时任务，免得它把
+                //   本代刚开始的部署窗口（180s）提前清掉。
+                cancelEngineRelease();
+                exitEngineDownWindow();
+                // 静态的输入状态同样是跨实例残留：上一代若在销毁途中没走完 onFinishInput，
+                // isComposing 会停在 true，新实例一上来就「以为自己在打字」。
+                isComposing = false;
+                hasMenu = false;
+                paging = false;
+                engineLog("startup gen=" + mGeneration + " (cleared engine-down window)");
+                // ⚠️ 这里千万别调任何 JNI：startRime() 内部的 start_maintenance 是异步的，
+                //    首次安装/配置变更时它正在重写词库，此时创建 session 会崩（10-26 13:39 实测）。
+                startRime(false);
+                runnable.run();
+                lifecycleImpl.emitState(RimeLifecycle.State.READY);
             }
 
             @Override
             public void nativeFinalize() {
-                try {
-                    synchronized (Rime.class) {
-                        if (nativeStarted) {
-                            Log.w("rime", "nativeFinalize: ");
-                            exitRime();
-                            nativeStarted = false;
-                        }
-                    }
-                } finally {
-                    synchronized (lifecycleLock) {
-                        closing = true;
-                        if (lifecycleImpl.getCurrentState() != RimeLifecycle.State.STOPPING)
-                            lifecycleImpl.emitState(RimeLifecycle.State.STOPPING);
-                        lifecycleImpl.emitState(RimeLifecycle.State.STOPPED);
-                    }
-                    unregisterRimeMessageHandler(mMessageHandler);
-                    scheduler.shutdownNow();
+                Log.w("rime", "nativeFinalize: " );
+                // 引擎即将销毁：此后一律不允许再碰 JNI（进程可能马上死，也防销毁途中被调用）。
+                // 但只在「自己仍是最新一代」时才设 —— 若已经有更新的实例启动过，这个窗口
+                // 会把新一代的引擎一起关掉（切走→切回的异步销毁顺序）。
+                if (mGeneration == sGeneration.get()) {
+                    enterEngineDownWindow(24L * 3600 * 1000);
+                    engineLog("finalize gen=" + mGeneration + " (engine-down 24h)");
+                } else {
+                    engineLog("finalize gen=" + mGeneration + " (stale, gen now "
+                            + sGeneration.get() + ", window untouched)");
                 }
+                exitRime();
             }
         });
     }
 
+    /** 引擎生命周期落盘日志（vivo 会吞第三方 logcat，只能写文件）。超 200KB 自动清空。 */
+    private static void engineLog(String msg) {
+        try {
+            java.io.File dir = LuaApplication.getInstance().getExternalFilesDir(null);
+            if (dir == null) return;
+            java.io.File f = new java.io.File(dir, "rime_engine.log");
+            if (f.length() > 200 * 1024) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+            java.io.FileWriter w = new java.io.FileWriter(f, true);
+            w.write(new java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+                    .format(new java.util.Date()) + " " + msg + "\n");
+            w.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // Helper method to run code on the Rime dispatcher (Simulating withContext)
     private <T> T withRimeContext(Callable<T> block) {
-        if (!isReady()) return null;
-        // JNI 回调若来自其他线程，不能持有 Rime 锁再等待 rime-main。
-        if (Thread.holdsLock(Rime.class) && !dispatcher.isWorkerThread()) {
-            Log.w("rime", "Skip synchronous dispatcher call from JNI callback");
+        // 引擎正在维护/重建：不排队（排队的活会被一个几十秒的部署堵住，UI 直接卡死），
+        // 直接放弃这次调用，等部署结束后 UI 自然会再刷新一次。
+        if (!isEngineAvailable()) {
             return null;
         }
-        return dispatcher.submit(() -> {
-            synchronized (Rime.class) {
-                if (!isReady()) return null;
+        try {
+            return dispatcher.submit(() -> {
+                // 二次检查：任务可能在「入队」到「轮到它执行」之间碰上部署开始
+                // （2026-10-26 13:45 实测：部署任务跑完后，队列里先前排下的任务立刻执行，
+                //   而此时 librime 的维护线程还在重写 userdb，LevelDb::Open 里空指针崩）
+                if (!isEngineAvailable()) {
+                    return null;
+                }
                 return block.call();
-            }
-        });
+            });
+        } catch (Exception e) {
+            //Timber.e(e, "Rime context execution failed.");
+            return null; // Handle error appropriately
+        }
     }
 
     // --- RimeApi Implementation (Public Methods) ---
@@ -249,53 +356,94 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
 
     @Override
     public void deploy() {
-        requestDeploy();
-    }
-
-    /** 返回是否成功进入工作队列，供部署对话框处理引擎未就绪的情况。 */
-    public boolean requestDeploy() {
-        return reload(true);
+        restartEngine(true);
     }
 
     public void restart() {
-        reload(false);
+        restartEngine(false);
     }
 
-    private boolean reload(boolean fullCheck) {
-        synchronized (lifecycleLock) {
-            if (!isReady()) return false;
-            reloading = true;
-            // 部署和重启本来就是耗时操作，明确异步执行，不再靠 submit 超时返回。
-            boolean accepted = dispatcher.tryDispatch(() -> {
-                synchronized (Rime.class) {
-                    RimeProto.Status status;
-                    try {
-                        if (closing) return;
-                        exitRime();
-                        nativeStarted = false;
-                        startRime(fullCheck);
-                        nativeStarted = true;
-                        status = readCurrentStatus();
-                        cacheInitialStatus(status);
-                    } finally {
-                        reloading = false;
-                    }
-                    publishCurrentStatus(status);
-                }
-            });
-            if (!accepted) reloading = false;
-            return accepted;
+    /** 返回是否成功进入工作队列，供部署对话框处理引擎未就绪的情况（对应上游 requestDeploy）。 */
+    public boolean requestDeploy() {
+        return restartEngine(true);
+    }
+
+    /**
+     * 异步重建引擎（exitRime → startRime）。
+     *
+     * <p>⚠️ 必须异步：全量部署要几十秒，而 submit 的等待上限只有 2 秒。
+     * 原来是 {@code withRimeContext{...}}，2 秒后调用方（UI 线程）就往下走了，
+     * 部署却还在后台继续跑，于是 UI 每次布局都去直调 JNI，和部署撞车崩溃。
+     *
+     * <p>进度仍然由 librime 自己抛的 DeployMessage 通知（DeployDialog 一直在监听）。
+     *
+     * @return true 表示部署任务已成功投递到引擎队列。
+     */
+    private boolean restartEngine(final boolean fullCheck) {
+        // 先只关 10 秒：正常情况下 librime 会立刻发 deploy start，收到后延长到 180 秒；
+        // 万一它连消息都不发（start_maintenance 早退），最多也只卡 10 秒，不会让键盘永久失联。
+        enterEngineDownWindow(10_000L);
+        boolean posted = dispatcher.post(() -> {
+            try {
+                exitRime();
+                // 注意：startRime() 返回时维护线程还在跑（start_maintenance 是异步的），
+                // 所以不能在这里放开窗口，必须等 deploy 消息。
+                startRime(fullCheck);
+            } catch (Throwable e) {
+                Log.w("rime", "restartEngine failed: " + e);
+                exitEngineDownWindow();
+            }
+        });
+        if (!posted) {
+            Log.w("rime", "restartEngine skipped: dispatcher not running");
+            exitEngineDownWindow();
         }
+        return posted;
     }
 
     @Override
     public boolean syncUserData() {
-        return Boolean.TRUE.equals(withRimeContext(Rime::syncRimeUserData));
+        return withRimeContext(Rime::syncRimeUserData);
     }
 
     @Override
     public boolean processKey(int value, long modifiers, boolean isVirtual) {
-        return Boolean.TRUE.equals(withRimeContext(() -> Rime.this.processKeyInner(value, (int) modifiers, isVirtual)));
+        // ★ 2026-12-02 做1：代际在「投递时」递增（与异步路径一致），
+        //   执行时若已有更新键投递，本键按过期丢弃其组成/候选刷新。
+        final int gen = mInputGeneration.incrementAndGet();
+        return Boolean.TRUE.equals(withRimeContext(() ->
+                processKeyInner(value, (int) modifiers, isVirtual, gen)));
+    }
+
+    /**
+     * ★ 2026-12-02 做1：异步投递一个按键到引擎，主线程不等待（fire-and-forget）。
+     *
+     * <p>用于字母/数字这类「引擎几乎必然消费」的组词键：投递后立即返回，
+     * 引擎在后台线程处理，结果经 {@code emitResponse} 异步刷 UI。
+     * 若投递前已有更新的按键，本任务的 composition/candidate/status 会被
+     * {@link #emitResponse(int)} 的过期检查丢弃，只送 commit。
+     *
+     * <p>注意：调用方（{@code handleKey}）已乐观判定本键会被消费并返回 true，
+     * 这里只负责把键送进引擎，不返回消费结果。
+     */
+    public void processKeyAsync(int value, int modifiers, boolean isVirtual) {
+        final int gen = mInputGeneration.incrementAndGet();
+        boolean posted = dispatcher.post(() -> {
+            // 二次检查（与 withRimeContext 一致）：投递到执行之间可能撞上部署/销毁窗口，
+            // 此时 JNI 不可安全调用，直接丢弃本键（部署中打字本就被暂停）。
+            if (!isEngineAvailable()) {
+                if (BuildConfig.DEBUG) {
+                    Log.w("rime", "processKeyAsync: engine unavailable, key dropped gen=" + gen
+                            + " key=" + Integer.toHexString(value));
+                }
+                return;
+            }
+            processKeyInner(value, modifiers, isVirtual, gen);
+        });
+        if (!posted && BuildConfig.DEBUG) {
+            Log.w("rime", "processKeyAsync: dispatcher not running, key dropped gen=" + gen
+                    + " key=" + Integer.toHexString(value));
+        }
     }
 
     @Override
@@ -315,7 +463,9 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
 
     @Override
     public boolean processKey(KeyValue value, KeyModifiers modifiers, boolean isVirtual) {
-        return Boolean.TRUE.equals(withRimeContext(() -> processKeyInner(value.getValue(), modifiers.toInt(), isVirtual)));
+        final int gen = mInputGeneration.incrementAndGet();
+        return Boolean.TRUE.equals(withRimeContext(() ->
+                processKeyInner(value.getValue(), modifiers.toInt(), isVirtual, gen)));
     }
 
     @Override
@@ -492,7 +642,7 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
     // --- Private Helper Methods ---
 
     @SuppressLint("StringFormatIn//Timber")
-    public static synchronized void startRime(boolean fullCheck) {
+    public static void startRime(boolean fullCheck) {
         DataManager.sync();
         String sharedDataDir = DataManager.getSharedDataDir().getAbsolutePath();
         String userDataDir = DataManager.getUserDataDir().getAbsolutePath();
@@ -507,10 +657,24 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
         startupRime(sharedDataDir, userDataDir, BuildConfig.BUILD_VERSION_NAME, fullCheck);
     }
 
-    private boolean processKeyInner(int value, int modifiers, boolean isVirtual) {
+    /**
+     * ★ 2026-10-20：最近一次**非空**的原始输入串（如 "d" / "dope"）。
+     * <p>用途：提交时判断用户这次是打**简码**还是**全码**。提交键（空格/选重）处理完
+     * 会把输入清空，所以只在非空时覆盖，提交瞬间读到的就是刚打完的那串键。
+     * 由 {@code processKeyInner} 在 Rime 上下文锁内更新，主线程读它不抢锁。
+     */
+    private volatile String lastRawInput = "";
+
+    public String getLastRawInput() {
+        return lastRawInput;
+    }
+
+    private boolean processKeyInner(int value, int modifiers, boolean isVirtual, int gen) {
         //lastAsciiTipsText = getAsciiTipsText();
         boolean handled = processRimeKey(value, modifiers);
-        emitResponse();
+        String raw = getRimeRawInput();
+        if (raw != null && !raw.isEmpty()) lastRawInput = raw;
+        emitResponse(gen);
         if (!handled) {
             handleRimeMessage(
                     9, // RimeMessage.MessageType.Key,
@@ -538,8 +702,32 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
         emitResponse(Rime.getRimeCommit());
     }
 
+    /**
+     * ★ 2026-12-02 做1：带代际的响应发射。{@code gen} 为投递该键时的代际，
+     * 执行时若 {@code mInputGeneration} 已前进（更新的键已投递），本键即为过期键。
+     *
+     * <p>过期键的处理：commit 始终发送（提交是最终态，不可丢），
+     * composition / candidate / status 刷新则丢弃 —— 后面更新的键会发来最新状态，
+     * 避免「旧键的候选覆盖新键」的闪变。
+     *
+     * @param gen 投递代际；-1 表示不检查过期（非按键路径，如选字/模拟按键）。
+     */
+    public void emitResponse(int gen) {
+        emitResponse(Rime.getRimeCommit(), gen);
+    }
+
     private void emitResponse(RimeProto.Commit commit) {
+        emitResponse(commit, -1);
+    }
+
+    private void emitResponse(RimeProto.Commit commit, int gen) {
+        // 1) commit 永远送达（无论是否过期）
         handleRimeMessage(4, new Object[]{commit});
+
+        // 2) 过期键：丢弃组成/候选/状态刷新，等更新键的任务发最新状态
+        if (gen != -1 && gen != mInputGeneration.get()) {
+            return;
+        }
 
         RimeProto.Context context = getRimeContext();
         handleRimeMessage(5, new Object[]{context.getComposition()});
@@ -580,12 +768,14 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
 
     public void handleRimeMessage(RimeMessage<?> message) {
         if (message instanceof RimeMessage.SchemaMessage) {
-            RimeProto.Status status = getRimeStatus();
-            if (status != null) cacheInitialStatus(status);
-        } else if (message instanceof RimeMessage.OptionMessage) {
+            RimeMessage.SchemaMessage msg = (RimeMessage.SchemaMessage) message;
+            this.statusCached = getRimeStatus();
+            isComposing=statusCached.isComposing();
+            isAsciiMode =statusCached.isAsciiMode();
+            this.schemaCached = new RimeSchema(msg.getData().getId());
+         } else if (message instanceof RimeMessage.OptionMessage) {
             RimeMessage.OptionMessage msg = (RimeMessage.OptionMessage) message;
             RimeProto.Status status = getRimeStatus();
-            if (status == null) return;
             isComposing=status.isComposing();
             this.statusCached = status;
             updateSchemaCached(status);
@@ -597,6 +787,16 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
 
         } else if (message instanceof RimeMessage.DeployMessage) {
             RimeMessage.DeployMessage msg = (RimeMessage.DeployMessage) message;
+            // 部署开始/结束的消息。start ⇒ 维护线程确实起来了，把窗口延长到足够跑完全量部署；
+            // success/failure ⇒ 一个批次结束，安静 1.5s 后才真正放开（可能还有后续批次）。
+            if (msg.getData() == RimeMessage.DeployMessage.State.Start) {
+                cancelEngineRelease();
+                enterEngineDownWindow(180_000L);
+            } else {
+                scheduleEngineRelease(1500);
+                // 部署会重建 session，small_mode / float_mode 这类运行时 option 回到默认 false
+                com.osfans.trime.Config.resetCachedOptions();
+            }
             Context context = LuaApplication.getInstance();
             NotificationManager notificationManager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
             int notificationId = 1001; // 固定 ID 以便更新同一条通知
@@ -609,7 +809,7 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
                 Notification notification = new NotificationCompat.Builder(context, "rime_deploy_channel")
                         .setContentTitle("正在部署")
                         .setContentText("请稍候...")
-                        .setSmallIcon(R.mipmap.ic_launcher) // 替换为你的图标
+                        .setSmallIcon(R.drawable.icon) // 替换为你的图标
                         .setOngoing(true) // 设置为正在进行，防止被划掉
                         .setUsesChronometer(true) // 核心：开启计时器
                         .setWhen(System.currentTimeMillis())
@@ -624,7 +824,7 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
                 Notification notification = new NotificationCompat.Builder(context, "rime_deploy_channel")
                         .setContentTitle("部署成功")
                         .setContentText("部署已完成，总耗时：" + duration + "秒")
-                        .setSmallIcon(R.mipmap.ic_launcher) // 替换为你的图标
+                        .setSmallIcon(R.drawable.icon) // 替换为你的图标
                         .setOngoing(false) // 允许划掉
                         .setUsesChronometer(false) // 停止计时
                         .setTimeoutAfter(duration<5?1000:30000)
@@ -637,7 +837,7 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
                 Notification notification = new NotificationCompat.Builder(context, "rime_deploy_channel")
                         .setContentTitle("部署失败")
                         .setContentText("部署过程中出现错误，已停止。耗时：" + duration + "秒")
-                        .setSmallIcon(R.mipmap.ic_launcher) // 替换为你的图标
+                        .setSmallIcon(R.drawable.icon) // 替换为你的图标
                         .setOngoing(false)
                         .build();
                 notificationManager.notify(notificationId, notification);
@@ -658,7 +858,10 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
 
         } else if (message instanceof RimeMessage.StatusMessage) {
             RimeProto.Status status = ((RimeMessage.StatusMessage) message).getData();
-            if (status != null) cacheInitialStatus(status);
+            this.statusCached = status;
+            isComposing=statusCached.isComposing();
+            isAsciiMode =statusCached.isAsciiMode();
+            updateSchemaCached(status);
         }
     }
 
@@ -703,56 +906,105 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
         };
         asciiSwitchTipsJob.set(scheduler.schedule(job, 1000L, TimeUnit.MILLISECONDS));
     }
-    // Schema/Option 可能在 Native 创建 session 的过程中回调。缓存查询延后到
-    // 当前 JNI 操作返回之后；不能在回调内再次触发 session 创建。
-    private final Rime.Consumer<RimeMessage<?>> mMessageHandler = this::onRimeMessage;
+    // 1. 在类中定义一个成员变量来保存监听器
+    private final Rime.Consumer<RimeMessage<?>> mMessageHandler = this::handleRimeMessage;
 
-    private void onRimeMessage(RimeMessage<?> message) {
-        if (closing) return;
-        if (message instanceof RimeMessage.SchemaMessage || message instanceof RimeMessage.OptionMessage) {
-            if (isReady()) dispatcher.tryDispatch(() -> {
-                synchronized (Rime.class) {
-                    if (isReady()) handleRimeMessage(message);
-                }
-            });
-        } else {
-            handleRimeMessage(message);
-            // 若部署完成通知晚于 startupRime 返回，也在工作队列重新读取状态。
-            if (message instanceof RimeMessage.DeployMessage
-                    && ((RimeMessage.DeployMessage) message).getData() == RimeMessage.DeployMessage.State.Success
-                    && isReady()) {
-                dispatcher.tryDispatch(() -> {
-                    synchronized (Rime.class) {
-                        if (isReady()) publishCurrentStatus(readCurrentStatus());
-                    }
-                });
-            }
+    public void startup() {
+        if (lifecycleImpl.getCurrentState() != RimeLifecycle.State.STOPPED) {
+            //Timber.w("Skip starting rime: not at stopped state!");
+            return;
+        }
+        if (appContext.isStorageAvailable()) {
+            // ★ 2026-11-27 自愈：进程重建（如切换 IME 回中文2）时先清理损坏的用户词库。
+            //   librime 打开损坏的 *.userdb 会在 LevelDb::Open → Fetch 里空指针 SIGSEGV
+            //   （进程被杀/异常退出会让 leveldb 未正常关闭，lost/ 积累损坏数据），
+            //   导致键盘无法唤起、必须进设置跑一次才恢复。见 repairCorruptedUserdb()。
+            repairCorruptedUserdb();
+            registerRimeMessageHandler(mMessageHandler);
+            lifecycleImpl.emitState(RimeLifecycle.State.STARTING);
+            dispatcher.start();
         }
     }
 
-    public void startup() {
-        synchronized (lifecycleLock) {
-            if (closing || lifecycleImpl.getCurrentState() != RimeLifecycle.State.STOPPED) return;
-            if (appContext.isStorageAvailable()) {
-                registerRimeMessageHandler(mMessageHandler);
-                lifecycleImpl.emitState(RimeLifecycle.State.STARTING);
-                dispatcher.start();
+    /**
+     * ★ 2026-11-27 自愈：启动前检测并隔离损坏的用户词库（leveldb）。
+     *
+     * <p>根因：vivo 后台限制杀掉 IME 进程 / 进程异常退出时，librime 的 *.userdb（leveldb）
+     * 来不及正常关闭，反复累积损坏（lost/ 目录里出现隔离的 log + MANIFEST）。
+     * 下次进程重建（从同文等 IME 切回中文2 会重建进程）打开损坏库，
+     * {@code UserDictionary::Load → LevelDb::Open → MetaFetch → Fetch} 空指针 SIGSEGV，
+     * 进程直接死亡 ⇒ 键盘无法唤起（用户只能"进设置跑一次"触发重建才恢复）。
+     *
+     * <p>检测条件：{@code *.userdb/lost/} 有隔离数据，或 {@code LOG} 含 corruption。
+     * 命中就把整个库改名 {@code <name>.corrupt.bak}（保留现场），librime 启动时自动重建空库
+     * （词频从零积累，但彻底避免启动崩溃）。
+     */
+    private void repairCorruptedUserdb() {
+        try {
+            File userDir = new File(Config.getUserDataDir());
+            File[] dirs = userDir.listFiles();
+            if (dirs == null) return;
+            for (File d : dirs) {
+                if (!d.isDirectory() || !d.getName().endsWith(".userdb")) continue;
+                boolean corrupt = false;
+                File lost = new File(d, "lost");
+                if (lost.isDirectory()) {
+                    String[] ls = lost.list();
+                    if (ls != null && ls.length > 0) corrupt = true;
+                }
+                if (!corrupt) {
+                    File log = new File(d, "LOG");
+                    if (log.isFile() && log.length() > 0) {
+                        byte[] buf = new byte[(int) Math.min(log.length(), 64 * 1024)];
+                        int n;
+                        try (FileInputStream in = new FileInputStream(log)) {
+                            n = in.read(buf);
+                        }
+                        if (n > 0) {
+                            String s = new String(buf, 0, n, "UTF-8");
+                            if (s.contains("Corruption") || s.contains("corruption")) corrupt = true;
+                        }
+                    }
+                }
+                if (corrupt) {
+                    File bak = new File(d.getParent(), d.getName() + ".corrupt.bak");
+                    if (bak.exists()) deleteRecursive(bak);
+                    if (d.renameTo(bak)) {
+                        engineLog("corrupted userdb quarantined -> " + bak.getName());
+                    }
+                }
             }
+        } catch (Throwable t) {
+            engineLog("repairCorruptedUserdb error: " + t);
         }
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) deleteRecursive(k);
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
     }
 
     public void finalize() {
-        synchronized (lifecycleLock) {
-            if (lifecycleImpl.getCurrentState() == RimeLifecycle.State.STOPPED) return;
-            if (!closing) {
-                closing = true;
-                lifecycleImpl.emitState(RimeLifecycle.State.STOPPING);
-            }
+        if (lifecycleImpl.getCurrentState() != RimeLifecycle.State.READY) {
+            //Timber.w("Skip stopping rime: not at ready state!");
+            // ★ 2026-11-01：状态不是 READY 也要摘掉监听。旧服务的 handler 若残留在
+            //   static 的 rimeMessageHandlers 里，新实例的每条消息都会被它再处理一遍，
+            //   而它持有的 mRootInputView 早已随服务销毁 —— 轻则重复刷新，重则 NPE。
+            unregisterRimeMessageHandler(mMessageHandler);
+            return;
         }
+        lifecycleImpl.emitState(RimeLifecycle.State.STOPPING);
+        //Timber.i("Rime finalize()");
+        List<Runnable> pendingJobs = dispatcher.stop();
+        if (!pendingJobs.isEmpty()) {
+            //Timber.w(pendingJobs.size() + " job(s) didn't get a chance to run!");
+        }
+        lifecycleImpl.emitState(RimeLifecycle.State.STOPPED);
         unregisterRimeMessageHandler(mMessageHandler);
         scheduler.shutdownNow();
-        // 不能持有生命周期锁等待工作线程；STARTING 状态也必须完成清理。
-        dispatcher.stop();
     }
 
 
@@ -762,116 +1014,88 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
         System.loadLibrary("rime_jni");
     }
 
-    // Callbacks may register/unregister on the UI thread while native Rime emits messages.
-    private static final CopyOnWriteArrayList<Consumer<RimeMessage<?>>> rimeMessageHandlers = new CopyOnWriteArrayList<>();
+    private static final List<Consumer<RimeMessage<?>>> rimeMessageHandlers = new ArrayList<>();
 
-    private static RimeProto.Status readCurrentStatus() {
-        try {
-            return getRimeStatus();
-        } catch (RuntimeException e) {
-            Log.w("rime", "Unable to read initial schema status", e);
-            return null;
-        }
-    }
-
-    private void cacheInitialStatus(RimeProto.Status status) {
-        if (status == null) return;
-        statusCached = status;
-        isComposing = status.isComposing();
-        isAsciiMode = status.isAsciiMode();
-        updateSchemaCached(status);
-    }
-
-    private void publishCurrentStatus(RimeProto.Status status) {
-        if (!isReady() || status == null || TextUtils.isEmpty(status.getSchemaId())) return;
-        // 使用 READY 前已取得的状态，不再从另一个线程触发首次 session 创建。
-        handleRimeMessage(7, new Object[]{status});
-        String name = TextUtils.isEmpty(status.getSchemaName()) ? status.getSchemaId() : status.getSchemaName();
-        handleRimeMessage(1, new Object[]{status.getSchemaId() + "/" + name});
-    }
-
-    // 保持 JNI 方法名、参数与返回值不变。静态同步方法与上面的 Rime.class
-    // 使用同一把锁，兼容尚未迁移到 dispatcher 的直接调用者。
     // init
-    public static synchronized native void startupRime(
+    public static native void startupRime(
             String sharedDir,
             String userDir,
             String versionName,
             boolean fullCheck
     );
 
-    public static synchronized native void exitRime();
+    public static native void exitRime();
 
-    public static synchronized native boolean deployRimeSchemaFile(String schemaFile);
+    public static native boolean deployRimeSchemaFile(String schemaFile);
 
-    public static synchronized native boolean deployRimeConfigFile(
+    public static native boolean deployRimeConfigFile(
             String fileName,
             String versionKey
     );
 
-    public static synchronized native boolean syncRimeUserData();
+    public static native boolean syncRimeUserData();
 
     // input
-    public static synchronized native boolean processRimeKey(
+    public static native boolean processRimeKey(
             int keycode,
             int mask
     );
 
-    public static synchronized native boolean commitRimeComposition();
+    public static native boolean commitRimeComposition();
 
-    public static synchronized native void clearRimeComposition();
+    public static native void clearRimeComposition();
 
     // output
-    public static synchronized native RimeProto.Commit getRimeCommit();
+    public static native RimeProto.Commit getRimeCommit();
 
-    public static synchronized native RimeProto.Context getRimeContext();
+    public static native RimeProto.Context getRimeContext();
 
-    public static synchronized native RimeProto.Status getRimeStatus();
+    public static native RimeProto.Status getRimeStatus();
 
     // runtime options
-    public static synchronized native void setRimeOption(
+    public static native void setRimeOption(
             String option,
             boolean value
     );
 
-    public static synchronized native boolean getRimeOption(String option);
+    public static native boolean getRimeOption(String option);
 
-    public static synchronized native SchemaItem[] getRimeSchemaList();
+    public static native SchemaItem[] getRimeSchemaList();
 
-    public static synchronized native String getCurrentRimeSchema();
+    public static native String getCurrentRimeSchema();
 
-    public static synchronized native boolean selectRimeSchema(String schemaId);
+    public static native boolean selectRimeSchema(String schemaId);
 
     // testing
-    public static synchronized native boolean simulateRimeKeySequence(String keySequence);
+    public static native boolean simulateRimeKeySequence(String keySequence);
 
-    public static synchronized native String getRimeRawInput();
+    public static native String getRimeRawInput();
 
-    public static synchronized native int getRimeCaretPos();
+    public static native int getRimeCaretPos();
 
-    public static synchronized native void setRimeCaretPos(int caretPos);
+    public static native void setRimeCaretPos(int caretPos);
 
-    public static synchronized native boolean selectRimeCandidateOnCurrentPage(int index);
+    public static native boolean selectRimeCandidateOnCurrentPage(int index);
 
-    public static synchronized native boolean deleteRimeCandidateOnCurrentPage(int index);
+    public static native boolean deleteRimeCandidateOnCurrentPage(int index);
 
-    public static synchronized native boolean selectRimeCandidate(int index);
+    public static native boolean selectRimeCandidate(int index);
 
-    public static synchronized native boolean forgetRimeCandidate(int index);
+    public static native boolean forgetRimeCandidate(int index);
 
-    public static synchronized native boolean changeRimeCandidatePage(boolean backward);
+    public static native boolean changeRimeCandidatePage(boolean backward);
 
-    public static synchronized native boolean highlightRimeCandidate(int index);
+    public static native boolean highlightRimeCandidate(int index);
 
-    public static synchronized native int getHighlightRimeCandidate();
+    public static native int getHighlightRimeCandidate();
 
-    public static synchronized native SchemaItem[] getAvailableRimeSchemaList();
+    public static native SchemaItem[] getAvailableRimeSchemaList();
 
-    public static synchronized native SchemaItem[] getSelectedRimeSchemaList();
+    public static native SchemaItem[] getSelectedRimeSchemaList();
 
-    public static synchronized native boolean selectRimeSchemas(String[] schemaIds);
+    public static native boolean selectRimeSchemas(String[] schemaIds);
 
-    public static synchronized native CandidateItem[] getRimeCandidates(
+    public static native CandidateItem[] getRimeCandidates(
             int startIndex,
             int limit
     );
@@ -916,7 +1140,8 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
     }
 
     public static void registerRimeMessageHandler(Consumer<RimeMessage<?>> handler) {
-        rimeMessageHandlers.addIfAbsent(handler);
+        if (rimeMessageHandlers.contains(handler)) return;
+        rimeMessageHandlers.add(handler);
     }
 
     public static void unregisterRimeMessageHandler(Consumer<RimeMessage<?>> handler) {

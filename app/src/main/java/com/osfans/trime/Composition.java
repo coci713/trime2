@@ -964,6 +964,8 @@ public class Composition extends TextView {
 
     public int setWindow(int length) {
         if (getVisibility() != View.VISIBLE) return 0;
+        // 部署/重启窗口内引擎不可用：不直调 JNI（getRimeContext 会在引擎重建途中创建 session）
+        if (!Rime.isEngineAvailable()) return 0;
         mRimeContext=Rime.getRimeContext();
         RimeProto.Context.Composition r = mRimeContext.getComposition();
         if (r == null) return 0;

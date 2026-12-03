@@ -80,6 +80,10 @@ public final class RimeSchema {
             if (!options.isEmpty()) {
                 return getStates().get(reset);
             } else {
+                // 部署/重启窗口内引擎不可用，别直调 JNI（会在引擎重建途中创建 session 而崩溃）
+                if (!Rime.isEngineAvailable()) {
+                    return getStates().isEmpty() ? "" : getStates().get(0);
+                }
                 return getStates().get(Rime.getRimeOption(getName()) ? 1 : 0);
             }
         }

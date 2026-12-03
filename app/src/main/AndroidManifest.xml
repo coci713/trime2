@@ -9,6 +9,12 @@ SPDX-License-Identifier: GPL-3.0-or-later
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- ★ 2026-10-29：语音绕开 VPN 用。bindSocket 被代理策略拒绝（bypassable=false）时，
+         退到进程级绑定（ConnectivityManager.bindProcessToNetwork），需要这个普通权限。 -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <!-- ★ 2026-10-29：语音期间把媒体音量临时调到 0（豆包同款做法），说完还原。 -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
@@ -17,6 +23,11 @@ SPDX-License-Identifier: GPL-3.0-or-later
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- ★ 2026-10-27：短信验证码一键填入。只读收件箱，只取最近一条里的 4~8 位数字，
+         不联网、不落盘、不读已发出的短信。未授予时功能整体静默不工作。 -->
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <!-- 申请电池白名单，降低 vivo 后台管理把通知监听杀掉的概率（普通权限，无需运行时授予） -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <application
         android:name="com.androlua.LuaApplication"
         android:allowBackup="true"
@@ -40,6 +51,30 @@ SPDX-License-Identifier: GPL-3.0-or-later
             <meta-data
                 android:name="android.view.im"
                 android:resource="@xml/method" />
+        </service>
+
+        <!-- ★ 2026-10-27：短信验证码的第二条通道（通知监听）。
+             vivo 在 provider 层对第三方隐藏验证码短信，READ_SMS 读不到，只能靠通知兜底。 -->
+        <service
+            android:name="com.osfans.trime.SmsNotificationListener"
+            android:exported="true"
+            android:label="@string/trime_app_name"
+            android:foregroundServiceType="dataSync"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- ★ 2026-10-27：短信验证码第三条通道（无障碍服务，vivo 难杀，参考豆包输入法实现）。
+             需要用户在「设置 → 无障碍」里手动开启。 -->
+        <service
+            android:name="com.osfans.trime.SmsAccessibilityService"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
         </service>
 
         <provider
@@ -68,6 +103,33 @@ SPDX-License-Identifier: GPL-3.0-or-later
             </intent-filter>
         </activity>
         <activity android:name="com.osfans.trime.ToolActivity" />
+        <!-- ★ 2026-12-03：从官方 0.9.5（上游 e131ebda/0fc2cf1a/5025587b）移植的可视化样式编辑器。
+             预览画布用 LiquidGlassFrameLayout 渲染，故本 fork 需先有那套玻璃管线。 -->
+        <activity
+            android:name="com.osfans.trime.editor.EditorActivity"
+            android:exported="false" />
+        <!-- ★ 2026-12-03：编辑器/主题资源导入导出分享页（share 包） -->
+        <activity
+            android:name="com.osfans.trime.share.ResourceShareActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+        <!-- ★ 2026-10-15：虚拟键盘设置页（AppCompat 主题，AppCompatActivity 要求） -->
+        <activity
+            android:name="com.osfans.trime.KeyboardPrefActivity"
+            android:theme="@style/Theme.AppCompat.DayNight.NoActionBar"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+        <!-- ★ 2026-11-02：工具栏图标拖动排序页 -->
+        <activity
+            android:name="com.osfans.trime.ToolbarIconOrderActivity"
+            android:theme="@style/Theme.AppCompat.DayNight.NoActionBar"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+        <!-- ★ 2026-10-27：从输入法（Service）里弹「读取短信」系统权限框的透明中转页 -->
+        <activity
+            android:name="com.osfans.trime.SmsPermissionActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true" />
         <activity
             android:name="com.osfans.trime.share.ResourceShareActivity"
             android:exported="false"

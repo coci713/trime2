@@ -23,6 +23,7 @@ import androidx.annotation.NonNull;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
+import com.osfans.trime.KeyboardPrefs;
 import com.osfans.trime.TrimeService;
 import com.osfans.trime.core.CandidateItem;
 import com.osfans.trime.core.Rime;
@@ -44,6 +45,8 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
     private ToolbarView mToolbarView;
     private LinearLayout root;
     private View candidatePanel;
+    /** ★ 2026-10-12：工具栏尚未创建时先暂存的剪贴板建议内容。 */
+    private CharSequence mPendingClipSuggestion;
 
     public CandidateView(@NonNull Context context) {
         super(context);
@@ -158,6 +161,8 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
     }
 
     public void show() {
+        // 部署/重启窗口内引擎不可用：直接跳过，别直调 JNI
+        if (!Rime.isEngineAvailable()) return;
         if (mTrime.isRimeSwitcherMenu()) {
             showSwitcherMenu();
             return;
@@ -184,6 +189,11 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
     }
 
     public void show(int idx) {
+        android.util.Log.w("HWDBG", "CandidateView.show idx=" + idx
+                + " engine=" + Rime.isEngineAvailable()
+                + " view=" + Integer.toHexString(System.identityHashCode(this)));
+        // 部署/重启窗口内引擎不可用：直接跳过，别直调 JNI
+        if (!Rime.isEngineAvailable()) return;
         if (mTrime.isRimeSwitcherMenu()) {
             showSwitcherMenu();
             return;
@@ -203,6 +213,7 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
         CandidatesManager.resetFilter();
         //CandidatesManager.setStart(idx);
         mAdapter.setData(CandidatesManager.next());
+        android.util.Log.w("HWDBG", "CandidateView.show done count=" + mAdapter.getItemCount());
         // 第一种方式：直接调用 RecyclerView 的方法
         //mListView.invalidateItemDecorations();
         mListView.requestLayout();
@@ -238,13 +249,72 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
         }
     }
 
+    /**
+     * 懒创建工具栏 View。
+     *
+     * ★★ 2026-10-15：工具栏**即使隐藏也必须先创建**。RootInputView.initView 里有
+     *   {@code mCandidateView.getToolbar().getHide()}（浮动模式的拖拽把手，未判空），
+     *   而 ToolbarView.setSchema() 同样是无保护解引用。工具栏 View 一旦为 null，
+     *   这两处就会 NPE；统一走这里建，别在调用点提前 return 跳过创建。
+     */
+    private void ensureToolbar() {
+        if (mToolbarView != null) return;
+        mToolbarView = new ToolbarView(getContext());
+        addView(mToolbarView, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // ★ 2026-10-12：工具栏是懒创建的；剪贴板建议可能先到（键盘还没弹过）⇒ 补显示
+        if (mPendingClipSuggestion != null) {
+            mToolbarView.showClipboardSuggestion(mPendingClipSuggestion);
+            mPendingClipSuggestion = null;
+        }
+    }
+
+    /**
+     * 工具栏/候选栏显隐（原生逻辑）。
+     *
+     * <p>b=true（无候选）⇒ 显示工具栏、收起候选栏；b=false（有候选）⇒ 反之。
+     * 候选栏只在该有候选时出现，无候选时不占位 —— 这条别动，否则空档很难看。
+     */
     public void showToolbarView(boolean b) {
-        if (mToolbarView == null) {
-            mToolbarView = new ToolbarView(getContext());
-            addView(mToolbarView, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        ensureToolbar();
+        // ★ 2026-11-22：录音遮罩生效期间，候选/工具栏的显隐**只记账不落地** ——
+        //   否则语音过程中来一次候选刷新，图标就又从波形底下冒出来了。
+        //   遮罩期间固定：工具栏可见（它提供这一行的底色）+ 候选列表隐藏。
+        if (mVoicePrevRoot >= 0) {
+            mVoicePrevRoot = b ? View.GONE : View.VISIBLE;
+            mVoicePrevToolbar = b ? View.VISIBLE : View.GONE;
+            mToolbarView.setVisibility(VISIBLE);
+            mToolbarView.setContentHidden(true);
+            root.setVisibility(GONE);
+            return;
         }
         mToolbarView.setVisibility(b ? View.VISIBLE : View.GONE);
         candidatePanel.setVisibility(!b ? View.VISIBLE : View.GONE);
+    }
+
+    /**
+     * ★★ 2026-10-12 本地定制：复制到剪贴板后，把内容显示到工具栏上（同文 ClipboardSuggestionUi 的行为）。
+     * 工具栏还没建好就先存着，等 {@link #showToolbarView(boolean)} 建好再补上。
+     */
+    public void showClipboardSuggestion(CharSequence text) {
+        if (mToolbarView == null) {
+            mPendingClipSuggestion = text;
+            return;
+        }
+        mToolbarView.showClipboardSuggestion(text);
+    }
+
+    /** ★ 2026-10-22：图片剪贴板（同步/本地复制）显示到工具栏上。 */
+    public void showClipboardFileSuggestion(android.net.Uri uri, String mime, String name) {
+        if (mToolbarView == null) return;
+        mToolbarView.showClipboardFileSuggestion(uri, mime, name);
+    }
+
+    /** ★ 2026-10-12：收起工具栏上的剪贴板建议条。 */
+    public void dismissClipboardSuggestion() {
+        mPendingClipSuggestion = null;
+        if (mToolbarView != null) {
+            mToolbarView.dismissClipboardSuggestion();
+        }
     }
 
     public void invalidateAllKeys() {
@@ -253,8 +323,60 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
         }
     }
 
+    /** ★ 2026-10-12：语音输入状态转发给工具栏（语音键变色） */
+    public void setVoiceState(int state) {
+        if (mToolbarView != null) {
+            mToolbarView.setVoiceState(state);
+        }
+    }
+
+    // ── ★ 2026-11-22 录音遮罩 ────────────────────────────────────────────────
+    //   用户要求：录音时这一行**全部图标都不显示**，只显示波形（点波形停止）。
+    //   实现用 INVISIBLE 而不是 GONE —— 工具栏仍是这一行的唯一占位者，几何高度不变，
+    //   键盘不会被上下顶动；波形浮在 RootInputView 上、按本 View 的屏幕矩形对齐。
+    private int mVoicePrevRoot = -1;
+    private int mVoicePrevToolbar = -1;
+
+    /** 录音中隐藏图标与候选，只留背景；结束后按原状态还原。 */
+    public void setVoiceOverlay(boolean on) {
+        ensureToolbar();
+        if (on) {
+            if (mVoicePrevRoot < 0) {
+                mVoicePrevRoot = root.getVisibility();
+                mVoicePrevToolbar = mToolbarView.getVisibility();
+            }
+            // ★★ 2026-11-22（用户第二次反馈「颜色还是不一样」）：候选列表必须用 **GONE**。
+            //   本 View 是横向 LinearLayout，root 与 mToolbarView 都是 MATCH_PARENT：
+            //   root 用 INVISIBLE 时**仍然占宽度**，会把工具栏挤成 0 宽 ⇒ mRoot 的底色根本
+            //   没被画出来，露出来的是 CandidateView 自己的底（实测 (209,211,219) 灰蓝），
+            //   而有图标时是 (253,253,253) 近白 —— 用户一眼就看出换色。
+            //   用 GONE 后工具栏独占整行，与「无候选」时的正常状态完全一致。
+            root.setVisibility(GONE);
+            mToolbarView.setVisibility(VISIBLE);
+            mToolbarView.setContentHidden(true);
+        } else if (mVoicePrevRoot >= 0) {
+            mToolbarView.setContentHidden(false);
+            mToolbarView.setVisibility(mVoicePrevToolbar);
+            root.setVisibility(mVoicePrevRoot);
+            mVoicePrevRoot = -1;
+        }
+    }
+
+    /** ★ 2026-11-22：工具栏真正的底色（给录音波形当背景，别让那一行变色）。 */
+    public android.graphics.drawable.Drawable getToolbarContentBackground() {
+        ensureToolbar();
+        return mToolbarView.getContentBackground();
+    }
+
     public void setSchema(String id) {
+        ensureToolbar();
         mToolbarView.setSchema(id);
+        // setSchema 会 removeAllViews 重建 mRoot（图标默认可见）⇒ 遮罩期间要重新藏回去
+        if (mVoicePrevRoot >= 0) {
+            mToolbarView.setVisibility(VISIBLE);
+            mToolbarView.setContentHidden(true);
+            root.setVisibility(GONE);
+        }
     }
 
     public boolean prevCandidate() {
@@ -311,6 +433,8 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
     }
 
     public ToolbarView getToolbar() {
+        // 外部（RootInputView 的浮动模式把手）会直接取用，必须保证非 null
+        ensureToolbar();
         return mToolbarView;
     }
 }

@@ -17,6 +17,8 @@ import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.VibrationEffect;
+
+import com.osfans.trime.KeyboardPrefs;
 import android.text.Spannable;
 import android.text.SpannableString;
 import android.text.TextUtils;
@@ -136,6 +138,51 @@ public class KeyStyle extends Style {
             mScaleY = getFloat("scale_y", 1.0f);
         }
         return mScaleY;
+    }
+
+    // --- 按下水波涟漪（mask.ripple = true | { color=0x66FFFFFF, duration=600, rings=2 }）---
+    public boolean isRippleEnabled() {
+        LuaValue v = getTable().get("ripple");
+        return v.isboolean() ? v.toboolean() : v.istable();
+    }
+
+    public int getRippleColor(int def) {
+        LuaValue t = getTable().get("ripple");
+        return t.istable() ? t.get("color").optint(def) : def;
+    }
+
+    public int getRippleDuration(int def) {
+        LuaValue t = getTable().get("ripple");
+        return t.istable() ? t.get("duration").optint(def) : def;
+    }
+
+    public int getRippleRings(int def) {
+        LuaValue t = getTable().get("ripple");
+        return t.istable() ? t.get("rings").optint(def) : def;
+    }
+
+    // --- ★ 2026-11-04：CyIME 式「键内炫光」+「按键缩放动效」开关（key.pressed.glow / key.pressed.anim，默认开）---
+
+    /** 键内炫光（按下时键面炸开粒子 + 渐变光晕，CyIME KeyGlow 同款，默认开）。 */
+    public boolean isGlowEnabled() {
+        LuaValue v = getTable().get("glow");
+        return v.isnil() ? true : v.toboolean();
+    }
+
+    /** 按键按压缩放回弹动效（235ms 真实按压曲线，CyIME keyGlowScale 同款，默认开）。 */
+    public boolean isPressAnimEnabled() {
+        LuaValue v = getTable().get("anim");
+        return v.isnil() ? true : v.toboolean();
+    }
+
+    /** 主题是否显式配置了按压缩放（scale_x/scale_y）；配了则优先走主题值，不配才用默认曲线。 */
+    public boolean hasScale() {
+        return !getTable().get("scale_x").isnil() || !getTable().get("scale_y").isnil();
+    }
+
+    /** 键帽圆角半径（dp → px），用于把炫光裁剪到键帽内部。未配返回 0。 */
+    public int getCornerRadius() {
+        return getSize("corner_radius", 0);
     }
 
     public float getTranslationX() {
@@ -265,15 +312,23 @@ public class KeyStyle extends Style {
         return mSoundEnabled;
     }
 
+    // ★ 2026-10-15：「虚拟键盘」设置页的全局覆盖。keyLongPressTimeout/keyRepeatInterval 默认 -1
+    //   （= 跟随主题样式），用户显式设置后才覆盖样式值。
+    // ★ 2026-11-21：用户显式设置的值必须每次现读。
+    //   KeyStyle 实例被 Style.mKeyStyleCache 长期复用（每键名一个，主题加载时建一次），
+    //   若这里跟着缓存，设置页改完要重启输入法才生效。偏好读的是内存 map，按下键才调一次，
+    //   开销可忽略。跟随主题的分支仍保留缓存 —— 主题文件变更本来就靠重载主题刷新。
     public long getLongClickTime() {
-        if (mLongClickTime == 0)
-            mLongClickTime = get("long_click_time").optlong(1000);
+        int g = KeyboardPrefs.keyLongPressTimeout();
+        if (g >= 0) return g;
+        if (mLongClickTime == 0) mLongClickTime = get("long_click_time").optlong(1000);
         return mLongClickTime;
     }
 
     public long getRepeatClickTime() {
-        if (mRepeatClickTime == 0)
-            mRepeatClickTime = get("repeat_click_time").optlong(200);
+        int g = KeyboardPrefs.keyRepeatInterval();
+        if (g >= 0) return g;
+        if (mRepeatClickTime == 0) mRepeatClickTime = get("repeat_click_time").optlong(200);
         return mRepeatClickTime;
     }
 

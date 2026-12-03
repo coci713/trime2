@@ -13,6 +13,7 @@ import android.view.Window;
 import android.view.WindowManager;
 
 import com.osfans.trime.Config;
+import com.osfans.trime.KeyEffects;
 import com.osfans.trime.TrimeService;
 import com.osfans.trime.core.Rime;
 import com.osfans.trime.theme.ThemeManager;
@@ -35,15 +36,141 @@ public class StyleDialog {
     /**
      * 内部辅助类：用于绑定样式ID和解析出的显示名称
      */
-    private static class StyleItem {
-        String id;
-        String displayName;
+    public static class StyleItem {
+        public final String id;
+        public final String displayName;
 
         StyleItem(String id, String displayName) {
             this.id = id;
             this.displayName = displayName;
         }
     }
+
+    // ==================== ★ 2026-11-03 Compose 子页面复用接口 ====================
+
+    public static boolean isReady() {
+        return !Rime.getCurrentRimeSchema().equals(".default");
+    }
+
+    /** 加载并排序全部样式（id + 显示名）。 */
+    public static List<StyleItem> loadItems() {
+        String[] rawStyleIds = Config.getStyles();
+        Globals luaGlobals = JsePlatform.standardGlobals();
+        luaGlobals.finder = ThemeManager.getFinder();
+        List<StyleItem> items = new ArrayList<>();
+        for (String id : rawStyleIds) {
+            items.add(new StyleItem(id, getStyleNameFromLuaStatic(luaGlobals, id)));
+        }
+        Collections.sort(items, (s1, s2) -> {
+            int c = new OptionsDialog.LocaleComparator().compare(s1.displayName, s2.displayName);
+            return c != 0 ? c : new OptionsDialog.LocaleComparator().compare(s1.id, s2.id);
+        });
+        return items;
+    }
+
+    public static String getSelected() {
+        return Config.getStyle();
+    }
+
+    public static void apply(String id) {
+        Config.setStyle(id);
+        TrimeService trime = TrimeService.getInstance();
+        if (trime != null) {
+            trime.setStyle(id);
+            // 样式自带 effects 声明时，选中即自动打开按键动效 / 键内炫光
+            KeyEffects.applyFromCurrentStyle(trime);
+        }
+    }
+
+    /** ★ 2026-11-03：读<b>指定主题</b>的样式列表（配色与主题绑定）。 */
+    public static List<StyleItem> loadItems(String themeId) {
+        String[] rawStyleIds = Config.getStyles(themeId);
+        Globals luaGlobals = JsePlatform.standardGlobals();
+        luaGlobals.finder = ThemeManager.getFinder();
+        List<StyleItem> items = new ArrayList<>();
+        for (String id : rawStyleIds) {
+            items.add(new StyleItem(id, getStyleNameFromLuaForTheme(luaGlobals, themeId, id)));
+        }
+        Collections.sort(items, (s1, s2) -> {
+            int c = new OptionsDialog.LocaleComparator().compare(s1.displayName, s2.displayName);
+            return c != 0 ? c : new OptionsDialog.LocaleComparator().compare(s1.id, s2.id);
+        });
+        return items;
+    }
+
+    private static String getStyleNameFromLuaForTheme(Globals globals, String themeId, String styleId) {
+        LuaTable env = new LuaTable();
+        LuaTable mt = new LuaTable();
+        mt.set("__index", globals);
+        env.setmetatable(mt);
+        try {
+            String path = Config.getStylePath(themeId, styleId, "main.lua");
+            LuaValue chunk = globals.loadfilex(path, env);
+            if (chunk.isfunction()) {
+                chunk.call();
+                LuaValue nameValue = env.get("name");
+                if (nameValue.isstring()) return nameValue.tojstring();
+            }
+        } catch (Exception e) {
+            return styleId + " (" + e + ")";
+        }
+        return styleId;
+    }
+
+    private static String getStyleNameFromLuaStatic(Globals globals, String styleId) {
+        final String cacheKey = Config.getTheme() + "/" + styleId;
+        String cached = sNameCache.get(cacheKey);
+        if (cached != null) return cached;
+        String prefKey = "style_display_name:" + cacheKey;
+        try {
+            String stored = com.osfans.trime.util.Function.loadString(
+                    com.androlua.LuaApplication.getInstance(), prefKey, null);
+            if (stored != null && !stored.isEmpty()) {
+                sNameCache.put(cacheKey, stored);
+                return stored;
+            }
+        } catch (Throwable ignore) {
+        }
+        LuaTable env = new LuaTable();
+        LuaTable mt = new LuaTable();
+        mt.set("__index", globals);
+        env.setmetatable(mt);
+        try {
+            String path = Config.getStylePath(styleId, "main.lua");
+            LuaValue chunk = globals.loadfilex(path, env);
+            if (chunk.isfunction()) {
+                chunk.call();
+                LuaValue nameValue = env.get("name");
+                if (nameValue.isstring()) {
+                    String name = nameValue.tojstring();
+                    sNameCache.put(cacheKey, name);
+                    try {
+                        com.osfans.trime.util.Function.saveString(
+                                com.androlua.LuaApplication.getInstance(), prefKey, name);
+                    } catch (Throwable ignore) {
+                    }
+                    return name;
+                }
+            }
+        } catch (Exception e) {
+            return styleId + " (" + e + ")";
+        }
+        return styleId;
+    }
+    // ==================== ★ Compose 复用接口结束 ====================
+
+    /**
+     * ★★ 2026-10-25 本地定制：样式显示名缓存。
+     *
+     * <p>原来 {@link #getStyleNameFromLua} 会给**每个**样式文件夹跑一遍它自己的
+     * {@code styles/<id>/main.lua} 只为了取一个 {@code name} 变量。Q40 主题的样式脚本
+     * 有 1300+ 行，20 多个样式 ⇒ 打开「颜色样式」对话框前要串行执行 20 多次 lua，
+     * 明显卡一下。
+     *
+     * <p>样式名几乎不变，所以：进程内用静态 Map，跨进程落到 SharedPreferences，
+     * 只有第一次（或换了主题）才真正执行 lua。
+     */
+    private static final java.util.Map<String, String> sNameCache = new java.util.HashMap<>();
 
     public StyleDialog(Context context) {
         AlertDialog.Builder builder =
@@ -123,9 +250,24 @@ public class StyleDialog {
     }
 
     /**
-     * 私有工具方法：从 main.lua 中提取 name 变量
+     * 私有工具方法：从 main.lua 中提取 name 变量（带两级缓存，见 {@link #sNameCache}）。
      */
     private String getStyleNameFromLua(Globals globals, String styleId) {
+        final String cacheKey = Config.getTheme() + "/" + styleId;
+        String cached = sNameCache.get(cacheKey);
+        if (cached != null) return cached;
+        // 跨进程缓存：主题名 + 样式目录名 唯一确定一个显示名
+        String prefKey = "style_display_name:" + cacheKey;
+        try {
+            String stored = com.osfans.trime.util.Function.loadString(
+                    com.androlua.LuaApplication.getInstance(), prefKey, null);
+            if (stored != null && !stored.isEmpty()) {
+                sNameCache.put(cacheKey, stored);
+                return stored;
+            }
+        } catch (Throwable ignore) {
+        }
+
         LuaTable env = new LuaTable();
         LuaTable mt = new LuaTable();
         mt.set("__index", globals);
@@ -139,7 +281,14 @@ public class StyleDialog {
                 com.osfans.trime.editor.LuaPatchManager.applyFile(globals,env,new java.io.File(path));
                 LuaValue nameValue = env.get("name");
                 if (nameValue.isstring()) {
-                    return nameValue.tojstring()+ " (" + styleId + ")"; // 仅返回名称，ID 在 UI 组装处处理
+                    String name = nameValue.tojstring();
+                    sNameCache.put(cacheKey, name);
+                    try {
+                        com.osfans.trime.util.Function.saveString(
+                                com.androlua.LuaApplication.getInstance(), prefKey, name);
+                    } catch (Throwable ignore) {
+                    }
+                    return name;
                 }
             }
         } catch (Exception e) {

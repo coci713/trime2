@@ -269,6 +269,24 @@ public class KeyboardView extends FrameLayout {
         }
     }
 
+    /**
+     * ★★ 2026-10-25 本地定制：切换配色时「原地换肤」。
+     *
+     * <p>每个 KeyView 重新解析一次 KeyStyle 并重刷内部 TextView / 背景，<b>不重建 View 树、
+     * 不重跑键盘 lua、不重新 measure</b>。原来是整块 RootInputView 拆了重建
+     * （lua 解析 + 40 个 KeyView 重造 + 几百个 View 重测），切一次配色明显卡一下。
+     *
+     * <p>子类可覆盖以刷新自己的自绘部分（如 RowKeyboardView 的键盘面板背景）。
+     */
+    public void refreshStyle() {
+        // mKeys 只在 attach 时/加 View 时填充；万一为空（未 attach 过）就地扫一遍
+        if (mKeys.isEmpty()) processViewAdded(this);
+        for (KeyView key : mKeys) {
+            if (key != null) key.refreshStyle();
+        }
+        invalidate();
+    }
+
     public boolean isShifted() {
         return mShifted;
     }
@@ -288,5 +306,14 @@ public class KeyboardView extends FrameLayout {
 
     public void setKeySwipe(boolean b){
         keySwipe = b;
+    }
+
+    /**
+     * ★ 2026-11-01 横屏分体键盘：本视图构建时的分体状态。
+     * 仅 RowKeyboardView / FlexboxKeyboardView 会重写为真实的 mSplit，
+     * 基类默认 false。setKeyboard 用它判断缓存视图的分体与当前需求是否一致。
+     */
+    public boolean isSplit() {
+        return false;
     }
 }

@@ -164,6 +164,8 @@ public class FloatCandidateView extends LinearLayout implements View.OnClickList
    }
 
     public void show() {
+        // 部署/重启窗口内引擎不可用：直接跳过，别直调 JNI
+        if (!Rime.isEngineAvailable()) return;
         int mIdx = Rime.getHighlightRimeCandidate();
         if (mIdx > 0) {
             mAdapter.setIdx(mIdx);

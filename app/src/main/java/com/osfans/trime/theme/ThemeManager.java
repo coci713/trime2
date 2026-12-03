@@ -27,6 +27,7 @@ import com.osfans.trime.AiClient;
 import com.osfans.trime.BuildConfig;
 import com.osfans.trime.Config;
 import com.osfans.trime.Key;
+import com.osfans.trime.KeyboardPrefs;
 import com.osfans.trime.TrimeService;
 import com.osfans.trime.core.Rime;
 import com.osfans.trime.core.RimeSchema;
@@ -140,6 +141,7 @@ public class ThemeManager {
     public static void setTheme(String name) {
         mStyle = null;
         clearSound();
+        clearKeyboardHeights();   // ★ 换主题 ⇒ 键盘文件全换，旧的"键盘级总高"声明作废
         Config.setTheme(name);
         mGlobals = JsePlatform.standardGlobals();
         mGlobals.finder = mResourceFinder;
@@ -177,7 +179,11 @@ public class ThemeManager {
             trime.sendMsg(s);
     }
 
+    /** 上一次 {@link #setStyle(String)} 里「执行样式 lua」单独花掉的毫秒数（诊断用）。 */
+    public static long lastStyleLuaCost = 0;
+
     public static void setStyle(String name) {
+        long tLua = System.currentTimeMillis();
         mStyle = null;
         mInlineModeType = null;
         clearSound();
@@ -195,6 +201,7 @@ public class ThemeManager {
                 func.call();
                 try { LuaPatchManager.applyFile(mGlobals, mColor, base); }
                 catch (Exception e) { sendMsg("配色补丁: " + e); }
+                lastStyleLuaCost = System.currentTimeMillis() - tLua;
                 return;
             } else {
                 sendMsg("setStyle " + func.tojstring());
@@ -210,6 +217,7 @@ public class ThemeManager {
         } catch (Exception e) {
             Log.e("theme", "setStyle: " + e);
         }
+        lastStyleLuaCost = System.currentTimeMillis() - tLua;
     }
 
     public static Style getStyle() {
@@ -240,7 +248,63 @@ public class ThemeManager {
         return (int) (getStyle().getStyle("candidate").getSize("height", mCandidateHeight) * Math.min(1, Config.getKeyboardHeightScale()));
     }
 
+    // ═══════════════════════════════════════════════════════════════
+    // ★★ 2026-10-22：**键盘级总高**（keyboards/*.lua 自己声明）
+    //
+    //   问题：键盘总高一直只由样式的 keyboard.height 决定（Q40 / 小鹤都是 250dp），
+    //        对 5 行的 40 键键盘正好，但 26 键只有 4 行 —— 按 250dp 铺会把每行
+    //        拉到 62.5dp，比 40 键的行（50dp）还高，整块键盘白白多占一截屏幕。
+    //
+    //   做法：键盘 lua 在自己的文件里声明一次（单位 dp）：
+    //       luajava.bindClass("com.osfans.trime.theme.ThemeManager")
+    //               .setKeyboardHeightDp("kb26", 200)
+    //     · 用**自己的键盘 id** 显式登记，不依赖"当前激活的是谁" —— 这样设置页的
+    //       KeyboardDialog 为了读 name 而临时执行这个 lua 时也不会误改别的键盘。
+    //     · 高度按 id 存在 map 里：切到 number/editor 这些没声明的键盘时自动回到
+    //       样式值，互不干扰；重复进入时（mViewCache 命中、lua 不再执行）也还在。
+    //     · 用户改「键盘高度」时（Config.getKeyboardHeightScale）同样缩放，口径一致。
+    // ═══════════════════════════════════════════════════════════════
+    private static final java.util.HashMap<String, Integer> mKbHeightPx = new java.util.HashMap<>();
+    private static String mActiveKbId = "";
+
+    /** 当前正在使用的键盘 id（InputView.setKeyboard 里设），getKeyboardHeight 据此查覆盖值。 */
+    public static void setActiveKeyboard(String id) {
+        mActiveKbId = id == null ? "" : id;
+    }
+
+    /**
+     * 登记某个键盘自己声明的总高。
+     *
+     * @param id 键盘 id（= keyboards/ 下的文件名，不含 .lua）
+     * @param dp 总高（dp）；&lt;= 0 表示撤销声明，回到样式值
+     */
+    public static void setKeyboardHeightDp(String id, double dp) {
+        if (id == null || id.isEmpty()) return;
+        if (dp <= 0) {
+            mKbHeightPx.remove(id);
+            return;
+        }
+        float density = LuaApplication.getInstance().getResources().getDisplayMetrics().density;
+        mKbHeightPx.put(id, (int) (dp * density));
+        Log.w("theme", "setKeyboardHeightDp: " + id + " = " + (int) (dp * density) + "px");
+    }
+
+    /** 主题切换后键盘文件全换了，旧的声明要清掉。 */
+    public static void clearKeyboardHeights() {
+        mKbHeightPx.clear();
+        mActiveKbId = "";
+    }
+
+    /** 当前键盘声明的总高（px，已含用户高度缩放）；0 = 没声明。 */
+    public static int getDeclaredKeyboardHeight() {
+        Integer px = mKbHeightPx.get(mActiveKbId);
+        if (px == null || px <= 0) return 0;
+        return (int) (px * Config.getKeyboardHeightScale());
+    }
+
     public static int getKeyboardHeight() {
+        int declared = getDeclaredKeyboardHeight();
+        if (declared > 0) return declared;
         return (int) (getStyle().getStyle("keyboard").getSize("height", mKeyboardHeight) * Config.getKeyboardHeightScale());
     }
 
@@ -348,27 +412,78 @@ public class ThemeManager {
         return id;
     }
 
+    private static int mDefaultSoundId = 0;
+    private static boolean mPendingDefaultPlay = false;
+    /** 内置按键音连续加载失败次数，超限后不再重试（避免每次按键都白跑一次 load）。 */
+    private static int mDefaultSoundFail = 0;
+    private static final int DEFAULT_SOUND_MAX_FAIL = 3;
+
+    private static void ensureSoundPool() {
+        if (mSoundPool != null) return;
+        // ★ 2026-11-09：键盘音用 SONIFICATION（系统音效流），不是 MEDIA。
+        //   走 MEDIA 时音量受「媒体音量」控制 —— 很多人媒体音量常驻 0（只在戴耳机时调），
+        //   于是键盘音听起来还是「没声」；SONIFICATION 走系统音效音量，且不会被听歌音量带偏。
+        AudioAttributes attributes = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build();
+        mSoundPool = new SoundPool.Builder()
+                .setMaxStreams(5) // 允许同时播放 5 个声音（防止连打时截断）
+                .setAudioAttributes(attributes)
+                .build();
+        mSoundPool.setOnLoadCompleteListener(new SoundPool.OnLoadCompleteListener() {
+            @Override
+            public void onLoadComplete(SoundPool soundPool, int sampleId, int status) {
+                if (status != 0) {
+                    Log.e("SoundHelper", "加载失败！ID: " + sampleId + " 状态码: " + status);
+                }
+                if (sampleId != mDefaultSoundId) return;
+                if (status == 0) {
+                    mDefaultSoundFail = 0;
+                    // ★ 2026-11-09：内置默认按键音首次加载是异步的 —— 把触发它的那次按键补播上，
+                    //   否则开机后第一声会无声。
+                    if (mPendingDefaultPlay) {
+                        mPendingDefaultPlay = false;
+                        play(mDefaultSoundId);
+                    }
+                } else {
+                    // 加载失败：复位 id 让下次按键重试；连续失败超限则彻底放弃（退回静音）。
+                    mPendingDefaultPlay = false;
+                    mDefaultSoundId = 0;
+                    if (++mDefaultSoundFail >= DEFAULT_SOUND_MAX_FAIL) {
+                        Log.e("SoundHelper", "内置按键音加载连续失败 " + mDefaultSoundFail + " 次，已放弃");
+                    }
+                }
+            }
+        });
+    }
+
+    /**
+     * ★ 2026-11-09：主题没配 sound_effect 时的内置默认按键音。
+     * 走 SoundPool 播放，完全不依赖系统「触摸音效」开关（国产 ROM 默认关，
+     * 旧回落逻辑 View.playSoundEffect(CLICK) 因此静音）。
+     */
+    public static void playDefault(android.content.Context context) {
+        if (mDefaultSoundFail >= DEFAULT_SOUND_MAX_FAIL) return;   // 已确认不可用，别再空转
+        ensureSoundPool();
+        if (mSoundPool == null) return;
+        if (mDefaultSoundId <= 0) {
+            try {
+                mDefaultSoundId = mSoundPool.load(context, com.osfans.trime.R.raw.key_click, 1);
+                mPendingDefaultPlay = true;
+            } catch (Throwable t) {
+                Log.e("SoundHelper", "内置按键音加载失败", t);
+                mDefaultSoundId = 0;
+                mDefaultSoundFail = DEFAULT_SOUND_MAX_FAIL;
+            }
+            return;
+        }
+        play(mDefaultSoundId);
+    }
+
     public static int loadSound(String soundPath) {
         Log.w("theme", "loadSound: " + soundPath);
-        if (mSoundPool == null) {
-            AudioAttributes attributes = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA) // 提示音类型
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build();
-            mSoundPool = new SoundPool.Builder()
-                    .setMaxStreams(5) // 允许同时播放 5 个声音（防止连打时截断）
-                    .setAudioAttributes(attributes)
-                    .build();
-            mSoundPool.setOnLoadCompleteListener(new SoundPool.OnLoadCompleteListener() {
-                @Override
-                public void onLoadComplete(SoundPool soundPool, int sampleId, int status) {
-                    //if (status != 0) {
-                    // status 为 0 表示成功，非 0 表示失败
-                    Log.e("SoundHelper", "加载失败！ID: " + sampleId + " 状态码: " + status);
-                    //}
-                }
-            });
-        }
+        ensureSoundPool();
         // 检查文件是否存在
         java.io.File file = new java.io.File(soundPath);
         if (!file.exists()) {
@@ -380,8 +495,12 @@ public class ThemeManager {
 
     public static void play(int soundId) {
         if (mSoundPool != null && soundId > 0) {
+            // ★ 2026-10-15：sound_volume（-1=跟随系统，0~100 覆盖）
+            float vol = 1.0f;
+            int v = KeyboardPrefs.soundVolume();
+            if (v >= 0) vol = Math.max(0f, Math.min(1f, v / 100f));
             // 参数依次为：左声道、右声道、优先级、循环、速率
-            mSoundPool.play(soundId, 1.0f, 1.0f, 1, 0, 1.0f);
+            mSoundPool.play(soundId, vol, vol, 1, 0, 1.0f);
         }
     }
 
@@ -390,6 +509,9 @@ public class ThemeManager {
             mSoundPool.release();
             mSoundPool = null;
         }
+        mDefaultSoundId = 0;
+        mPendingDefaultPlay = false;
+        mDefaultSoundFail = 0;      // 换主题/重载后给内置音一次重新加载的机会
     }
 
     public static Object callFunction(String s, Object... args) {
@@ -403,33 +525,75 @@ public class ThemeManager {
     }
 
 
-    private static void loadAiClient() {
-        mAiClient = null;
-        LuaValue aiConfig = mGlobals.get("ai_config");
-        if (aiConfig.istable()) {
-            LuaValue base_url = aiConfig.get("base_url");
-            if (!base_url.isstring() || base_url.length() == 0)
-                return;
-            LuaValue model = aiConfig.get("model");
-            if (!model.isstring() || model.length() == 0)
-                return;
-            LuaValue key = aiConfig.get("key");
-            if (!key.isstring() || key.length() == 0)
-                return;
-            LuaValue mSystemPrompt = aiConfig.get("system_prompt");
-            LuaValue mExtraParams = aiConfig.get("extra_params");
+    /** 当前生效的 AI 配置签名：设置页改过就重建客户端，不必重新部署/切主题。 */
+    private static String mAiSignature = null;
 
-            mAiClient = new AiClient(base_url.tojstring(), key.tojstring());
-            mAiClient.setModel(model.tojstring());
-            if (mSystemPrompt.isstring() && mSystemPrompt.length() > 0) {
-                mAiClient.setSystemPrompt(mSystemPrompt.tojstring());
-            }
-            if (mExtraParams.isstring()) {
-                mAiClient.setExtraParams(mExtraParams.tojstring());
-            } else if (mExtraParams.istable()) {
-                mAiClient.setExtraParams(org.luaj.android.json.encode(mExtraParams));
+    /** 读设置页里的 5 项（键盘设置 → AI 接口）。 */
+    private static String[] readAiPrefs() {
+        Context ctx = LuaApplication.getInstance();
+        return new String[]{
+                Function.loadString(ctx, "ai_base_url", ""),
+                Function.loadString(ctx, "ai_model", ""),
+                Function.loadString(ctx, "ai_key", ""),
+                Function.loadString(ctx, "ai_system_prompt", ""),
+                Function.loadString(ctx, "ai_extra_params", ""),
+        };
+    }
+
+    /** 签名 = 设置页 5 项 + 主题 ai_config 的关键三项（任何一处变了都要重建）。 */
+    private static String buildAiSignature(String[] p) {
+        StringBuilder sb = new StringBuilder();
+        for (String s : p) sb.append(s == null ? "" : s).append('\u0001');
+        if (mGlobals != null) {
+            LuaValue c = mGlobals.get("ai_config");
+            if (c.istable()) {
+                sb.append(c.get("base_url").optjstring("")).append('\u0001');
+                sb.append(c.get("model").optjstring("")).append('\u0001');
+                sb.append(c.get("key").optjstring("")).append('\u0001');
             }
         }
+        return sb.toString();
+    }
+
+    /**
+     * 读取 AI 配置并构建客户端。
+     * ★ 2026-10-21：改成「**设置页优先，主题 ai_config 兜底**」——
+     *   设置项由程序直接读（键盘设置 → AI 接口），与主题解耦，换主题不用重填；
+     *   base_url/model/key 三项没填全时，才回落到上游的主题 ai_config 写法。
+     *   两者都没配 ⇒ mAiClient = null ⇒ Function 的 gpt 命令继续走内置 vivo 小V（流式）。
+     */
+    private static void loadAiClient() {
+        mAiClient = null;
+        String[] p = readAiPrefs();
+        mAiSignature = buildAiSignature(p);
+        String baseUrl = p[0], model = p[1], key = p[2], systemPrompt = p[3], extraParams = p[4];
+        if (TextUtils.isEmpty(baseUrl) || TextUtils.isEmpty(model) || TextUtils.isEmpty(key)) {
+            // 设置没填全 → 回落主题 ai_config（上游方式）
+            baseUrl = "";
+            model = "";
+            key = "";
+            systemPrompt = "";
+            extraParams = "";
+            LuaValue aiConfig = mGlobals == null ? LuaValue.NIL : mGlobals.get("ai_config");
+            if (aiConfig.istable()) {
+                baseUrl = aiConfig.get("base_url").optjstring("");
+                model = aiConfig.get("model").optjstring("");
+                key = aiConfig.get("key").optjstring("");
+                systemPrompt = aiConfig.get("system_prompt").optjstring("");
+                LuaValue extra = aiConfig.get("extra_params");
+                if (extra.isstring()) {
+                    extraParams = extra.tojstring();
+                } else if (extra.istable()) {
+                    extraParams = org.luaj.android.json.encode(extra);
+                }
+            }
+        }
+        if (TextUtils.isEmpty(baseUrl) || TextUtils.isEmpty(model) || TextUtils.isEmpty(key))
+            return;
+        mAiClient = new AiClient(baseUrl.trim(), key.trim());
+        mAiClient.setModel(model.trim());
+        if (!TextUtils.isEmpty(systemPrompt)) mAiClient.setSystemPrompt(systemPrompt);
+        if (!TextUtils.isEmpty(extraParams)) mAiClient.setExtraParams(extraParams);
     }
 
     private static void loadAsrClient() {
@@ -466,6 +630,10 @@ public class ThemeManager {
     }
 
     public static AiClient getAiClient() {
+        // 设置页改完立刻生效：签名变了就重建（setTheme 只在切主题/部署时跑，指望不上）
+        if (!buildAiSignature(readAiPrefs()).equals(mAiSignature)) {
+            loadAiClient();
+        }
         return mAiClient;
     }
 

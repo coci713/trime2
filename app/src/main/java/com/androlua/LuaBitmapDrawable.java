@@ -132,6 +132,21 @@ public class LuaBitmapDrawable extends Drawable implements Runnable, LuaGcable, 
             return;
         }
 
+        // ★★ 2026-10-09 本地定制（性能）★★
+        // GifDecoder extends Thread：原来下面 `new GifDecoder(...).start()` 意味着
+        //   **每构造一个 LuaBitmapDrawable 就起一个线程**，而且要把整个文件读进来
+        //   按 GIF 结构逐块解析，解析失败后才回调 init2() 去按静态图 / 九宫格处理。
+        // 键盘主题里的背景几乎全是 .png / .9.png，走这条路纯属浪费：
+        //   · 一个 KeyView 要建 2 个背景（normal + pressed）⇒ 2 个线程 + 2 次整文件解析；
+        //   · 符号面板一屏几十个键 ⇒ 上百个线程 ⇒ 用户反馈的
+        //     「打开符号键盘很慢，而且有几率卡死」。
+        // 现在只有真的是 .gif 才走 GifDecoder，其余直接进 init2()（静态图 / 九宫格）。
+        // 行为等价：原先非 GIF 文件也是 GifDecoder 解析失败后落到 init2()。
+        if (!path.toLowerCase().endsWith(".gif")) {
+            init2(path);
+            return;
+        }
+
         try {
             if (mLuaContext != null)
                 mBitmapDrawable = new BitmapDrawable(LuaBitmap.getLocalBitmap(mLuaContext, path));
@@ -259,6 +274,29 @@ public class LuaBitmapDrawable extends Drawable implements Runnable, LuaGcable, 
             }, 1000);
         }
         invalidateSelf();
+    }
+
+    /**
+     * 从头重播动画（GIF / Movie / 视频）。
+     * 用于按键遮罩：每按一次键，涟漪从第一帧开始扩散，而不是跟着全局时钟跳相位。
+     */
+    public void restartAnimation() {
+        if (mIsVideo) {
+            if (mMediaPlayer != null) {
+                try {
+                    mMediaPlayer.seekTo(0);
+                    mMediaPlayer.start();
+                } catch (Exception e) {
+                    if (BuildConfig.DEBUG) e.printStackTrace();
+                }
+            }
+            return;
+        }
+        if (mGifDecoder2 != null) {
+            mGifDecoder2.reset(); // GifDecoder.reset(): currentFrame 回到第一帧
+        }
+        mMovieStart = 0;
+        mGifFrame = null; // 下次 draw() 重新取帧并重置起始时间
     }
 
     public int getWidth() {
@@ -619,5 +657,23 @@ public class LuaBitmapDrawable extends Drawable implements Runnable, LuaGcable, 
     @Override
     public boolean isGc() {
         return mGc;
+    }
+
+    // ★ 2026-12-03 移植上游 0.9.5「液体玻璃」动态帧接口（keyboard.GlassFrameSource）。
+    // 上游把 draw(Canvas) 重构成 drawInternal(canvas, snapshot)，靠 snapshot=true 取
+    // 「不推进播放时间」的帧；fork 未做该重构（要保留自有的 restartAnimation GIF 重播），
+    // 这里做最小实现：hasDynamicGlassFrames() 返回 false → LiquidGlassFrameLayout
+    // 直接走静态玻璃路径。玻璃折射/高光/轮廓等效果不受影响，
+    // 只少「键盘背景随 GIF 帧流动」这一层。
+    public boolean hasDynamicGlassFrames() {
+        return false;
+    }
+
+    public long getGlassFrameVersion() {
+        return 0;
+    }
+
+    public void drawGlassFrame(Canvas canvas) {
+        draw(canvas);
     }
 }

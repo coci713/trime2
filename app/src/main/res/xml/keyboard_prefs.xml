@@ -1,0 +1,283 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  中文兔「虚拟键盘」设置页（2026-10-15 新增，搬自同文 osfans/trime 的虚拟键盘偏好页）。
+
+  只收录**已接上真实行为**的项；同文原页中在中文兔 无底层支撑的开关（朗读字符、
+  按键弹窗、按键范围扩展、滑动手势速度、双击超时、滑动步长、横向候选、每行候选数、
+  横屏模式、分割比例、预编辑光标、自定义音效、松开时振动、振动时长/强度、隐藏键面符号）
+  暂不上页——避免出现“假开关”。其中“隐藏键面符号/提示”已由 Rime 方案选项
+  （_hide_key_hint / _hide_comment，⊞ 开关板里可切）提供，不重复做。
+
+  滑杆类 0 值 = 跟随主题样式（用了就恢复中文兔 原有手感）。
+-->
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <PreferenceCategory android:title="按键反馈">
+
+        <ListPreference
+            android:defaultValue="follow"
+            android:entries="@array/sound_mode_entries"
+            android:entryValues="@array/sound_mode_values"
+            android:key="sound_mode"
+            android:title="按键声音" />
+
+        <SeekBarPreference
+            android:defaultValue="-1"
+            android:key="sound_volume"
+            android:max="100"
+            android:title="按键音量"
+            app:showSeekBarValue="false"
+            android:summary="系统默认；拖动即按百分比覆盖" />
+
+        <ListPreference
+            android:defaultValue="follow"
+            android:entries="@array/vibrate_mode_entries"
+            android:entryValues="@array/vibrate_mode_values"
+            android:key="vibrate_mode"
+            android:title="按键振动" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="vibrate_on_key_repeat"
+            android:title="长按重复时振动"
+            android:summary="仅在「按键振动」为「跟随主题」时额外生效；选「关闭振动」则一律不振" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="手势与延时">
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="follow_long_press_timeout"
+            android:title="长按延时跟随主题"
+            android:summary="开启时用主题 key 样式里的 long_click_time（当前 200ms）；关闭后可自己拖" />
+
+        <SeekBarPreference
+            android:defaultValue="200"
+            android:key="key_long_press_timeout"
+            android:max="1000"
+            app:showSeekBarValue="false"
+            android:title="长按触发延时（毫秒）"
+            android:summary="拖动调整 100～1000ms" />
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="follow_repeat_interval"
+            android:title="重复间隔跟随主题"
+            android:summary="开启时用主题 key 样式里的 repeat_click_time（当前 50ms）；关闭后可自己拖" />
+
+        <SeekBarPreference
+            android:defaultValue="50"
+            android:key="key_repeat_interval"
+            android:max="500"
+            app:showSeekBarValue="false"
+            android:title="重复按键间隔（毫秒）"
+            android:summary="拖动调整 30～500ms" />
+
+        <SeekBarPreference
+            android:defaultValue="-1"
+            android:key="key_swipe_travel"
+            android:max="60"
+            app:showSeekBarValue="false"
+            android:title="滑动手势触发距离（dp）"
+            android:summary="拖动调整 6～60dp" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="横屏键盘">
+
+        <ListPreference
+            android:defaultValue="1"
+            android:entries="@array/keyboard__landscape_mode_entries"
+            android:entryValues="@array/keyboard__landscape_mode_values_int"
+            android:key="keyboard_landscape_mode"
+            android:title="横屏模式"
+            android:summary="横屏时把键盘分成左右两半、中间留一道缝（双手拇指操作）。可在横屏/宽屏/始终 间切换" />
+
+        <SeekBarPreference
+            android:defaultValue="100"
+            android:key="keyboard_split_space"
+            android:min="0"
+            android:max="300"
+            app:showSeekBarValue="true"
+            android:title="自动分割键盘比例"
+            android:summary="中缝宽度（dp）：0=不分体，越大缝越宽" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="工具栏">
+
+        <!-- ★ 2026-11-02：entries / entryValues / key 全部由 KeyboardPrefFragment.setupToolbarIcons()
+             按「当前主题的 toolbar.keys」动态生成（Q40 与小鹤 图标不同），故这里不再写死。
+             ⊞菜单 与 收起键固定显示，不在列表内。 -->
+        <MultiSelectListPreference
+            android:key="toolbar_icons_enabled"
+            android:title="工具栏图标"
+            android:summary="勾选要在工具栏显示的图标（按当前主题）。⊞菜单 与 收起键固定显示" />
+
+        <Preference
+            android:key="toolbar_icons_order"
+            android:title="工具栏图标排序"
+            android:summary="按住拖动调整图标先后（⊞菜单 与 收起键固定不动）" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="Shift 行为">
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="hook_shift_space"
+            android:title="点空格时忽略 Shift 状态" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="hook_shift_num"
+            android:title="点 0-9 时忽略 Shift 状态" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="hook_shift_symbol"
+            android:title="点符号键时忽略 Shift 状态" />
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="hook_shift_arrow"
+            android:title="点方向键时保持 Shift 锁定" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="hook_shift_lock"
+            android:title="双击 Shift 锁定大写" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="词组提醒">
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="dict_hint"
+            android:summary="逐字上屏的字刚好是词库词组时，工具栏浮动提示（只提示、不改文字）"
+            android:title="上屏字可成词时提醒" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="dict_hint_code"
+            android:summary="提示时带上该词的编码（如「你好」 ni hao），方便下次直接词组上屏"
+            android:title="提示里显示词的编码" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="短信验证码">
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="sms_code_fill"
+            android:summary="收到验证码短信后，在验证码输入框上方的工具栏显示一条，点一下即填入。需要「读取短信」权限"
+            android:title="验证码一键填入" />
+
+        <Preference
+            android:key="sms_code_permission"
+            android:summary="用于读取最近 10 分钟内的验证码短信；纯本地解析，不联网、不保存"
+            android:title="授权读取短信" />
+
+        <Preference
+            android:key="sms_notification_access"
+            android:title="通知使用权（vivo 等机型必开）"
+            android:summary="部分系统会向第三方隐藏验证码短信，读库读不到，改从短信通知里取" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="AI 接口（自定义）">
+
+        <EditTextPreference
+            android:dialogTitle="API 地址（base_url）"
+            android:key="ai_base_url"
+            android:summary="如 https://api.openai.com/v1（程序自动补 /chat/completions）；留空则用主题 ai_config，都空则走内置 vivo 小V"
+            android:title="API 地址" />
+
+        <EditTextPreference
+            android:dialogTitle="模型名称"
+            android:key="ai_model"
+            android:summary="按服务商文档填，如 gpt-4o-mini / deepseek-chat"
+            android:title="模型名称" />
+
+        <EditTextPreference
+            android:dialogTitle="鉴权 Key"
+            android:key="ai_key"
+            android:summary="以 Bearer 方式发送；保存在本机应用数据里"
+            android:title="鉴权 Key" />
+
+        <EditTextPreference
+            android:dialogTitle="系统提示词"
+            android:key="ai_system_prompt"
+            android:summary="可选。例：只输出改写后的文字，不要任何解释和总结"
+            android:title="系统提示词" />
+
+        <EditTextPreference
+            android:dialogTitle="扩展参数（JSON）"
+            android:key="ai_extra_params"
+            android:summary="可选。JSON 字符串，如 {&quot;temperature&quot;:0.3}"
+            android:title="扩展参数" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="剪贴板同步（SyncClipboard）">
+
+        <Preference
+            android:key="clip_sync_status"
+            android:selectable="false"
+            android:summary="—"
+            android:title="同步状态" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="clip_sync_enabled"
+            android:summary="与 SyncClipboard 服务器双向同步纯文本：电脑复制 → 手机自动进剪贴板；手机复制 → 自动上传。服务器需支持 WebDAV（官方服务器 / NextCloud / AList 均可）"
+            android:title="启用剪贴板同步" />
+
+        <EditTextPreference
+            android:key="clip_sync_url"
+            android:title="服务器地址"
+            android:summary="如 http://192.168.1.50:5033（只填 ip:port 会自动补 http://）"
+            android:dialogTitle="服务器地址" />
+
+        <EditTextPreference
+            android:key="clip_sync_user"
+            android:title="用户名"
+            android:summary="服务器未设认证可留空"
+            android:dialogTitle="用户名" />
+
+        <EditTextPreference
+            android:inputType="textPassword"
+            android:key="clip_sync_password"
+            android:title="密码"
+            android:summary="保存在本机应用数据里"
+            android:dialogTitle="密码" />
+
+        <SeekBarPreference
+            android:defaultValue="5000"
+            android:key="clip_sync_interval"
+            android:max="60000"
+            android:min="1000"
+            android:title="轮询间隔（毫秒）"
+            app:showSeekBarValue="false"
+            android:summary="多久查一次服务器有没有新内容：1000~60000ms。越小越即时，越费电" />
+
+        <Preference
+            android:key="clip_sync_now"
+            android:title="立即同步一次"
+            android:summary="马上拉一次服务器（不用等下一轮），结果看上方「同步状态」" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="物理键盘快捷键">
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="hook_ctrl_a"
+            android:title="拦截 Ctrl+A（全选）" />
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="hook_ctrl_cv"
+            android:title="拦截 Ctrl+C / X / V（复制/剪切/粘贴）" />
+
+        <SwitchPreference
+            android:defaultValue="true"
+            android:key="hook_ctrl_zy"
+            android:title="拦截 Ctrl+Z / Y（撤销/重做）" />
+    </PreferenceCategory>
+
+</PreferenceScreen>

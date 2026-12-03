@@ -15,6 +15,7 @@ plugins {
     id("com.osfans.trime.opencc-data")
     alias(libs.plugins.aboutlibraries)
     alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.kotlin.parcelize)
     alias(libs.plugins.ksp)
@@ -53,7 +54,15 @@ android {
         buildConfigField("String", "BUILD_VERSION_NAME", "\"${project.buildVersionName}\"")
 
         // --- 新增：注入 APP_KEY ---
-        // 从文件中获取，如果文件或 Key 不存在，提供一个默认空字符串，防止编译报错
+        // ★★ 2026-10-09 本地定制（中文2 自编译版）★★
+        // 原写法 buildConfigField("String", "API_KEY", appKey) 是**错的**：
+        // buildConfigField 的类型参数只是「给 AGP 做校验用」，值会被**原样**塞进生成的
+        // BuildConfig.java，String 类型必须自带引号。原样传入会生成
+        //     public static final String API_ID = 6734879590;   ← javac: 整数太大
+        //     public static final String API_KEY = vnqFSHaCCrutXCvr; ← javac: 找不到符号
+        // 本文件上面 BUILDER / BUILD_COMMIT_HASH 那几行本来就是 `"\"${...}\""` 的写法，
+        // 这里改成同款，保持一致。
+        // （上游开发者是把引号写进自己的 gradle.properties 里的，所以没暴露这个问题。）
         var appKey = project.findProperty("API_KEY") as String
         buildConfigField("String", "API_KEY", "\"$appKey\"")
         var appId = project.findProperty("API_ID") as String
@@ -68,6 +77,10 @@ android {
 
     buildTypes {
         release {
+            // ★ 2026-10-12：用户要求瘦身。实测官方 release 10.01MB vs 本地关 R8 后 14.79MB，
+            //   差距 88% 来自 dex（官方 4.33MB 单 dex / 本地 15.16MB 双 dex），故改回上游默认。
+            //   历史坑：2026-10-10 本机 JVM 跑 R8 崩过（hs_err EXCEPTION_ACCESS_VIOLATION、
+            //   停在 :app:minifyReleaseWithR8、daemon 消失）→ 若再崩，先删 hs_err_pid*.log 重跑。
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -93,6 +106,8 @@ android {
     buildFeatures {
         buildConfig = true
         viewBinding = true
+        // ★ 2026-11-03：设置菜单 Compose 化（参照 Xime）
+        compose = true
     }
 
     compileOptions {
@@ -176,12 +191,15 @@ dependencies {
     // 如果你后续需要渲染像常用的：删除线、表格、任务列表等扩展语法（可选）
     // implementation "io.noties.markwon:ext-strikethrough:4.6.2"
     // implementation "io.noties.markwon:ext-tables:4.6.2"
-    implementation(files("libs/com.vivo.speechsdk.asr_tts_5.2.4.00_external.aar"))
+    // noopus 版 = 剔除了 classes.jar 里 com/vivo/speechsdk/module/opus/ 的同名 Opus 类，
+    // 避免 dex 双 Opus 遮蔽我们手写的 JNI 封装（会导致 encode 编译正确但运行 NoSuchMethodError）
+    implementation(files("libs/com.vivo.speechsdk.asr_tts_5.2.4.00_external_noopus.aar"))
     ksp(project(":codegen"))
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar", "*.aar"))))
     implementation(libs.kotlinx.coroutines)
     //implementation(libs.kotlinx.serialization.json)
     implementation(libs.androidx.activity)
+    implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.autofill)
     implementation(libs.androidx.constraintlayout)
@@ -218,6 +236,14 @@ dependencies {
     //}
     implementation("com.squareup.okhttp3:okhttp:4.9.1")
     implementation("com.google.code.gson:gson:2.8.6")
+    // ★ 2026-11-03：设置菜单 Compose 化（参照 Xime）
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.ui.graphics)
+    implementation(libs.androidx.compose.ui.tooling.preview)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.material.icons.extended)
+    debugImplementation(libs.androidx.compose.ui.tooling)
     // Testing
     //testImplementation(libs.junit)
     //testImplementation(libs.kotest.runner.junit5)

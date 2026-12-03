@@ -72,12 +72,27 @@ public class Config {
         return new File(getScriptsDir(), name).getAbsolutePath();
     }
 
+    /**
+     * 方案组列表 = {@code <数据目录>/schemas/} 下的子目录名。
+     *
+     * <p>★ 2026-10-26：原来直接 {@code dir.list()}，会把误放进来的普通文件也当成方案组
+     * 列进对话框（用户点进去只会得到一个不存在的目录）。现在只收目录，并跳过隐藏项。
+     */
     public static String[] getGroups() {
         File dir = new File(getDataDir(), "schemas");
-        String[] list = dir.list();
+        File[] list = dir.listFiles(new FilenameFilter() {
+            @Override
+            public boolean accept(File d, String name) {
+                return !name.startsWith(".") && new File(d, name).isDirectory();
+            }
+        });
         if (list == null)
-            list = new String[0];
-        return list;
+            return new String[0];
+        String[] names = new String[list.length];
+        for (int i = 0; i < list.length; i++) {
+            names[i] = list[i].getName();
+        }
+        return names;
     }
 
     public static void setGroup(String s) {
@@ -139,6 +154,28 @@ public class Config {
             list = new String[0];
 
         return list;
+    }
+
+    /**
+     * ★ 2026-11-03：读<b>指定主题</b>的样式列表（配色 = 主题绑定）。
+     * 「主题与定制」页选主题时，用这个读该主题自己的 styles 目录。
+     */
+    public static String[] getStyles(String themeId) {
+        File dir = new File(getThemeDir(themeId), "styles");
+        String[] list = dir.list(new FilenameFilter() {
+            @Override
+            public boolean accept(File dir, String name) {
+                return new File(dir, name + "/main.lua").exists();
+            }
+        });
+        if (list == null)
+            list = new String[0];
+        return list;
+    }
+
+    /** ★ 2026-11-03：指定主题的样式文件路径（如 main.lua）。 */
+    public static String getStylePath(String themeId, String styleId, String file) {
+        return new File(getThemeDir(themeId), "styles/" + styleId + "/" + file).getAbsolutePath();
     }
 
     public static String getStyleKey(String s) {
@@ -293,12 +330,56 @@ public class Config {
         Function.getPref(LuaApplication.getInstance()).edit().putInt("small_mode_gravity", g).commit();
     }
 
+    // ===== small_mode / float_mode 的本地缓存（2026-10-26）=====
+    // 这两个是 rime option，但调用点极其频繁：onComputeInsets（每次布局）、
+    // RootInputView 各处尺寸计算都会读。原来每次都直调 Rime.getRimeOption()（JNI，主线程），
+    // 部署期间（exitRime→startRime 窗口）就会在引擎重建途中创建 session 而崩溃
+    // （2026-10-25 22:12 marisa::StringTable SIGSEGV）。
+    // 现在改成读缓存：启动/部署结束后在引擎线程上刷新一次，之后由 OptionMessage 增量更新。
+    private static volatile boolean sSmallModeCached = false;
+    private static volatile boolean sFloatModeCached = false;
+    private static volatile boolean sFloatModeLoaded = false;
+
+    // ★ 2026-11-21：Rime 的 zidian「字典/释义」开关缓存。
+    //   释义开启时，释义全部交给 DefOverlay 浮层显示，候选栏**不再**画 comment ——
+    //   否则每个候选都被长释义撑开、字间距大得没法选（用户反馈）。
+    private static volatile boolean sZidianMode = false;
+
+    public static void setZidianMode(boolean b) {
+        sZidianMode = b;
+    }
+
+    public static boolean isZidianMode() {
+        return sZidianMode;
+    }
+
+    /** 部署/重建 session 后，运行时 option 回到默认值 false。 */
+    public static void resetCachedOptions() {
+        sSmallModeCached = false;
+        // ★ 2026-11-04：float_mode 是程序侧模式（TrimeService 直接 setFloatMode），
+        //   不走 Rime option ⇒ 没有 OptionMessage 回调来恢复。进程重启后 sFloatModeCached
+        //   会丢回默认 false，导致悬浮态丢失（用户反馈"键盘没缩小"，实际是回到非悬浮了）。
+        //   这里从 preference 恢复，而不是直接置 false。
+        sFloatModeCached = Function.getPref(LuaApplication.getInstance()).getBoolean("float_mode", false);
+        sFloatModeLoaded = true;
+    }
+
+    /** 收到 OptionMessage 时增量更新缓存（不需要 JNI）。 */
+    public static void setCachedOption(String name, boolean value) {
+        if ("small_mode".equals(name)) {
+            sSmallModeCached = value;
+        } else if ("float_mode".equals(name)) {
+            sFloatModeCached = value;
+            sFloatModeLoaded = true;
+        }
+    }
+
     public static boolean isSmallMode() {
-        return Rime.getRimeOption("small_mode");
-        //return Function.getPref(LuaApplication.getInstance()).getBoolean("small_mode", false)|| isFloatMode();
+        return sSmallModeCached;
     }
 
     public static void setSmallMode(boolean b) {
+        sSmallModeCached = b;
         Function.getPref(LuaApplication.getInstance()).edit().putBoolean("small_mode", b).commit();
     }
 
@@ -312,12 +393,19 @@ public class Config {
     }
 
     public static void setFloatMode(boolean b) {
+        sFloatModeCached = b;
+        sFloatModeLoaded = true;
         Function.getPref(LuaApplication.getInstance()).edit().putBoolean("float_mode", b).commit();
     }
 
     public static boolean isFloatMode() {
-        return Rime.getRimeOption("float_mode");
-        //return Function.getPref(LuaApplication.getInstance()).getBoolean("float_mode", false);
+        // ★ 2026-11-04：进程重启后静态缓存丢回 false；float_mode 不走 Rime option，
+        //   没有 OptionMessage 恢复。首次调用时从 preference 加载兜底。
+        if (!sFloatModeLoaded) {
+            sFloatModeCached = Function.getPref(LuaApplication.getInstance()).getBoolean("float_mode", false);
+            sFloatModeLoaded = true;
+        }
+        return sFloatModeCached;
     }
 
     public static void setFloatModeX(float x) {
@@ -334,6 +422,15 @@ public class Config {
 
     public static float getFloatModeY() {
         return Function.getPref(LuaApplication.getInstance()).getFloat(getKey("float_mode_y"), Function.getPref(LuaApplication.getInstance()).getFloat("float_mode_y", 0));
+    }
+
+    // ★ 2026-11-04：悬浮键盘整体缩放比例（0.4~1.0，默认 0.85）。
+    //   悬浮模式之前只做了位置拖动，键盘主体没缩小 ⇒ 用户反馈"只有 toolbar 变小，键盘没缩"。
+    //   像单手模式一样对 mRoot 等比缩放，键盘才会真正变小浮起。
+    //   2026-11-04 15:10 用户反馈"悬浮键盘稍微有点小" ⇒ 默认从 0.75 调到 0.85
+    //   （且 getWidth() 在 floatMode 已改为返回 maxWidth，不再叠加 0.8 的缩窄，视觉更接近预期）。
+    public static float getFloatScale() {
+        return Function.getPref(LuaApplication.getInstance()).getFloat("float_scale", 0.85f);
     }
 
     public static void setKeyboardHeightScale(float height) {

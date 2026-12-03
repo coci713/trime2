@@ -39,12 +39,43 @@ public class NineBitmapDrawable extends Drawable implements LuaGcable {
     private int mH;
     private int mW;
     private float s1=1;
+    /** ★ 本地定制：本实例的 Bitmap 是否来自**共享缓存**（是 ⇒ gc() 不得 recycle）。 */
+    private boolean mShared;
+
+    // ★★ 2026-10-09 本地定制（性能）★★
+    // 同一个 .9.png 会被**每个 KeyView** 各解码一遍（符号面板一屏 30+ 个键 ⇒ 30+ 次
+    // BitmapFactory 解码），这是「打开符号键盘很慢、有几率卡死」的主因之一。
+    // 同一路径的解码结果永远相同，而且下面的解析过程**只读不写** Bitmap，
+    // 所以按路径缓存解码结果：后续构造只做一次纯像素扫描（~0.7ms），省掉 PNG 解码（~2-5ms/次）。
+    // 上限 8MB —— 键盘底图都是几十 KB 的小图，足够放下整屏用到的全部底图。
+    private static final android.util.LruCache<String, Bitmap> sBitmapCache =
+            new android.util.LruCache<String, Bitmap>(8 * 1024 * 1024) {
+                @Override
+                protected int sizeOf(String key, Bitmap value) {
+                    return value.getByteCount();
+                }
+            };
+
+    private static Bitmap sharedBitmap(String path) throws IOException {
+        Bitmap b = sBitmapCache.get(path);
+        if (b != null && !b.isRecycled())
+            return b;
+        b = LuaBitmap.getLocalBitmap(path);
+        if (b != null)
+            sBitmapCache.put(path, b);
+        return b;
+    }
 
     public NineBitmapDrawable(String path) throws IOException {
-        this(LuaBitmap.getLocalBitmap(path));
+        this(sharedBitmap(path), true);
     }
 
     public NineBitmapDrawable(Bitmap bitmap) {
+        this(bitmap, false);
+    }
+
+    public NineBitmapDrawable(Bitmap bitmap, boolean shared) {
+        mShared = shared;
         /*final byte[] chunk = bitmap.getNinePatchChunk();
         // 如果 .9.png 没有经过第一步，那么 chunk 就是 null, 只能按照普通方式加载
         if (NinePatch.isNinePatchChunk(chunk)) {
@@ -224,29 +255,49 @@ public class NineBitmapDrawable extends Drawable implements LuaGcable {
 
     @Override
     public void draw(Canvas canvas) {
-        // TODO: Implement this method
         Rect rect = getBounds();
         int w = rect.right;
         int h = rect.bottom;
-        s1 = Math.min(w * 1f / mW, h * 1f / mH);
-        if(s1>2)
-            s1=2;
-        int x1 = (int) (mX1 * s1);
-        int x2 = (int) (mX2 * s1);
-        int y1 = (int) (mY1 * s1);
-        int y2 = (int) (mY2 * s1);
+        // ★ 2026-11-27 标准九宫格（修正版）：
+        //   mX1/mY1 = 源图黑标记起（拉伸带左/上边界，绝对坐标）；
+        //   mX2 = mW - x2、mY2 = mH - y2 是【镜像坐标】（拉伸带右/下边界到图右/下缘的距离）。
+        //   因此右/下固定区宽度 = mX2 - mRB、mY2 - mRB（此前误写成 (mW-mRB) - mX2，
+        //   会把整条拉伸带并进固定区，导致目标宽度下 x2 < x1 反向重叠、主题整体撕裂变形）。
+        //   目标 ≥ 固定区之和时：固定区按源像素 1:1（圆角/边框/阴影不变形），仅拉伸带被拉长；
+        //   目标更小（缩小）时回退到等比缩放整图（唯一能保持圆角比例、避免固定区反向重叠的方案）。
+        int fixL = mX1 - mLT;
+        int fixR = mX2 - mRB;
+        int fixT = mY1 - mLT;
+        int fixB = mY2 - mRB;
+        int x1, x2, y1, y2;
+        if (w >= fixL + fixR && h >= fixT + fixB) {
+            s1 = 1;
+            x1 = fixL;
+            x2 = w - fixR;
+            y1 = fixT;
+            y2 = h - fixB;
+        } else {
+            s1 = Math.min(w * 1f / mW, h * 1f / mH);
+            if (s1 > 2) s1 = 2;
+            // mX2/mY2 是镜像坐标（= 右/下固定区宽度），须转成绝对坐标（拉伸带右/下边界），
+            // 否则 rect3/6/9 会与拉伸带错位、甚至反向重叠。
+            x1 = (int) (mX1 * s1);
+            x2 = w - (int) (mX2 * s1);
+            y1 = (int) (mY1 * s1);
+            y2 = h - (int) (mY2 * s1);
+        }
 
         Rect rect1 = new Rect(0, 0, x1, y1);
-        Rect rect2 = new Rect(x1, 0, w - x2, y1);
-        Rect rect3 = new Rect(w - x2, 0, w, y1);
+        Rect rect2 = new Rect(x1, 0, x2, y1);
+        Rect rect3 = new Rect(x2, 0, w, y1);
 
-        Rect rect4 = new Rect(0, y1, x1, h - y2);
-        Rect rect5 = new Rect(x1, y1, w - x2, h - y2);
-        Rect rect6 = new Rect(w - x2, y1, w, h - y2);
+        Rect rect4 = new Rect(0, y1, x1, y2);
+        Rect rect5 = new Rect(x1, y1, x2, y2);
+        Rect rect6 = new Rect(x2, y1, w, y2);
 
-        Rect rect7 = new Rect(0, h - y2, x1, h);
-        Rect rect8 = new Rect(x1, h - y2, w - x2, h);
-        Rect rect9 = new Rect(w - x2, h - y2, w, h);
+        Rect rect7 = new Rect(0, y2, x1, h);
+        Rect rect8 = new Rect(x1, y2, x2, h);
+        Rect rect9 = new Rect(x2, y2, w, h);
 
         canvas.drawBitmap(mBitmap, mRect1, rect1, mPaint);
         canvas.drawBitmap(mBitmap, mRect2, rect2, mPaint);
@@ -282,7 +333,10 @@ public class NineBitmapDrawable extends Drawable implements LuaGcable {
     @Override
     public void gc() {
         try {
-            mBitmap.recycle();
+            // ★ 本地定制：来自共享缓存的 Bitmap 不能回收 —— 它还被同路径的其它 Drawable 用着，
+            //   recycle 会让那些 Drawable 拿到已回收的位图（画面空白 / 崩溃）。
+            if (!mShared)
+                mBitmap.recycle();
             mGc = true;
         } catch (Exception e) {
             e.printStackTrace();

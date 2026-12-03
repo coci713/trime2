@@ -9,6 +9,7 @@ import org.gradle.api.Project
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.tasks.Delete
 import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
@@ -52,6 +53,19 @@ class OpenCCDataPlugin : Plugin<Project> {
     }
 
     abstract class InstallOpenCCDataTask : DefaultTask() {
+        // ★★ 2026-10-09 本地定制（中文2 自编译版）★★
+        // 上游这个任务从 OpenCC 子模块（app/src/main/jni/OpenCC/data）拷原始词典，
+        // 再用 python3 跑 merge.py / reverse.py 生成 TWPhrases 等派生词典。
+        // 但：(1) 子模块在浅克隆里是空的；(2) Windows 上没有 python3；
+        //      (3) app/src/main/assets/shared/ 那 10 个文件在上游是 **git 符号链接**
+        //          （mode 120000），本机 core.symlinks=false ⇒ 被检出成「内容是相对路径」
+        //          的 42 字节文本文件，直接打包会把 rime 数据全弄坏。
+        // 对策：把官方 APK 里现成的 assets/shared/**（含 opencc/ 全量）抽出来放进源码目录，
+        //       本任务在缺少真实数据子目录时直接跳过，产物与官方包字节一致。
+        // 注意：@Optional 对「属性已赋值但目录不存在」的 @InputDirectory **不生效**
+        //       （Gradle 仍会报 input_file_does_not_exist），所以目录本身必须存在
+        //       （已建空的 app/src/main/jni/OpenCC/data/），跳过判定改看真实子目录。
+        @get:Optional
         @get:PathSensitive(PathSensitivity.NAME_ONLY)
         @get:InputDirectory
         abstract val inputDir: DirectoryProperty
@@ -84,6 +98,12 @@ class OpenCCDataPlugin : Plugin<Project> {
 
         @TaskAction
         fun execute() {
+            // ★ 本地定制：没有真实的 OpenCC 子模块数据（缺 dictionary/ 子目录）时直接跳过，
+            //   assets/shared/opencc 已由本地预置，无需再生成。
+            if (!input.resolve("dictionary").isDirectory) {
+                logger.lifecycle("installOpenCCData: 跳过（${input.path} 无 dictionary/，使用预置的 assets/shared/opencc）")
+                return
+            }
             input.run {
                 resolve("config")
                     .listFiles { f -> f.extension == "json" }

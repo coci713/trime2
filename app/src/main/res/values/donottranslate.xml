@@ -13,6 +13,13 @@ SPDX-License-Identifier: GPL-3.0-or-later
         <item>AUTO</item>
         <item>ALWAYS</item>
     </string-array>
+    <!-- 与 landscapeMode() 的 int 取值对齐：0=NEVER 1=LANDSCAPE 2=AUTO 3=ALWAYS -->
+    <string-array name="keyboard__landscape_mode_values_int">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+    </string-array>
     <string-array name="other__ui_mode_values">
         <item>AUTO</item>
         <item>LIGHT</item>

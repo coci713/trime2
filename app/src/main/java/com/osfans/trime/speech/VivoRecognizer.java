@@ -167,16 +167,27 @@ public class VivoRecognizer implements Recognizer, IRecognizerListener {
     public void onResult(int i, String s) {
         try {
             JSONObject json = new JSONObject(s);
-            if(json.getBoolean("is_last")) {
+            final String text = json.optString("text", "");
+            if (json.optBoolean("is_last")) {
                 mListener.onEnd();
                 mService.getHandler().post(new Runnable() {
                     @Override
                     public void run() {
                         try {
-                            mListener.onResult(json.getString("text"));
+                            mListener.onResult(text);
                         } catch (Exception e) {
                             mListener.onError(e.toString());
                         }
+                    }
+                });
+            } else if (!text.isEmpty()) {
+                // ★ 2026-10-12：vivo 引擎会持续回吐「中间结果」(is_last=false)，
+                //   原代码只认最终结果、把中间结果全丢了 ⇒ 说话时屏幕上一片空白。
+                //   现在转发出去实时显示。
+                mService.getHandler().post(new Runnable() {
+                    @Override
+                    public void run() {
+                        mListener.onPartial(text);
                     }
                 });
             }

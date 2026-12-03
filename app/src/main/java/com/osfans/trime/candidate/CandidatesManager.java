@@ -96,6 +96,10 @@ public class CandidatesManager {
      */
     public static ArrayList<CandidateItem> next(int pageSize) {
         ArrayList<CandidateItem> resultList = new ArrayList<>();
+        // 部署/重启窗口内引擎不可用：不直调 JNI，返回空列表（UI 会显示空候选栏）
+        if (!Rime.isEngineAvailable()) {
+            return resultList;
+        }
         int searchedCount = 0; // 已检索的原始候选词计数
 
         // 局部变量缓存，提高循环内的访问效率

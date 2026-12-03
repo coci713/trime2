@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  2026-10-26：「虚拟键盘 → 按键反馈」的三态选项。
+  原来只有布尔开关（开=无视主题强制有 / 关=跟随主题），用户把开关关掉后
+  主题样式里配的振动/声音照样生效，看起来像开关失效 ⇒ 改成显式三态。
+-->
+<resources>
+
+    <string-array name="vibrate_mode_entries">
+        <item>跟随主题（主题配了才振）</item>
+        <item>总是振动（所有按键）</item>
+        <item>关闭振动（彻底不振）</item>
+    </string-array>
+
+    <string-array name="vibrate_mode_values">
+        <item>follow</item>
+        <item>always</item>
+        <item>never</item>
+    </string-array>
+
+    <string-array name="sound_mode_entries">
+        <item>跟随主题（主题配了才响）</item>
+        <item>总是出声（所有按键）</item>
+        <item>关闭声音（彻底不响）</item>
+    </string-array>
+
+    <string-array name="sound_mode_values">
+        <item>follow</item>
+        <item>always</item>
+        <item>never</item>
+    </string-array>
+
+</resources>

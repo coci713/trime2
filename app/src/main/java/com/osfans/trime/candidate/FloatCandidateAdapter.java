@@ -25,6 +25,7 @@ import android.widget.TextView;
 import androidx.annotation.NonNull;
 import androidx.recyclerview.widget.RecyclerView;
 
+import com.osfans.trime.Config;
 import com.osfans.trime.TrimeService;
 import com.osfans.trime.core.CandidateItem;
 import com.osfans.trime.core.Rime;
@@ -135,7 +136,8 @@ public class FloatCandidateAdapter extends RecyclerView.Adapter<FloatCandidateAd
             if (position != RecyclerView.NO_POSITION && mData != null) {
                 CandidateItem item = mData.get(position);
                 if (item.getIndex() == -1) {
-                    TrimeService.getInstance().commitText(item.getText());
+                    // ★ 2026-10-20：浮动候选（符号/表情/剪贴板/短语）是整段提交，不进词组词流
+                    TrimeService.getInstance().commitText(item.getText(), false);
                     TrimeService.getInstance().setCandidates(null);
                 } else {
                     TrimeService.getInstance().selectCandidate(item.getIndex());
@@ -211,7 +213,8 @@ public class FloatCandidateAdapter extends RecyclerView.Adapter<FloatCandidateAd
     public void onBindViewHolder(@NonNull CandidateViewHolder holder, int position) {
         final CandidateItem data = mData.get(position);
         // 处理注释为空的情况，隐藏 View 节省空间
-        if (TextUtils.isEmpty(data.getComment())) {
+        // ★ 2026-11-21：释义模式下 comment 走 DefOverlay 浮层，候选栏不画
+        if (TextUtils.isEmpty(data.getComment()) || Config.isZidianMode()) {
             holder.tvComment.setVisibility(View.GONE);
             holder.tvComment.setText(data.getComment());
         } else {
