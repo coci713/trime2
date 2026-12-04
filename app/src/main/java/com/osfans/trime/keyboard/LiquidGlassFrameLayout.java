@@ -320,6 +320,54 @@ public class LiquidGlassFrameLayout extends FrameLayout {
         return result;
     }
 
+    /**
+     * 供自绘 View（如编辑盘）复用的玻璃透镜绘制。
+     *
+     * <p>在 host 的画布上，把 host 自己的背景（如 keyboard.background 底图）按玻璃参数
+     * 折射 / 染色 / 打光 / 内阴影绘制进 shape 区域。坐标即 host 坐标。
+     * 任何一步失败都返回 {@code false}，调用方应回退普通画法 —— 绝不能抛异常把宿主带崩。
+     */
+    public static boolean drawLens(View host, Canvas canvas, RectF shape, Style style,
+                                   float pressure, float touchXRatio, float touchYRatio) {
+        if (host == null || canvas == null || shape == null || style == null
+                || host.getWidth() <= 0 || host.getHeight() <= 0
+                || shape.width() <= 0 || shape.height() <= 0) return false;
+        try {
+            Drawable source = host.getBackground();
+            Backdrop bg = backdrop(host, source);
+            if (bg == null) return false;
+            float dp = host.getResources().getDisplayMetrics().density;
+            float radius = Math.max(0f, style.getFloat("corner_radius", 12) * dp);
+            float refraction = Math.max(0f, style.getFloat("glass_refraction", 12) * dp);
+            float tint = clamp(style.getFloat("glass_tint", .12f), 0, 1);
+            float bevel = clamp(style.getFloat("glass_bevel", 6), 1, 24) * dp;
+            float thickness = clamp(style.getFloat("glass_thickness", 8), 0, 32) * dp;
+            float ior = clamp(style.getFloat("glass_ior", 1.46f), 1, 2.5f);
+            float highlight = clamp(style.getFloat("glass_highlight", .30f), 0, 1);
+            float shadow = clamp(style.getFloat("glass_inner_shadow", .15f), 0, 1);
+            float power = clamp(style.getFloat("glass_corner_power", 3.5f), 2, 6);
+            float pressDepth = clamp(style.getFloat("glass_press_depth", .25f), 0, .8f);
+            float softness = clamp(style.getFloat("glass_softness", .65f), 0, 1);
+            // 透镜坐标即 host 坐标：纹理 1:1 映射，恒等矩阵即可。
+            Matrix inverse = new Matrix();
+            float tx = touchXRatio * host.getWidth();
+            float ty = touchYRatio * host.getHeight();
+            if (Build.VERSION.SDK_INT >= 33 && canvas.isHardwareAccelerated()) {
+                GlassRenderer r = new GlassRenderer();
+                r.draw(canvas, bg, inverse, shape, radius, refraction, tint, pressure, 0f,
+                        tx, ty, bevel, thickness, ior, highlight, shadow, power, pressDepth, softness);
+            } else {
+                CompatGlassRenderer r = new CompatGlassRenderer();
+                r.draw(canvas, bg, inverse, shape, radius, refraction, tint, pressure,
+                        tx, ty, bevel, thickness, ior, highlight, shadow, pressDepth, softness);
+            }
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "编辑盘玻璃渲染不可用，回退普通画法", t);
+            return false;
+        }
+    }
+
     private static GlassFrameSource frameSource(Drawable source) {
         if (source instanceof GlassFrameSource) return (GlassFrameSource) source;
         if (!(source instanceof LuaBitmapDrawable)) return null;

@@ -591,6 +591,10 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         }
         if (mSelected && !pressed) {
             mPressed = true;
+            // ★ 2026-12-04：粘滞键（Shift 等）回弹时也把「键内炫光」底色调淡出，
+            //   否则炫光停在 0.4 alpha 不消失，键面颜色回不到原来的状态（用户反馈）。
+            //   保持 mPressed=true 是为了让选中态（Shift 已锁定）继续显示按压外观。
+            if (changed) stopGlow();
             return;
         }
         // 触发重构后的轻量级动画

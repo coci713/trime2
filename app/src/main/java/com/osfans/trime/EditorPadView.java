@@ -16,6 +16,7 @@ import android.graphics.Typeface;
 import android.view.MotionEvent;
 import android.view.View;
 
+import com.osfans.trime.keyboard.LiquidGlassFrameLayout;
 import com.osfans.trime.theme.KeyStyle;
 import com.osfans.trime.theme.Style;
 import com.osfans.trime.theme.ThemeManager;
@@ -67,6 +68,10 @@ public class EditorPadView extends View {
     private final Style mStyle;
     private final KeyStyle mKey;
     private final KeyStyle mKeyPressed;
+    /** 玻璃透镜用的「key」样式：读取 glass_* 参数（liquid_glass_silver 等配色才有）。 */
+    private final Style mGlassStyle;
+    /** 当前配色是否开了液态玻璃（true 才叠加透镜，普通配色保持原样）。 */
+    private final boolean mGlassEnabled;
 
     private final int mPanelTop, mPanelBottom;
     private final int mTextColor, mTextColorPressed;
@@ -111,6 +116,9 @@ public class EditorPadView extends View {
         mStyle = ThemeManager.getStyle();
         mKey = mStyle.getKeyStyle();
         mKeyPressed = mKey.getKeyStyle("pressed", mKey);
+        // 玻璃透镜：跟随当前配色的 key 样式。普通配色没有 liquid_glass ⇒ 不叠透镜，保持原样。
+        mGlassStyle = mStyle.getStyle("key");
+        mGlassEnabled = mGlassStyle.getBoolean("liquid_glass", false);
 
         // ★★ 2026-11-07 v6：深浅判定不能用 getBackgroundColor 的兜底值。
         //   主题 background 常常写成图片/表，getBackgroundColor 拿不到就返回兜底色，
@@ -161,8 +169,17 @@ public class EditorPadView extends View {
         mAccentText = contrastOn(accent);
         mEnterText = contrastOn(accentRaw);
 
-        mGlassFill = Color.argb(mDark ? 175 : 150, Color.red(keyBg), Color.green(keyBg), Color.blue(keyBg));
-        mGlassFillPressed = keyBgPressed;
+        // 玻璃配色的键底色 alpha 往往只有 0x10~0x18，沙盘上直接画等于没画。
+        // 提一点 alpha 让「半透明键面 + 同一张动态底图」呈现和主键盘一样的玻璃感。
+        int glassAlpha = Color.alpha(keyBg);
+        if (glassAlpha > 0 && glassAlpha < 180)
+            glassAlpha = Math.min(145, Math.max(85, glassAlpha + 80));
+        mGlassFill = Color.argb(glassAlpha, Color.red(keyBg), Color.green(keyBg), Color.blue(keyBg));
+        int pressAlpha = Color.alpha(keyBgPressed);
+        if (pressAlpha > 0 && pressAlpha < 200)
+            pressAlpha = Math.min(175, Math.max(110, pressAlpha + 90));
+        mGlassFillPressed = Color.argb(pressAlpha,
+                Color.red(keyBgPressed), Color.green(keyBgPressed), Color.blue(keyBgPressed));
         mRim = mDark ? Color.argb(175, 255, 255, 255) : Color.argb(200, 255, 255, 255);
         mTopHi = mDark ? Color.argb(46, 255, 255, 255) : Color.argb(120, 255, 255, 255);
         mDepth = mDark ? Color.argb(26, 0, 0, 0) : Color.argb(10, 0, 0, 0);
@@ -184,8 +201,17 @@ public class EditorPadView extends View {
         // ★★ 2026-11-07 v4：背景必须和键盘**同一个** Drawable。
         //   以前这里自己用 lighten/darken 造了个上下渐变，主题 background 明明是纯色
         //   （如 0xFFD0D3DC），编辑盘看着就跟键盘不是一个底色。
-        setBackground(mStyle.getBackground(0xffdddddd));
-        setLayerType(View.LAYER_TYPE_SOFTWARE, null);
+        // 编辑盘用「和主键盘完全相同」的背景：动态玻璃配色的 keyboard.background
+        // 是一张 GIF/纹理，主键盘的彩色玻璃感全靠它。
+        try {
+            setBackground(mStyle.getStyle("keyboard").getBackground(mStyle.getBackgroundColor(0xffdddddd)));
+        } catch (Throwable t) {
+            setBackground(mStyle.getBackground(0xffdddddd));
+        }
+        // ★ 2026-12-04：必须用硬件加速画布。AGSL RuntimeShader（真液态玻璃）只能在硬件
+        //   加速 Canvas 上运行；SOFTWARE 层会让 drawLens 退化成 Compat 伪玻璃——也就是
+        //   「键面只被调了调、没有玻璃感」。移除软件层，让编辑盘跟随主键盘的 AGSL 渲染；
+        //   玻璃渲染失败时 drawLens 内部静默回退 false，键帽照常绘制，不会崩。
     }
 
     @Override
@@ -256,6 +282,37 @@ public class EditorPadView extends View {
         return p;
     }
 
+    // ---- 玻璃透镜垫底 ----------------------------------------------------
+
+    /**
+     * 玻璃透镜垫底：把 host 背景（keyboard.background 底图）按玻璃参数折射进按键形状。
+     * 键帽本身半透明，透镜透上来 = 玻璃键 + 原样式（渐变、圆角、描边全保留）。
+     * 失败（无 glass、无背景、渲染异常）一律静默回退，绝不抛异常。
+     */
+    private void drawKeyLens(Canvas canvas, Path path, boolean pressed) {
+        if (!mGlassEnabled) return;
+        try {
+            RectF b = new RectF();
+            path.computeBounds(b, true);
+            canvas.save();
+            canvas.clipPath(path);   // 内键凹弧处不溢出，只把透镜画在真实键形内
+            LiquidGlassFrameLayout.drawLens(this, canvas, b, mGlassStyle,
+                    pressed ? 1f : 0f, .5f, .5f);
+            canvas.restore();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 中央圆盘透镜垫底（整圆），球面渐变叠其上，二者都保留。 */
+    private void drawDialLens(Canvas canvas) {
+        if (!mGlassEnabled) return;
+        try {
+            RectF r = new RectF(mPadCX - mPadR, mPadCY - mPadR, mPadCX + mPadR, mPadCY + mPadR);
+            LiquidGlassFrameLayout.drawLens(this, canvas, r, mGlassStyle, 0f, .5f, .5f);
+        } catch (Throwable ignored) {
+        }
+    }
+
     // ---- 绘制 -------------------------------------------------------------
 
     @Override
@@ -284,6 +341,9 @@ public class EditorPadView extends View {
             else if (k.cmd.equals("delete")) fill = pressed ? mDeleteFillPressed : mDeleteFill;
             else fill = pressed ? mGlassFillPressed : mGlassFill;
 
+            // 玻璃透镜垫底：键帽叠其上（半透明），既出玻璃又保留原样式
+            drawKeyLens(canvas, k.path, pressed);
+
             if (KEY_STYLE == STYLE_FLAT) {
                 if (k.cmd.equals("enter")) {
                     drawEnterKey(canvas, k.path, k.rect, pressed);
@@ -310,6 +370,7 @@ public class EditorPadView extends View {
      * 所以：暗底 → 中心大幅提亮（最多 +66%），亮底 → 中心几乎不动、边缘压得更狠。
      */
     private void drawDial(Canvas canvas) {
+        drawDialLens(canvas);   // 玻璃透镜垫底，球面渐变透上来
         mFill.setAlpha(255);   // shader 颜色会被 paint.alpha 调制，先归位
         int base = mGlassFillPressed;
         float lb = luminance(base);
@@ -367,6 +428,7 @@ public class EditorPadView extends View {
         if (mSelecting) fill = mSectorGlow;
         else if (selPressed) fill = mGlassFillPressed;
         else fill = mDark ? lighten(mGlassFillPressed, 0.06f) : lighten(mKeyBg, 0.32f);
+        drawKeyLens(canvas, sq, mSelecting || selPressed);   // 玻璃透镜垫底
         if (KEY_STYLE == STYLE_FLAT) {
             drawGlassKey(canvas, sq, mSelecting || selPressed, fill, false);
         } else if (KEY_STYLE == STYLE_SPHERE) {
@@ -511,7 +573,12 @@ public class EditorPadView extends View {
      * **不加投影厚边**（上一版被否）。
      */
     private void drawCapKey(Canvas canvas, Path path, RectF b, int fill, boolean pressed) {
-        int base = Color.argb(255, Color.red(fill), Color.green(fill), Color.blue(fill));
+        // 半透明玻璃键帽：保留 fill 的 alpha（玻璃键底色），让底下的透镜透上来，
+        // 但给上下限——保证键帽可读、删除/回车这类特殊键不至于全透。
+        int baseA = Color.alpha(fill);
+        if (baseA < 90) baseA = 90;
+        if (baseA > 205) baseA = 205;
+        int base = Color.argb(baseA, Color.red(fill), Color.green(fill), Color.blue(fill));
         int topC = lighten(base, pressed ? 0.06f : 0.34f);
         int midC = pressed ? darken(base, 0.94f) : base;
         int botC = darken(base, pressed ? 0.80f : 0.80f);

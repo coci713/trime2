@@ -1023,39 +1023,41 @@ public class TrimeService extends InputMethodService {
             // imeOptions & EditorInfo.IME_MASK_ACTION 会得到回车键的实际动作ID
             int actionId = imeOptions & EditorInfo.IME_MASK_ACTION;
             // 根据动作类型来更改你输入法界面的回车键显示
-            if (!TextUtils.isEmpty(attribute.actionLabel)) {
+            // ★ 2026-12-04：主题的 action_labels 是回车键文字的唯一来源（用户要求：回车键显示「回车」，
+            //   不是输入框塞过来的 "Action"）。主题定义了该动作就用主题文字；主题没定义时才回退到
+            //   输入框的 actionLabel，再回退到系统默认。这样纯色主题 default 态显示「回车」，搜索/发送等
+            //   场景仍按主题显示对应中文，其它没有 action_labels 的主题行为不变。
+            String actionKey;
+            switch (actionId) {
+                case EditorInfo.IME_ACTION_SEARCH:
+                    actionKey = "search";
+                    break;
+                case EditorInfo.IME_ACTION_SEND:
+                    actionKey = "send";
+                    break;
+                case EditorInfo.IME_ACTION_NEXT:
+                    actionKey = "next";
+                    break;
+                case EditorInfo.IME_ACTION_PREVIOUS:
+                    actionKey = "previous";
+                    break;
+                case EditorInfo.IME_ACTION_GO:
+                    actionKey = "go";
+                    break;
+                case EditorInfo.IME_ACTION_DONE:
+                    actionKey = "done";
+                    break;
+                default:
+                    actionKey = "none";
+                    break;
+            }
+            String themeAction = ThemeManager.getActionLabel(actionKey, "");
+            if (!TextUtils.isEmpty(themeAction)) {
+                mActionLabel = themeAction;
+            } else if (!TextUtils.isEmpty(attribute.actionLabel)) {
                 mActionLabel = attribute.actionLabel.toString();
             } else {
-                switch (actionId) {
-                    case EditorInfo.IME_ACTION_SEARCH:
-                        // 将回车键显示为“搜索”图标或文字
-                        mActionLabel = ThemeManager.getActionLabel("search", "搜索");
-                        break;
-                    case EditorInfo.IME_ACTION_SEND:
-                        // 将回车键显示为“发送”
-                        mActionLabel = ThemeManager.getActionLabel("send", "发送");
-                        break;
-                    case EditorInfo.IME_ACTION_NEXT:
-                        // 将回车键显示为“发送”
-                        mActionLabel = ThemeManager.getActionLabel("next", "下一个");
-                        break;
-                    case EditorInfo.IME_ACTION_PREVIOUS:
-                        // 将回车键显示为“发送”
-                        mActionLabel = ThemeManager.getActionLabel("previous", "上一个");
-                        break;
-                    case EditorInfo.IME_ACTION_GO:
-                        // 将回车键显示为“发送”
-                        mActionLabel = ThemeManager.getActionLabel("go", "前往");
-                        break;
-                    case EditorInfo.IME_ACTION_DONE:
-                        // 将回车键显示为“发送”
-                        mActionLabel = ThemeManager.getActionLabel("done", "完成");
-                        break;
-                    default:
-                        // 默认回车键
-                        mActionLabel = ThemeManager.getActionLabel("none", "Enter");
-                        break;
-                }
+                mActionLabel = ThemeManager.getActionLabel(actionKey, "Enter");
             }
         }
         canCompose = false;

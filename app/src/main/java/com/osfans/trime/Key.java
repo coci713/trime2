@@ -160,6 +160,17 @@ public class Key {
      * @param mk 從YAML中解析得到的Map
      */
     public Key(LuaValue mk) {
+        // ★ 2026-12-04 诊断：记录正在构造的键，定位闪退时 index-nil 的具体键。
+        android.util.Log.w("Key", "new Key: " + mk.toString());
+        try {
+            init(mk);
+        } catch (Throwable t) {
+            android.util.Log.e("KeyCrash", "Key init failed, mk=" + mk, t);
+            throw t;
+        }
+    }
+
+    private void init(LuaValue mk) {
         String s;
         String[] eventTypes =
                 new String[]{
@@ -259,6 +270,18 @@ public class Key {
 
         speak_key_label = Config.isSpeakKeyLabel();
         LuaValue obj = mk.get("popup");
+        // ★ 2026-12-04：表项只写了 { click = "VOICE_ASSIST" }（工具栏/键盘字符串引用预设）时，
+        //   popup 没写在这层 ⇒ 从预设键继承。这样语音键长按菜单只需在 main.lua 的预设上配一次，
+        //   所有样式/键盘里引用它的地方都能拿到（否则工具栏语音键长按没有菜单，直接触发语音）。
+        if (obj.isnil()) {
+            LuaValue pv = mk.get("click");
+            if (pv.isstring()) {
+                LuaValue preset = presetKeys.get(pv.tojstring());
+                // ★ 必须 istable()：presetKeys.get() 未命中返回 LuaValue.NIL（非 Java null），
+                //   NIL.get("popup") 会抛 "attempt to index a nil value"（数字键 click="1" 无预设 → 必崩）。
+                if (preset != null && preset.istable()) obj = preset.get("popup");
+            }
+        }
         if (!obj.isnil()) {
 
             if (obj.istable()) {
