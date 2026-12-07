@@ -1,5 +1,6 @@
 package com.osfans.trime;
 
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -9,6 +10,8 @@ import android.graphics.DashPathEffect;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
 import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
@@ -25,6 +28,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 
 /**
  * ★ 2026-11-05：CyIME 式「编辑盘」（纯 Canvas 自绘）。
@@ -105,6 +109,37 @@ public class EditorPadView extends View {
     private final List<KeyDef> mKeys = new ArrayList<>();
     private final Map<String, Path> mSectorPaths = new HashMap<>();
 
+    // --- ★ 2026-12-07：CyIME 式「键内炫光」移植（同 KeyView：按下键面炸开粒子 + 渐变光晕）---
+    private static final int GLOW_DURATION_MS = 500;
+    private static final float GLOW_HOLD_ALPHA = 0.4f;
+    private static final int GLOW_RELEASE_MS = 180;
+    /** 非强调色主题（文字色近灰）用固定七彩池；强调色主题由文字色 HSV ±40° 派生 5 色相。 */
+    private static final int[] GLOW_PALETTE = {
+            0xFF83E8AC, 0xFFFFD58F, 0xFF9C9AEC, 0xFFB19BCC,
+            0xFFEFACD2, 0xFFD9ED8B, 0xFF89E9D0};
+    private static final PorterDuffXfermode GLOW_SCREEN =
+            new PorterDuffXfermode(PorterDuff.Mode.SCREEN);
+
+    private static class GlowSquare {
+        float x, y, side, angle, spin;
+    }
+
+    private ValueAnimator mGlowAnimator;
+    private ValueAnimator mGlowReleaseAnimator;
+    private float mGlowProgress = 1f;      // 0..1，1=动画结束
+    private float mGlowHold = 0f;          // 按住保持亮度（重复键/长按）
+    private int mGlowColor = 0;
+    private GlowSquare[] mGlowSquares;
+    private boolean mGlowActive;
+    private String mGlowCmd;               // 正在炫光的键（松开后仍持续到动画结束）
+    private boolean mGlowLogged;
+    private final Paint mGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint mGlowHaloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint mGlowSquarePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private RadialGradient mHaloShader;
+    private float mHaloW, mHaloH;
+    private int mHaloColor;
+
     private String mDownCmd;
     private boolean mSelecting;
 
@@ -118,7 +153,37 @@ public class EditorPadView extends View {
         mKeyPressed = mKey.getKeyStyle("pressed", mKey);
         // 玻璃透镜：跟随当前配色的 key 样式。普通配色没有 liquid_glass ⇒ 不叠透镜，保持原样。
         mGlassStyle = mStyle.getStyle("key");
-        mGlassEnabled = mGlassStyle.getBoolean("liquid_glass", false);
+        // ★★ 2026-12-07 用户反馈：开了「炫光」但编辑盘没效果。
+        //   原因：这个类原先**只认按键级**的 liquid_glass，完全不处理面板级的
+        //   glass_panel_styles —— 而毛玻璃配色（纯色那批）开的是面板级开关。
+        //   其它面板（SymbolsKeyboardView / ClipboardKeyboardView / ExpandedCandidateView）
+        //   全都是靠 <面板样式>.getBoolean("glass_panel_styles") 门控的，这里照同一套补上。
+        //
+        //   取值范围跟着编辑盘的来路走：它从工具栏唤起、顶掉候选/键盘区。
+        //   ★★ 2026-12-07 修正：纯色毛玻璃配色（frosted_* / liquid_glass_*）的 panelStyle()
+        //   只给 symbol / clipboard / candidate.expanded 三处打 glass_panel_styles=true，
+        //   顶层 / toolbar / candidate **都没有** —— 我上一版只查后三处，结果门控恒为 false，
+        //   炫光根本没开（用户反馈「看不到炫光」的真因）。
+        //   所以这里把三个实际打标的面板也纳入，任一为 true 即开；普通配色全都 false ⇒ 不受影响。
+        boolean glassOn = mGlassStyle.getBoolean("liquid_glass", false);
+        if (!glassOn) {
+            try {
+                glassOn = mStyle.getBoolean("glass_panel_styles", false)
+                        || mStyle.getStyle("toolbar").getBoolean("glass_panel_styles", false)
+                        || mStyle.getStyle("candidate").getBoolean("glass_panel_styles", false)
+                        || mStyle.getStyle("candidate").getStyle("expanded").getBoolean("glass_panel_styles", false)
+                        || mStyle.getStyle("symbol").getBoolean("glass_panel_styles", false)
+                        || mStyle.getStyle("clipboard").getBoolean("glass_panel_styles", false);
+            } catch (Throwable ignored) {
+                glassOn = false;
+            }
+        }
+        mGlassEnabled = glassOn;   // 字段是 final，只能赋一次 ⇒ 先在局部变量里算完
+        // ★ 2026-12-07 诊断：确认门控是否真的开了（用户反馈「看不到炫光」时读 logcat）。
+        android.util.Log.w("EditorPad", "glassEnabled=" + mGlassEnabled
+                + " glassStyle=key liquid_glass=" + mGlassStyle.getBoolean("liquid_glass", false)
+                + " candExpGlass=" + mStyle.getStyle("candidate").getStyle("expanded").getBoolean("glass_panel_styles", false)
+                + " symGlass=" + mStyle.getStyle("symbol").getBoolean("glass_panel_styles", false));
 
         // ★★ 2026-11-07 v6：深浅判定不能用 getBackgroundColor 的兜底值。
         //   主题 background 常常写成图片/表，getBackgroundColor 拿不到就返回兜底色，
@@ -284,6 +349,9 @@ public class EditorPadView extends View {
 
     // ---- 玻璃透镜垫底 ----------------------------------------------------
 
+    /** 只把 drawLens 的首次结果记下来（每帧每键都会调，不能全打）。 */
+    private boolean mLensLogged;
+
     /**
      * 玻璃透镜垫底：把 host 背景（keyboard.background 底图）按玻璃参数折射进按键形状。
      * 键帽本身半透明，透镜透上来 = 玻璃键 + 原样式（渐变、圆角、描边全保留）。
@@ -296,8 +364,17 @@ public class EditorPadView extends View {
             path.computeBounds(b, true);
             canvas.save();
             canvas.clipPath(path);   // 内键凹弧处不溢出，只把透镜画在真实键形内
-            LiquidGlassFrameLayout.drawLens(this, canvas, b, mGlassStyle,
+            boolean ok = LiquidGlassFrameLayout.drawLens(this, canvas, b, mGlassStyle,
                     pressed ? 1f : 0f, .5f, .5f);
+            if (!mLensLogged) {
+                mLensLogged = true;
+                // 一次说清楚：门控开了没 / drawLens 成功没 / 是不是硬件加速走 AGSL / 有没有背景。
+                android.util.Log.w("EditorPad", "drawLens ok=" + ok
+                        + " hwAccel=" + canvas.isHardwareAccelerated()
+                        + " api=" + android.os.Build.VERSION.SDK_INT
+                        + " bg=" + (getBackground() != null)
+                        + " key=" + mGlassStyle.getString("background", "?"));
+            }
             canvas.restore();
         } catch (Throwable ignored) {
         }
@@ -311,6 +388,190 @@ public class EditorPadView extends View {
             LiquidGlassFrameLayout.drawLens(this, canvas, r, mGlassStyle, 0f, .5f, .5f);
         } catch (Throwable ignored) {
         }
+    }
+
+    /**
+     * ★★ 2026-12-07 用户：「按下的时候透明，让垫底那层炫光透出来」。
+     *   炫光透镜画在键帽**下面**，键帽半透明时正好把它盖住；按下时把键帽体再压透明一档，
+     *   透镜的按压高光（dent + ripple + glint）就透出来了。
+     *   只在玻璃配色（mGlassEnabled）下生效，普通配色保持原样。
+     *   <p>⚠️ 必须放在**共享的 fill 计算处**（onDraw / drawSelectKey），不能放在某个键面
+     *   绘制方法里 —— 当前 KEY_STYLE=STYLE_CAP 走 drawCapKey，而 drawGlassKey 是 STYLE_FLAT
+     *   专用的，放那里等于没写（之前就是踩了这个坑）。
+     */
+    private int glassPressAlpha(int fill, boolean pressed) {
+        if (!pressed || !mGlassEnabled) return fill;
+        int a = (int) (Color.alpha(fill) * 0.62f);
+        return Color.argb(Math.max(a, 0x40), Color.red(fill), Color.green(fill), Color.blue(fill));
+    }
+
+    // ---- ★ 2026-12-07：键内炫光（CyIME KeyGlow 同款，完整移植自主键盘 KeyView）----
+
+    /**
+     * 按下即起炫光。与主键盘同款双闸：全局开关（偏好 key_glow，即用户说的「炫光/全特效」）
+     * + 样式 key.pressed.glow（默认开）。两个都过才炸粒子。
+     */
+    private void startGlow(String cmd) {
+        if (cmd == null) return;
+        if (!mGlowLogged) {
+            mGlowLogged = true;
+            android.util.Log.w("EditorPad", "glowGate global="
+                    + KeyEffects.isGlowEnabled(getContext())
+                    + " style=" + mKeyPressed.isGlowEnabled() + " cmd=" + cmd);
+        }
+        if (!KeyEffects.isGlowEnabled(getContext())) return;
+        if (!mKeyPressed.isGlowEnabled()) return;
+        if (mGlowAnimator != null) mGlowAnimator.cancel();
+        if (mGlowReleaseAnimator != null) { mGlowReleaseAnimator.cancel(); mGlowReleaseAnimator = null; }
+        int[] cols = themedGlowPalette(mKey.getTextColor());
+        if (cols == null) cols = GLOW_PALETTE;
+        mGlowColor = cols[new Random().nextInt(cols.length)];
+        mGlowSquares = new GlowSquare[4];
+        Random r = new Random();
+        for (int i = 0; i < 4; i++) {
+            GlowSquare s = new GlowSquare();
+            s.x = 0.2f + (i % 2) * 0.6f + (r.nextFloat() - 0.5f) * 0.25f;
+            s.y = 0.15f + (i / 2) * 0.7f + (r.nextFloat() - 0.5f) * 0.25f;
+            s.side = 0.85f + r.nextFloat() * 0.50f;
+            s.angle = r.nextFloat() * 60f - 30f;
+            s.spin = r.nextFloat() * 100f - 50f;
+            mGlowSquares[i] = s;
+        }
+        mGlowHold = GLOW_HOLD_ALPHA;
+        mGlowProgress = 0f;
+        mGlowActive = true;
+        mGlowCmd = cmd;
+        mGlowAnimator = ValueAnimator.ofFloat(0f, 1f);
+        mGlowAnimator.setDuration(GLOW_DURATION_MS);
+        mGlowAnimator.addUpdateListener(a -> {
+            mGlowProgress = (float) a.getAnimatedValue();
+            invalidate();
+        });
+        mGlowAnimator.start();
+        invalidate();
+    }
+
+    /** 抬起：粒子动画自然衰减；只把「按住保持」的底色淡出（180ms），与主键盘一致。 */
+    private void stopGlow() {
+        if (!mGlowActive) return;
+        if (mGlowReleaseAnimator != null) mGlowReleaseAnimator.cancel();
+        float from = mGlowHold;
+        mGlowReleaseAnimator = ValueAnimator.ofFloat(from, 0f);
+        mGlowReleaseAnimator.setDuration(GLOW_RELEASE_MS);
+        mGlowReleaseAnimator.addUpdateListener(a -> {
+            mGlowHold = (float) a.getAnimatedValue();
+            invalidate();
+        });
+        mGlowReleaseAnimator.addListener(new android.animation.Animator.AnimatorListener() {
+            @Override public void onAnimationStart(android.animation.Animator a) {}
+            @Override public void onAnimationEnd(android.animation.Animator a) {
+                if (mGlowProgress >= 1f) { mGlowActive = false; mGlowCmd = null; }
+                invalidate();
+            }
+            @Override public void onAnimationCancel(android.animation.Animator a) {}
+            @Override public void onAnimationRepeat(android.animation.Animator a) {}
+        });
+        mGlowReleaseAnimator.start();
+    }
+
+    /**
+     * 画键面炫光：底色泛光 + 径向渐变光晕 + 4 个旋转方形粒子（全部裁剪进键形内、文字之下）。
+     * 与主键盘 {@code KeyView.drawGlow} 一致，只是裁剪用自绘的键路径而非圆角矩形。
+     */
+    private void drawGlow(Canvas canvas, Path path, RectF rect) {
+        if (!mGlowActive || mGlowSquares == null || path == null || rect == null) return;
+        float t = mGlowProgress;
+        float w = rect.width(), h = rect.height();
+        if (w <= 0 || h <= 0) return;
+        float fade = glowRemaining(t);
+        float hold = mGlowHold;
+        if (t >= 1f && hold <= 0f) { mGlowActive = false; mGlowCmd = null; return; }
+
+        canvas.save();
+        canvas.clipPath(path);   // 裁剪进键形（含内键凹弧），炫光不外溢
+        // 1. 底色泛光（整个键面被炫光色罩一层，随时间衰减；按住时保持）
+        mGlowPaint.setColor(mGlowColor);
+        float baseAlpha = (t < 1f) ? Math.max(fade * 0.75f, hold) : hold;
+        if (baseAlpha > 0f) {
+            mGlowPaint.setAlpha((int) (baseAlpha * 255));
+            canvas.drawRect(rect, mGlowPaint);
+        }
+        // 2. 径向渐变光晕（Screen 混合，中心 25% 亮 → 透明）
+        if (t < 1f) {
+            mGlowHaloPaint.setShader(haloShader(w, h));
+            mGlowHaloPaint.setXfermode(GLOW_SCREEN);
+            mGlowHaloPaint.setAlpha((int) (fade * 255));
+            canvas.drawRect(rect, mGlowHaloPaint);
+        }
+        // 3. 4 个方形粒子（自旋 + 向外扩散 + 缩小，3 层羽化保持直角）
+        if (t < 1f) {
+            float travel = glowTravel(t);
+            mGlowSquarePaint.setColor(mGlowColor);
+            mGlowSquarePaint.setXfermode(GLOW_SCREEN);
+            float minDim = Math.min(w, h);
+            float lx = rect.left, ly = rect.top;
+            for (GlowSquare s : mGlowSquares) {
+                float side = minDim * s.side * glowSquareSize(t);
+                float px = lx + w * s.x;
+                float py = ly + h * (s.y - travel * 0.06f);
+                canvas.save();
+                canvas.rotate(s.angle + s.spin * travel, px, py);
+                for (int layer = 2; layer >= 0; layer--) {
+                    float edge = side * layer * 0.015f;
+                    float ext = side + edge * 2f;
+                    mGlowSquarePaint.setAlpha((int) (fade * (layer == 0 ? 0.22f : 0.035f) * 255));
+                    float corner2 = side * 0.09f + edge;
+                    canvas.drawRoundRect(px - ext / 2f, py - ext / 2f,
+                            px + ext / 2f, py + ext / 2f, corner2, corner2, mGlowSquarePaint);
+                }
+                canvas.restore();
+            }
+        }
+        canvas.restore();
+    }
+
+    // 径向渐变缓存：动画期间键宽高与炫光色都不变，没必要每帧重建（RadialGradient 构造较重）
+    private RadialGradient haloShader(float w, float h) {
+        if (mHaloShader != null && mHaloW == w && mHaloH == h && mHaloColor == mGlowColor) {
+            return mHaloShader;
+        }
+        mHaloW = w;
+        mHaloH = h;
+        mHaloColor = mGlowColor;
+        mHaloShader = new RadialGradient(w * 0.5f, h * 0.55f, Math.max(w, h) * 0.8f,
+                new int[]{ (mGlowColor & 0x00FFFFFF) | 0x40000000, 0x00000000 },
+                new float[]{ 0f, 1f }, Shader.TileMode.CLAMP);
+        return mHaloShader;
+    }
+
+    /** 光色：强调色两侧 ±40° 的五个色相（同 CyIME themedGlowPalette）；强调色近灰返回 null 用七彩池。 */
+    private static int[] themedGlowPalette(int accent) {
+        if (accent == 0) return null;
+        float[] hsv = new float[3];
+        android.graphics.Color.colorToHSV(accent, hsv);
+        if (hsv[1] < .15f) return null;
+        float saturation = Math.max(.35f, Math.min(.55f, hsv[1]));
+        int[] out = new int[5];
+        float[] shifts = {0f, -20f, 20f, -40f, 40f};
+        for (int i = 0; i < 5; i++) {
+            out[i] = android.graphics.Color.HSVToColor(new float[]{
+                    (hsv[0] + shifts[i] + 360f) % 360f, saturation, .96f});
+        }
+        return out;
+    }
+
+    private static float glowRemaining(float t) {
+        float r = 1f - Math.max(0f, Math.min(1f, t));
+        return r * r * (3f - 2f * r);
+    }
+
+    private static float glowSquareSize(float t) {
+        return 0.3f + 0.7f * (1f - Math.max(0f, Math.min(1f, t)));
+    }
+
+    private static float glowTravel(float t) {
+        float r = 1f - Math.max(0f, Math.min(1f, t));
+        return 1f - r * r * r * r;
     }
 
     // ---- 绘制 -------------------------------------------------------------
@@ -330,7 +591,18 @@ public class EditorPadView extends View {
         mIcon.setAlpha(255);
 
         drawDial(canvas);
-        for (String dir : DIRS) drawSector(canvas, dir);
+        for (String dir : DIRS) {
+            drawSector(canvas, dir);
+            // 方向扇区键同样有炫光（按下时在楔形上炸粒子）
+            if (dir.equals(mGlowCmd)) {
+                Path sec = mSectorPaths.get(dir);
+                if (sec != null) {
+                    RectF sr = new RectF();
+                    sec.computeBounds(sr, true);
+                    drawGlow(canvas, sec, sr);
+                }
+            }
+        }
         drawSelectKey(canvas);
         drawArrows(canvas);
 
@@ -339,7 +611,7 @@ public class EditorPadView extends View {
             int fill;
             if (k.cmd.equals("enter")) fill = mEnterTop;
             else if (k.cmd.equals("delete")) fill = pressed ? mDeleteFillPressed : mDeleteFill;
-            else fill = pressed ? mGlassFillPressed : mGlassFill;
+            else fill = glassPressAlpha(pressed ? mGlassFillPressed : mGlassFill, pressed);
 
             // 玻璃透镜垫底：键帽叠其上（半透明），既出玻璃又保留原样式
             drawKeyLens(canvas, k.path, pressed);
@@ -357,6 +629,8 @@ public class EditorPadView extends View {
             } else {
                 drawCapKey(canvas, k.path, k.rect, fill, pressed);
             }
+            // ★ 2026-12-07 键内炫光：盖在键帽上、文字之下（同主键盘 KeyView 顺序）
+            if (k.cmd.equals(mGlowCmd)) drawGlow(canvas, k.path, k.rect);
             drawKeyContent(canvas, k, textColorFor(k, pressed));
         }
     }
@@ -426,7 +700,7 @@ public class EditorPadView extends View {
         boolean selPressed = CENTER.equals(mDownCmd);
         int fill;
         if (mSelecting) fill = mSectorGlow;
-        else if (selPressed) fill = mGlassFillPressed;
+        else if (selPressed) fill = glassPressAlpha(mGlassFillPressed, true);
         else fill = mDark ? lighten(mGlassFillPressed, 0.06f) : lighten(mKeyBg, 0.32f);
         drawKeyLens(canvas, sq, mSelecting || selPressed);   // 玻璃透镜垫底
         if (KEY_STYLE == STYLE_FLAT) {
@@ -436,6 +710,8 @@ public class EditorPadView extends View {
         } else {
             drawCapKey(canvas, sq, r, fill, mSelecting || selPressed);
         }
+        // 中央「Tt/选择」键同样有炫光
+        if (CENTER.equals(mGlowCmd)) drawGlow(canvas, sq, r);
         int col = mSelecting ? mAccentText : (selPressed ? mTextColorPressed : mTextColor);
         drawCenteredText(canvas, "Tt", mPadCX, mPadCY - half * 0.30f, half * 0.62f, col);
         drawCenteredText(canvas, mSelecting ? "取消" : "选择", mPadCX, mPadCY + half * 0.42f, half * 0.42f, col);
@@ -931,6 +1207,7 @@ public class EditorPadView extends View {
                     mDownHandled = true;
                     postDelayed(mRepeatRunnable, REPEAT_START_MS);
                 }
+                startGlow(mDownCmd);                    // 按下即炫光
                 invalidate();
                 return true;
             case MotionEvent.ACTION_MOVE: {
@@ -955,6 +1232,7 @@ public class EditorPadView extends View {
                     mDownCmd = h;
                     removeCallbacks(mRepeatRunnable);    // 手指滑到别的键 ⇒ 停连发
                     mDownHandled = true;                 // 抬起时别在新区补执行
+                    startGlow(h);                        // 滑到新键：重新起炫光
                     invalidate();
                 }
                 return true;
@@ -965,6 +1243,7 @@ public class EditorPadView extends View {
                     mDownCmd = null;
                     mDownHandled = false;
                     removeCallbacks(mRepeatRunnable);
+                    stopGlow();
                     invalidate();
                     if (mService != null) mService.editorClearAll();
                     return true;
@@ -975,6 +1254,7 @@ public class EditorPadView extends View {
                 removeCallbacks(mRepeatRunnable);
                 boolean handled = mDownHandled;
                 mDownHandled = false;
+                stopGlow();
                 invalidate();
                 if (!handled && cmd != null && cmd.equals(down)) doAction(cmd);
                 return true;
@@ -984,6 +1264,7 @@ public class EditorPadView extends View {
                 mDownHandled = false;
                 mSwipeClear = false;
                 removeCallbacks(mRepeatRunnable);
+                stopGlow();
                 invalidate();
                 return true;
         }
@@ -996,6 +1277,10 @@ public class EditorPadView extends View {
         mDownCmd = null;
         mDownHandled = false;
         mSwipeClear = false;
+        if (mGlowAnimator != null) { mGlowAnimator.cancel(); mGlowAnimator = null; }
+        if (mGlowReleaseAnimator != null) { mGlowReleaseAnimator.cancel(); mGlowReleaseAnimator = null; }
+        mGlowActive = false;
+        mGlowCmd = null;
         super.onDetachedFromWindow();
     }
 

@@ -51,6 +51,9 @@ public final class ThemeSchedule {
     private static final String P_LIGHT_STYLE = "theme_sched_light_style";
     private static final String P_DARK_THEME = "theme_sched_dark_theme";
     private static final String P_DARK_STYLE = "theme_sched_dark_style";
+    /** ★ 2026-12-05：每个时段各自决定「切过来时键内炫光开不开」。 */
+    private static final String P_LIGHT_GLOW = "theme_sched_light_glow";
+    private static final String P_DARK_GLOW = "theme_sched_dark_glow";
     /** 上一次真正应用过的时段（light/dark），避免每次弹键盘都重载主题。 */
     private static final String P_APPLIED = "theme_sched_applied";
 
@@ -58,6 +61,11 @@ public final class ThemeSchedule {
     public static final String SLOT_DARK = "dark";
     public static final String DEFAULT_LIGHT_AT = "09:00";
     public static final String DEFAULT_DARK_AT = "20:00";
+
+    /** 炫光三态：跟随主题（不动全局开关）/ 强制开 / 强制关。 */
+    public static final String GLOW_AUTO = "auto";
+    public static final String GLOW_ON = "on";
+    public static final String GLOW_OFF = "off";
 
     private ThemeSchedule() {
     }
@@ -109,6 +117,52 @@ public final class ThemeSchedule {
     public static void setStyle(String slot, String style) {
         Function.saveString(ctx(), SLOT_DARK.equals(slot) ? P_DARK_STYLE : P_LIGHT_STYLE, style);
         Function.saveString(ctx(), P_APPLIED, "");
+    }
+
+    /** 该时段的炫光设置：{@link #GLOW_AUTO}（默认，不干预）/ {@link #GLOW_ON} / {@link #GLOW_OFF}。 */
+    public static String getGlow(String slot) {
+        return Function.loadString(ctx(), SLOT_DARK.equals(slot) ? P_DARK_GLOW : P_LIGHT_GLOW, GLOW_AUTO);
+    }
+
+    public static void setGlow(String slot, String mode) {
+        String m = (GLOW_ON.equals(mode) || GLOW_OFF.equals(mode)) ? mode : GLOW_AUTO;
+        Function.saveString(ctx(), SLOT_DARK.equals(slot) ? P_DARK_GLOW : P_LIGHT_GLOW, m);
+        // 清掉「已应用」标记 ⇒ 下次检查会按当前时段重新应用一次（含炫光）
+        Function.saveString(ctx(), P_APPLIED, "");
+    }
+
+    /** 给界面看的中文名。 */
+    public static String glowLabel(String mode) {
+        if (GLOW_ON.equals(mode)) return "开启";
+        if (GLOW_OFF.equals(mode)) return "关闭";
+        return "跟随主题";
+    }
+
+    /**
+     * 当前时段的炫光是否被**显式**指定（不是「跟随主题」）。
+     * <p>为 true 时主题 `main.lua` 里的 {@code effects.glow} 声明不再覆盖它 ——
+     * 优先级：定时时段的显式设置 &gt; 主题声明 &gt; 用户手动开关。
+     */
+    public static boolean hasExplicitGlow() {
+        String slot = slotNow();
+        if (slot == null) return false;
+        return !GLOW_AUTO.equals(getGlow(slot));
+    }
+
+    /**
+     * 把该时段的炫光设置写进全局开关 {@link com.osfans.trime.KeyEffects#PREF_GLOW}。
+     *
+     * <p>{@link #GLOW_AUTO} 时**不动**：留给样式 {@code effects.glow} 声明与用户手选，
+     * 这样不配置的人行为完全不变。炫光是在按键按下时读偏好（KeyView.startGlow），
+     * 改完立即生效，不需要重建键盘。
+     */
+    private static void applyGlow(String slot) {
+        String mode = getGlow(slot);
+        if (GLOW_AUTO.equals(mode)) return;
+        boolean on = GLOW_ON.equals(mode);
+        if (com.osfans.trime.KeyEffects.isGlowEnabled(ctx()) == on) return;
+        com.osfans.trime.KeyEffects.set(ctx(), com.osfans.trime.KeyEffects.PREF_GLOW, on);
+        Log.i(TAG, "applyGlow " + slot + " glow=" + on);
     }
 
     /** 两套配置是否都填全了（没填全就不启用，免得切到空主题）。 */
@@ -221,6 +275,7 @@ public final class ThemeSchedule {
         // ThemeManager.setTheme() 随后会按 uiMode 读 "<主题>_style[_night]"，
         // 这里先写进那个键，等于把它要读的值改成我们指定的配色。
         Config.setStyle(style);
+        applyGlow(slot);
     }
 
     /**
@@ -251,8 +306,10 @@ public final class ThemeSchedule {
             svc.setTheme(theme);   // 整块重建（键盘文件都换了）
         }
         svc.setStyle(style);       // 配色：轻量换肤
+        applyGlow(slot);           // 该时段要求的炫光开关（auto 则不动）
         Function.saveString(ctx(), P_APPLIED, slot);
         Log.i(TAG, "apply " + slot + " theme=" + theme + " style=" + style
+                + " glow=" + getGlow(slot)
                 + (themeChanged ? " (theme changed)" : ""));
         return true;
     }

@@ -27,6 +27,7 @@ import com.osfans.trime.AiClient;
 import com.osfans.trime.BuildConfig;
 import com.osfans.trime.Config;
 import com.osfans.trime.Key;
+import com.osfans.trime.KeyEffects;
 import com.osfans.trime.KeyboardPrefs;
 import com.osfans.trime.TrimeService;
 import com.osfans.trime.core.Rime;
@@ -139,6 +140,7 @@ public class ThemeManager {
     };
 
     public static void setTheme(String name) {
+        styleEpoch++;   // ★ 2026-12-06：配色已变信号（浮层轮询比对用）。setTheme 内部会再调 setStyle，双保险。
         mStyle = null;
         clearSound();
         clearKeyboardHeights();   // ★ 换主题 ⇒ 键盘文件全换，旧的"键盘级总高"声明作废
@@ -182,8 +184,12 @@ public class ThemeManager {
     /** 上一次 {@link #setStyle(String)} 里「执行样式 lua」单独花掉的毫秒数（诊断用）。 */
     public static long lastStyleLuaCost = 0;
 
+    /** ★ 2026-12-06：配色版本号。setTheme/setStyle 各递增一次，供 DefOverlay 轮询比对以检测配色已变。 */
+    public static volatile long styleEpoch = 0;
+
     public static void setStyle(String name) {
         long tLua = System.currentTimeMillis();
+        styleEpoch++;
         mStyle = null;
         mInlineModeType = null;
         clearSound();
@@ -200,20 +206,14 @@ public class ThemeManager {
             if (func.isfunction()) {
                 func.call();
                 try { LuaPatchManager.applyFile(mGlobals, mColor, base); }
-                catch (Exception e) {
-                    // ★ 2026-12-03：主题/样式 lua 随版本升级更新后，旧「配色补丁」头部的
-                    //   base-sha256 不再匹配 ⇒ verifyBase 抛「原始 Lua 文件已变化」。
-                    //   这是补丁机制的预期行为（delta 绑定旧 base，不能套到新 base），
-                    //   不是真正的错误。降级为日志，避免每次切换该样式/应用主题都弹 Toast 打扰用户。
-                    //   用户重新在样式编辑器里调一次配色即可生成绑定新 base 的补丁。
-                    if (e instanceof IllegalArgumentException && e.getMessage() != null
-                            && e.getMessage().contains("原始 Lua 文件已变化")) {
-                        Log.w("theme", "配色补丁已失效(样式文件已更新)，跳过应用: " + base);
-                    } else {
-                        sendMsg("配色补丁: " + e);
-                    }
+                catch (LuaPatchManager.BaseChangedException e) {
+                    // applyFile 内部已自动重绑指纹，正常不会再抛；此处仅防御遗留调用路径。
+                    Log.w("theme", "配色补丁已失效(样式文件已更新)，跳过应用: " + base);
+                } catch (Exception e) {
+                    sendMsg("配色补丁: " + e);
                 }
                 lastStyleLuaCost = System.currentTimeMillis() - tLua;
+                applyStyleEffects();
                 return;
             } else {
                 sendMsg("setStyle " + func.tojstring());
@@ -230,6 +230,26 @@ public class ThemeManager {
             Log.e("theme", "setStyle: " + e);
         }
         lastStyleLuaCost = System.currentTimeMillis() - tLua;
+        applyStyleEffects();
+    }
+
+    /**
+     * ★ 2026-12-05：把主题/样式声明的 {@code effects} 在**加载完成时**就应用。
+     *
+     * <p>以前只有「用户在设置里主动点选主题/配色」才调 {@link KeyEffects#applyFromCurrentStyle}，
+     * 于是定时换主题、冷启动都不生效。放到这里之后，主题 {@code main.lua} 里写
+     * {@code effects = { glow = true }} 就等于「这个主题自带炫光」，定时切过去自然跟随。
+     *
+     * <p>唯一例外：定时时段显式选了炫光开关（{@link ThemeSchedule#hasExplicitGlow()}）时，
+     * 只应用动效、不碰炫光，保证「时段显式设置 &gt; 主题声明」。
+     */
+    private static void applyStyleEffects() {
+        try {
+            boolean allowGlow = !ThemeSchedule.hasExplicitGlow();
+            KeyEffects.applyFromCurrentStyle(LuaApplication.getInstance(), allowGlow);
+        } catch (Throwable t) {
+            Log.w("theme", "applyStyleEffects: " + t);
+        }
     }
 
     public static Style getStyle() {

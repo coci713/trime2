@@ -16,6 +16,7 @@ import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityEvent;
+import android.view.animation.PathInterpolator;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 
@@ -45,6 +46,8 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
     private ToolbarView mToolbarView;
     private LinearLayout root;
     private View candidatePanel;
+    /** ★ 2026-12-06：候选面板是否展开（箭头 ▾/▲ 旋转状态）。 */
+    private boolean mExpanded;
     /** ★ 2026-10-12：工具栏尚未创建时先暂存的剪贴板建议内容。 */
     private CharSequence mPendingClipSuggestion;
 
@@ -141,6 +144,20 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
             mTrime.showExtractedCandidatesView(true);
         else
             mTrime.requestHideSelf(0);
+    }
+
+    /**
+     * ★ 2026-12-06：候选面板展开/收起时同步箭头旋转（借鉴 cyime：200ms 快进慢出）。
+     * RootInputView 在 showExtractedCandidatesView() 里调用；展开 ▾→▲(-180°)，收起 ▲→▾(0°)。
+     */
+    public void setExpanded(boolean expanded) {
+        if (mExpanded == expanded || mHide == null) return;
+        mExpanded = expanded;
+        mHide.animate().cancel();
+        mHide.animate().rotation(expanded ? 180f : 0f)   // ★ 2026-12-06：展开逆时针、收起顺时针（用户定方向）
+                .setDuration(200)
+                .setInterpolator(new PathInterpolator(0.4f, 0f, 0.2f, 1f))   // FastOutSlowIn 曲线
+                .start();
     }
 
 

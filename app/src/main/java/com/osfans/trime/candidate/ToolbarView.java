@@ -530,8 +530,16 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
             public void onLayoutChange(View v, int l, int t, int r, int b,
                                        int ol, int ot, int or, int ob) {
                 int avail = mClipBar.getWidth() - mClipBar.getPaddingLeft() - mClipBar.getPaddingRight();
-                if (avail > 0) {
-                    int maxPill = avail - ThemeManager.dp2px(12);
+                // ★★ 2026-12-07 修「复制后药丸条偶尔被压成一小段、图标/文字/✕ 全不见」。
+                //   根因：mClipBar 刚从 GONE 切到 VISIBLE 时，getWidth() 可能还是布局未完成
+                //   的中间值（几十像素）。旧代码只判断 avail > 0 就拿去算 maxPill，于是
+                //   pill 的 maxWidth 被设成几十像素 ⇒ 三个子 View 全被裁掉，只剩一小段背景。
+                //   这也解释了为什么「偶尔」出现 —— 取决于那一刻的布局时序。
+                //   修复：条带宽度必须达到合理下限（120dp，与 computeClipPillMaxWidth 的
+                //   最小返回一致）才做精修；否则保持初始值（那个值由屏幕宽算出，安全）。
+                final int saneMin = ThemeManager.dp2px(120);
+                if (avail >= saneMin) {
+                    int maxPill = Math.max(avail - ThemeManager.dp2px(12), saneMin);
                     int maxText = Math.max(maxPill - ThemeManager.dp2px(72), ThemeManager.dp2px(60));
                     if (maxPill > 0 && pill.getMaxWidth() != maxPill) {
                         pill.setMaxWidth(maxPill);
@@ -1001,6 +1009,14 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         //   和词组提示条抢同一格 ⇒ 提示条被压成 0 宽/看不见。现在两者都算「中间格被占用」。
         mListView.setVisibility((mClipShowing || mDictHintShowing) ? GONE : VISIBLE);
         mClipBar.setVisibility(mClipShowing ? VISIBLE : GONE);
+        // ★ 2026-12-07：每次显示前把药丸上限重置成「按屏幕宽算出的安全值」。
+        //   防止上一次因布局时序异常被压扁后，那个过小的 maxWidth 残留下来（见 layout 监听里的说明）。
+        if (mClipShowing) {
+            View p = mClipBar.getChildCount() > 0 ? mClipBar.getChildAt(0) : null;
+            if (p instanceof MaxWidthLinearLayout) {
+                ((MaxWidthLinearLayout) p).setMaxWidth(computeClipPillMaxWidth(getContext()));
+            }
+        }
         // ★ 词组提醒与剪贴板建议互斥：dict 显示中时剪贴板条继续让位
         //   （mClipShowing 保留，词组 4s 消失/被点掉后自动恢复，数据不丢）。
         if (mDictHintShowing && mDictHintBar != null && mClipBar != null) {

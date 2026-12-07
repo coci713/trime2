@@ -38,6 +38,8 @@ import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.animation.AccelerateInterpolator;
+import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.CursorAnchorInfo;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.ExtractedText;
@@ -366,6 +368,8 @@ public class TrimeService extends InputMethodService {
     @Override
     public void onWindowShown() {
         super.onWindowShown();
+        android.util.Log.w("Trime", "onWindowShown: kbShown="
+                + (mRootInputView == null ? false : mRootInputView.isShown()));
         if (!isActive()) return;
         syncSoftInputHost();
         // ★ 2026-12-01 实体键盘：只有确认处于"纯候选模式"（软键盘被抑制且候选栏已显示）
@@ -413,7 +417,7 @@ public class TrimeService extends InputMethodService {
 
     @Override
     public void onFinishInput() {
-        // ★ 2026-12-01 实体键盘：结束输入会话时清理硬件按键配对状态。
+        // ★ 2026-12-07：结束输入会话时清理硬件按键配对状态。
         mInputSessionActive = false;
         mHardwareInput = false;
         mHardwareBarDismissed = false;
@@ -663,6 +667,54 @@ public class TrimeService extends InputMethodService {
             mHardwareCandidatesShown = false;
             setCandidatesViewShown(false);
         }
+        // ★ 2026-12-07 用户明确要求：**点输入框时键盘瞬间弹出，不要进场动画**。
+        //   动画只保留给「切换键盘 / 展开候选栏」这类**面板切换**场景（那些在
+        //   RootInputView 里，窗口高度不变，不产生 insets 抖动）。
+        //   ★ 原进场动画（420ms 上浮+淡入）是 Soul 抖动循环的**放大器**：动画期间
+        //   translationY 让键盘 View 连续移动约 25 帧，Soul 的布局/预绘制监听器每帧被
+        //   触发一次并误判「键盘不该在这」⇒ 反复发 hide ⇒ 重建输入会话。
+        //   实测：有动画时一轮 10~15 次 hide / 持续 12~72 秒；去掉后只剩 5 次 / 2.7 秒。
+        if (mRootInputView != null) {
+            mRootInputView.animate().cancel();
+            mRootInputView.setAlpha(1f);
+            mRootInputView.setTranslationY(0f);
+        }
+    }
+
+    /**
+     * 键盘收起（★ 2026-12-07 方案 C：窗口级立即隐藏，不播退场动画）。
+     *
+     * <p>历史上的版本为了「键盘下沉+淡出」把 {@code super.hideWindow()} 延迟 500ms，
+     * 这段延迟里键盘仍占着 insets 高度，Soul 的 insets 动画回调被反复触发而持续发 hide，
+     * 形成 hide→show 循环（实测连跑 33.7s / 23 次 hide），表现为「点输入框要点两次」。
+     * 现改为瞬时隐藏，insets 只变化一次，循环无从建立（与 Cyime 行为一致）。
+     *
+     * <p>★ 2026-12-07 A/B 实测结论：在「无进场动画 + 瞬时隐藏」下，Soul 只会在用户主动
+     * 收起时发 hide（实测 12 轮，最早一次在显示后 626ms，无一次落在 100ms 内，也没有
+     * hide→show 交错），所以「显示保护期 + 包白名单」已确认多余并永久删除。
+     * Soul 的会话抖动（连续 FINISH_INPUT 后重建会话）仍然存在，但不再伴随 hide ⇒
+     * 抖动本身无害，真正打掉键盘的是被删掉的进场动画。
+     */
+    @Override
+    public void hideWindow() {
+        final View target = mRootInputView;
+        // ★ 2026-12-07 方案 C（照 Cyime）：**不再播窗口级退场动画，立即隐藏**。
+        //   原实现为播「下沉+淡出」把 super.hideWindow() 延迟 500ms（后又缩到 240ms），
+        //   这段延迟里键盘仍占着 insets 高度，Soul 的 insets 动画回调被反复触发而持续发
+        //   hide（实测 500ms 时循环连跑 33.7s / 23 次 hide）——「要点两次」的根因就在
+        //   这段窗口级延迟上，缩短只是缓解、消不掉。
+        //   Cyime（XimeInputMethodService.hideWindow）的做法：普通键盘收起直接
+        //   super.hideWindow()，退场动画只在语音悬浮条等**窗口内部**场景播；它的
+        //   「慢慢撕开」效果是面板切换（窗口高度不变），不是窗口收起。
+        //   因此窗口收起改为瞬时：insets 只变化一次，Soul 的循环无从建立。
+        //   键盘弹出的进场动画已于同日删除（用户要求点输入框时瞬间弹出），
+        //   它正是 Soul 抖动循环的放大器，见 showSoftInputRoot() 里的说明。
+        if (target != null) {
+            target.animate().cancel();   // 摘掉可能残留的动画，避免姿态跳变
+            target.setAlpha(1f);
+            target.setTranslationY(0f);
+        }
+        super.hideWindow();
     }
 
     private void scheduleHardwareCandidates() {
@@ -763,6 +815,8 @@ public class TrimeService extends InputMethodService {
         // ★ 2026-12-02：必须用 TRANSLUCENT（半透明），不能用 RGBA_8888。
         //   RGBA_8888 在 WindowManager 看来仍是**不透明**格式，窗口没被绘制到的区域
         //   会按黑底填充 —— 短信里候选栏下方那整块纯黑就是这么来的。
+        // ★ 2026-12-07 结论：改 OPAQUE 实测动画依旧不渲染（且隐藏时残留黑块），
+        //   TRANSLUCENT 不是破坏动画的根因，回退 TRANSLUCENT。
         win.setFormat(PixelFormat.TRANSLUCENT);
         // 实体键盘候选栏是浮层，窗口其余区域必须透明。
         win.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
@@ -1406,6 +1460,14 @@ public class TrimeService extends InputMethodService {
                     // ★ 2026-12-03：Q/A 下滑「swipe_down: Clear」= 删除全部（全选+清空）。
                     //   此前 Clear 落到 default → onKey(KEYCODE_CLEAR) 无对应处理 ⇒ 下滑失效。
                     //   （用户反馈 Q/A 下滑「全选加清空」失效，根因见 handleKey 注释）
+                    // ★★ 2026-12-05 修复：必须**先清 Rime 引擎的组词**，再清编辑器文本。
+                    //   editorClearAll() 只操作 InputConnection：它拿到的 len 是「编辑器里已有的字」，
+                    //   输入框本来是空的时候 len == 0 ⇒ 提交空串等于什么都没做，而 Rime 里的编码
+                    //   （以及候选栏）原样留着 —— 这正是用户报的「只有编码时下滑清不掉」。
+                    //   输入框里已有字时能清掉，是因为那时 len > 0 走了全选+覆盖空的分支。
+                    //   顺序不能反：先 clearComposition 让引擎丢掉编码，再清编辑器；
+                    //   即便引擎回调稍有延迟，finishComposingText + 全选清空也能兜住。
+                    if (Rime.isComposing()) mRime.clearComposition();
                     editorClearAll();
                     break;
                 default:
@@ -1466,7 +1528,52 @@ public class TrimeService extends InputMethodService {
             return;
         }
         keyUpNeeded = false;
+        // ★ 2026-12-07 修「UU 远程桌面里英文/数字打不进去」。
+        //   英文模式（ascii_mode）下 Rime 不消费字母/数字 ⇒ 之前落到 sendDownUpKeyEvents，
+        //   它用 InputConnection.sendKeyEvent 模拟按键；远程桌面类 App（UU远程等）**不响应
+        //   模拟按键**，只认 commitText ⇒ 英文、数字全部丢失。
+        //   而中文走 Rime ⇒ commitText 正常；Shift+字母是中文模式下的临时英文，同样走
+        //   Rime ⇒ 也正常 —— 与用户观察完全吻合。
+        //   改为：可打印字符一律用 commitText 上屏（这也是 IME 的规范做法），
+        //   特殊键（回车/退格/Tab/ESC）与带 Ctrl/Alt/Meta 的组合键仍走原生键事件。
+        if (commitPrintableChar(keyCode, mask)) return;
         sendDownUpKeyEvents(keyCode, mask);
+    }
+
+    /**
+     * ★ 2026-12-07：可打印字符用 {@link #commitText(String)} 上屏，返回 true 表示已处理。
+     * <p>为什么不一律用 {@link #sendDownUpKeyEvents(int, int)}：那是「模拟按键」，
+     * 远程桌面 / 部分网页输入框 / 虚拟机类 App 不响应模拟的 KeyEvent，只认文本提交。
+     * <p>保留原生键事件的情况：回车、退格、Tab、ESC（编辑器要的是键语义而非字符），
+     * 以及带 Ctrl/Alt/Meta 的组合键（Ctrl+A/C/V、Alt+Tab 等快捷键语义）。
+     */
+    private boolean commitPrintableChar(int keyCode, int mask) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_DEL:
+            case KeyEvent.KEYCODE_FORWARD_DEL:
+            case KeyEvent.KEYCODE_TAB:
+            case KeyEvent.KEYCODE_ESCAPE:
+                return false;
+            default:
+                break;
+        }
+        if (Event.hasModifier(mask, KeyEvent.META_CTRL_ON)
+                || Event.hasModifier(mask, KeyEvent.META_ALT_ON)
+                || Event.hasModifier(mask, KeyEvent.META_META_ON)) {
+            return false;
+        }
+        int meta = 0;
+        if (Event.hasModifier(mask, KeyEvent.META_SHIFT_ON)
+                || (mRootInputView != null && mRootInputView.isShifted())) {
+            meta |= KeyEvent.META_SHIFT_ON;
+        }
+        int cp = android.view.KeyCharacterMap
+                .load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)
+                .get(keyCode, meta);
+        if (cp == 0) return false;   // 无对应字符（方向键、功能键等）⇒ 交回原生路径
+        commitText(new String(Character.toChars(cp)));
+        return true;
     }
 
     /** 软键（虚拟键盘）默认 virtual=true。 */

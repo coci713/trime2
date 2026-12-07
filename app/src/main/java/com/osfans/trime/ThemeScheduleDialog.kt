@@ -128,6 +128,18 @@ internal fun ThemeScheduleDialog(onDismiss: () -> Unit) {
         )
     }
 
+    /** ★ 2026-12-05：该时段切过来时，键内炫光开不开（三态，默认跟随主题）。 */
+    fun pickGlow(slot: String) {
+        val modes = listOf(ThemeSchedule.GLOW_AUTO, ThemeSchedule.GLOW_ON, ThemeSchedule.GLOW_OFF)
+        val cur = ThemeSchedule.getGlow(slot)
+        single = SinglePick(
+            title = "键内炫光（" + (if (slot == ThemeSchedule.SLOT_DARK) "深色" else "浅色") + "时段）",
+            items = modes.map { ThemeSchedule.glowLabel(it) },
+            checked = modes.indexOf(cur).coerceAtLeast(0),
+            onPick = { which -> ThemeSchedule.setGlow(slot, modes[which]) },
+        )
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("定时换主题", fontSize = 18.sp) },
@@ -155,12 +167,24 @@ internal fun ThemeScheduleDialog(onDismiss: () -> Unit) {
                 ScheduleRow("浅色配色", orDash(ThemeSchedule.getStyle(ThemeSchedule.SLOT_LIGHT))) {
                     pickStyle(ThemeSchedule.SLOT_LIGHT)
                 }
+                ScheduleRow(
+                    "浅色炫光",
+                    ThemeSchedule.glowLabel(ThemeSchedule.getGlow(ThemeSchedule.SLOT_LIGHT)),
+                ) {
+                    pickGlow(ThemeSchedule.SLOT_LIGHT)
+                }
 
                 ScheduleRow("深色主题", orDash(ThemeSchedule.getTheme(ThemeSchedule.SLOT_DARK))) {
                     pickTheme(ThemeSchedule.SLOT_DARK)
                 }
                 ScheduleRow("深色配色", orDash(ThemeSchedule.getStyle(ThemeSchedule.SLOT_DARK))) {
                     pickStyle(ThemeSchedule.SLOT_DARK)
+                }
+                ScheduleRow(
+                    "深色炫光",
+                    ThemeSchedule.glowLabel(ThemeSchedule.getGlow(ThemeSchedule.SLOT_DARK)),
+                ) {
+                    pickGlow(ThemeSchedule.SLOT_DARK)
                 }
 
                 ScheduleRow("立即应用当前时段", "") {
@@ -186,7 +210,9 @@ internal fun ThemeScheduleDialog(onDismiss: () -> Unit) {
                     "当前时段：" + (if (slot == null) "未启用" else slotLabel())
                         + "\n下次切换：" + ThemeSchedule.nextBoundaryLabel()
                         + "\n\n提示：深色区间是「深色时间 → 浅色时间」，支持跨零点"
-                        + "（如 22:00 深、06:00 浅）。",
+                        + "（如 22:00 深、06:00 浅）。"
+                        + "\n炫光「跟随主题」= 不改总开关，由样式自己声明；"
+                        + "选「开启/关闭」则切到该时段时强制写入。",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 12.dp),

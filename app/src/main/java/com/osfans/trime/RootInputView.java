@@ -8,6 +8,7 @@ package com.osfans.trime;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.RectF;
+import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -22,6 +23,9 @@ import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.animation.AccelerateInterpolator;
+import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.view.inputmethod.CursorAnchorInfo;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -40,12 +44,14 @@ import com.osfans.trime.enums.WindowsPositionType;
 import com.osfans.trime.keyboard.ClipboardKeyboardView;
 import com.osfans.trime.keyboard.FloatKeyboard;
 import com.osfans.trime.keyboard.KeyView;
+import com.osfans.trime.keyboard.KeyboardView;
 import com.osfans.trime.keyboard.SymbolsKeyboardView;
 import com.osfans.trime.theme.Style;
 import com.osfans.trime.theme.ThemeManager;
 import com.osfans.trime.util.Function;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 
 public class RootInputView extends FrameLayout {
@@ -61,6 +67,15 @@ public class RootInputView extends FrameLayout {
     // 成员变量 - 核心组件视图
     private CandidateView mCandidateView;
     private InputView mInputView;
+    /** ★ 2026-12-06：缓存键盘键区宽高（键盘根容器 GONE 期间 getWidth/getHeight 会归零，弹出动画靠缓存值）。 */
+    private int mKbW = 0;
+    private int mKbH = 0;
+    /** ★ 2026-12-06：当前是否有一个 toolbar 面板挂在 mCenterLayout 下层（关闭时需等键盘弹出动画结束再移除）。 */
+    private boolean mPanelInCenter = false;
+    /** ★ 2026-12-06：正在跑的键盘 clip 动画（切换方向时先 cancel，避免 onAnimationEnd 互相打架）。 */
+    private android.animation.ValueAnimator mKbAnim;
+    /** ★ 2026-12-06：关闭动画进行中、尚未从视图树摘掉的面板（动画结束或下次 showCustomView 时摘）。 */
+    private View mClosingPanel;
     private ExpandedCandidateView mExpandedCandidateView;
     private SymbolsKeyboardView mSymbolsKeyboardView;
     private Composition mPreedit;
@@ -914,7 +929,7 @@ public class RootInputView extends FrameLayout {
     public void showCustomView(View keyboardView) {
         // ★ 2026-12-01 实体键盘候选模式：不挂自定义面板到隐藏的键盘容器。
         if (mCandidatesOnly && keyboardView != null) return;
-        showCustomView(keyboardView, false);
+        showCustomView(keyboardView, false, true);
     }
 
     /**
@@ -938,6 +953,18 @@ public class RootInputView extends FrameLayout {
             mInputViewRoot.removeViewAt(i);
             removed++;
         }
+        // ★ 2026-12-06：面板改挂 mCenterLayout（键盘之下）后，这里一并扫，防残留空壳。
+        //   白名单 = 常驻容器/内置面板/当前及待关闭的面板，其余一律视为残留面板。
+        if (mCenterLayout != null) {
+            for (int i = mCenterLayout.getChildCount() - 1; i >= 0; i--) {
+                View c = mCenterLayout.getChildAt(i);
+                if (c == mInputViewRoot || c == mExpandedCandidateView || c == mSymbolsKeyboardView
+                        || c == mClipboardKeyboardView || c == mCustomView || c == mClosingPanel)
+                    continue;
+                mCenterLayout.removeViewAt(i);
+                removed++;
+            }
+        }
         if (removed > 0) {
             try {
                 TrimeService s = TrimeService.getInstance();
@@ -951,9 +978,24 @@ public class RootInputView extends FrameLayout {
     /**
      * ★ 2026-11-05：keepToolbar=true 时保留顶部 candidate/toolbar 行，仅用自定义视图替换键盘区
      * （编辑盘需要工具栏常显）。否则沿用旧行为：整块 mCenterLayout 覆盖。
+     * <p>★★ 2026-12-06 面板进出都播键盘 clip 动画；{@code animateClose=false} 用于候选展开等
+     * 已有自己动画的路径（避免两路动画争抢同一个 clipBounds）。
      */
     public void showCustomView(View keyboardView, boolean keepToolbar) {
-        if (mCustomView != null && mCustomView.getParent() instanceof ViewGroup) {
+        showCustomView(keyboardView, keepToolbar, true);
+    }
+
+    public void showCustomView(View keyboardView, boolean keepToolbar, boolean animateClose) {
+        // ★ 2026-12-06：捕获「即将关闭的 toolbar 面板」。它挂在 mCenterLayout 下层，必须**等键盘
+        //   弹出动画结束后**再移除，否则关闭瞬间面板先闪没、键盘后冒出，没有过渡。
+        final View closingPanel = (keyboardView == null && animateClose && mPanelInCenter && mCustomView != null)
+                ? mCustomView : null;
+        // ★ 2026-12-06：上一轮「关闭动画未跑完就再次切换」时残留的面板，趁现在摘掉，别留空壳。
+        if (mClosingPanel != null && mClosingPanel.getParent() instanceof ViewGroup) {
+            ((ViewGroup) mClosingPanel.getParent()).removeView(mClosingPanel);
+            mClosingPanel = null;
+        }
+        if (mCustomView != null && mCustomView != closingPanel && mCustomView.getParent() instanceof ViewGroup) {
             ((ViewGroup) mCustomView.getParent()).removeView(mCustomView);
         }
         // ★ 2026-11-07：不管上面按引用删没删掉，这里再兜底清扫一次，杜绝残留面板
@@ -978,39 +1020,235 @@ public class RootInputView extends FrameLayout {
                 mPendingKeyboardId = null;
                 setKeyboard(pending);
             }
+            if (closingPanel != null) {
+                // ★ 2026-12-06：面板让位回键盘 —— 键盘**从下往上逐栏盖回**（与候选收起同款弹出动画），
+                //   动画结束再摘面板，避免面板闪没。
+                final View panel = closingPanel;
+                mPanelInCenter = false;
+                mClosingPanel = panel;
+                animateKeyboardIn(() -> {
+                    if (mClosingPanel == panel) mClosingPanel = null;
+                    if (panel.getParent() instanceof ViewGroup)
+                        ((ViewGroup) panel.getParent()).removeView(panel);
+                });
+            } else {
+                mPanelInCenter = false;
+            }
             return;
         }
         if (keepToolbar && mInputView != null) {
-            // 保留工具栏（candidate 行），把编辑盘放进键盘区
+            // 保留工具栏（candidate 行）。
+            // ★ 2026-12-06：面板改挂 **mCenterLayout 最底层**（index 0，键盘区位置 = 候选行高 + 键盘区高），
+            //   键盘**不直接 GONE**，而是从上往下逐栏"撕掉"（clip top 0→h），露出下层面板 ——
+            //   与候选展开同款撕纸动画（用户："撕掉数字这一栏，这一栏就显示下面的内容"）。
             mInputViewRoot.setVisibility(View.VISIBLE);
             mCandidateView.setVisibility(View.VISIBLE);
-            mInputView.setVisibility(View.GONE);
-            mInputViewRoot.addView(mCustomView,
-                    new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getKeyboardHeight()));
+            android.widget.FrameLayout.LayoutParams lp =
+                    new android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getKeyboardHeight());
+            lp.topMargin = ThemeManager.getCandidateHeight();
+            mCenterLayout.addView(mCustomView, 0, lp);
+            mPanelInCenter = true;
+            if (mInputView.getVisibility() == View.VISIBLE && mInputView.getHeight() > 0) {
+                animateKeyboardOut();
+            } else {
+                // 面板 → 另一面板的切换：键盘本就 GONE，直接换内容，不做撕纸。
+                mInputView.setVisibility(View.GONE);
+            }
         } else {
+            mPanelInCenter = false;
             mCenterLayout.addView(mCustomView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             mInputViewRoot.setVisibility(View.GONE);
         }
     }
 
+    /**
+     * ★ 2026-12-07 取消键盘 clip 动画并清干净残留的裁剪框。
+     *
+     * <p>修「快速连点展开/收起 ⇒ 键盘卡死只剩输入码」：
+     * <ol>
+     *   <li>展开/收起的 ValueAnimator 以前**没存进 {@code mKbAnim}**，谁也 cancel 不掉；
+     *       连点时多个动画器同时往 {@code mInputView.setClipBounds} 写，最后谁赢看运气。</li>
+     *   <li>展开动画的收尾回调 {@code kb.setVisibility(GONE)} 是**延后 280ms** 才跑的 ——
+     *       用户在这期间点了「收起」，这个迟到回调就会在收起之后把键盘根容器藏掉，
+     *       于是键盘区一片空白、只剩 preedit 输入码。</li>
+     * </ol>
+     * 所以：切状态前先把动画取消、把 clip 清回 null，别让它带着裁剪框活到下一状态。
+     */
+    private void cancelKbAnim() {
+        if (mKbAnim != null) {
+            mKbAnim.cancel();
+            mKbAnim = null;
+        }
+        if (mInputView != null) mInputView.setClipBounds(null);
+    }
+
+    /**
+     * ★ 2026-12-06 键盘「撕纸」逐栏消失（clip top 0→h，顶部先没），结束后 mInputView GONE。
+     * <p>面板/候选面板挂在 mCenterLayout 下层，键盘被逐栏裁掉后自然露出，故键盘全程保持不透明。
+     */
+    private void animateKeyboardOut() {
+        if (mInputView == null) return;
+        int w = mInputView.getWidth(), h = mInputView.getHeight();
+        mKbW = w;
+        mKbH = h;
+        if (h <= 0) {
+            mInputView.setVisibility(View.GONE);
+            return;
+        }
+        if (mKbAnim != null) mKbAnim.cancel();
+        android.animation.ValueAnimator va = android.animation.ValueAnimator.ofInt(0, h);
+        va.setDuration(200);
+        va.setInterpolator(new AccelerateInterpolator());
+        va.addUpdateListener(a -> mInputView.setClipBounds(
+                new android.graphics.Rect(0, (int) a.getAnimatedValue(), w, h)));
+        va.addListener(new android.animation.AnimatorListenerAdapter() {
+            private boolean cancelled;
+
+            @Override public void onAnimationCancel(android.animation.Animator a) {
+                // ★ 2026-12-07：被取消就**立刻**清裁剪框并恢复可见 —— 之前这里只置个标志，
+                //   clipBounds 会停在半截，下一次切换若没走到 end 回调，键盘就残留成"看不到"。
+                cancelled = true;
+                mInputView.setClipBounds(null);
+                mInputView.setVisibility(View.VISIBLE);
+            }
+
+            @Override public void onAnimationEnd(android.animation.Animator a) {
+                mInputView.setClipBounds(null);
+                if (!cancelled) mInputView.setVisibility(View.GONE);
+            }
+        });
+        mKbAnim = va;
+        va.start();
+    }
+
+    /**
+     * ★ 2026-12-06 键盘「弹出」逐栏盖回（clip top h→0，底部先回），结束后执行 {@code onEnd}。
+     */
+    private void animateKeyboardIn(Runnable onEnd) {
+        if (mInputView == null) {
+            if (onEnd != null) onEnd.run();
+            return;
+        }
+        int w = mKbW > 0 ? mKbW : mInputView.getWidth();
+        int h = mKbH > 0 ? mKbH : mInputView.getHeight();
+        if (h <= 0) {
+            if (onEnd != null) onEnd.run();
+            return;
+        }
+        if (mKbAnim != null) mKbAnim.cancel();
+        mInputView.setClipBounds(new android.graphics.Rect(0, h, w, h));
+        android.animation.ValueAnimator va = android.animation.ValueAnimator.ofInt(h, 0);
+        va.setDuration(200);
+        va.setInterpolator(new DecelerateInterpolator());
+        va.addUpdateListener(a -> mInputView.setClipBounds(
+                new android.graphics.Rect(0, (int) a.getAnimatedValue(), w, h)));
+        va.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(android.animation.Animator a) {
+                mInputView.setClipBounds(null);
+                if (onEnd != null) onEnd.run();
+            }
+
+            @Override public void onAnimationCancel(android.animation.Animator a) {
+                // ★ 2026-12-07：入口一开始就把 clip 设成「完全裁掉」，被取消时必须立刻清回，
+                //   否则键盘会一直留在 0 高裁剪态 = 整块空白。
+                mInputView.setClipBounds(null);
+            }
+        });
+        mKbAnim = va;
+        va.start();
+    }
+
     public void showExtractedCandidatesView(boolean b) {
+        // ★★ 2026-12-06（修「弹出无动画」的真正根因）：必须先于 showCustomView(null) 捕获两个状态——
+        //   ① 收起前是否处于展开态 wasExpanded；
+        //   ② 键盘根容器此刻是否 GONE kbWasGone。
+        // 原因：showCustomView(null) 的 null 分支会把 mInputViewRoot 设回 VISIBLE 并 requestLayout，
+        //   旧代码在**之后**才读 kb.getVisibility() ⇒ rootWasGone 恒为 false ⇒ 弹出分支永远被跳过。
+        //   （展开分支不依赖它，用的是当时可见的 getHeight()，所以撕纸动画一直正常。）
+        final boolean wasExpanded = mShowExtractedCandidatesView;
+        final boolean kbWasGone = mInputViewRoot != null && mInputViewRoot.getVisibility() != View.VISIBLE;
+        // ★★ 2026-12-07 修「快速连点展开/收起 ⇒ 键盘卡死」：切状态前先取消上一轮还没跑完的
+        //   clip 动画并清掉裁剪框。否则多个动画器同时写 clipBounds，最后一个可能把键盘裁成 0 高，
+        //   或者它迟到的收尾回调在「收起」之后把键盘根容器设成 GONE。
+        cancelKbAnim();
         // ★ 2026-12-01 实体键盘候选模式：不展开全屏候选面板（会操作已隐藏的键盘容器）。
         if (mCandidatesOnly && b) return;
-        showCustomView(null);
+        // ★ 2026-12-06：候选展开/收起有自己的 clip 动画，这里关掉面板的关闭动画（animateClose=false），
+        //   否则两路动画会同时抢 mInputView 的 clipBounds。
+        showCustomView(null, false, false);
         if (mExpandedCandidateView == null) {
             if (!b)
                 return;
             mExpandedCandidateView = new ExpandedCandidateView(getContext());
             mExpandedCandidateView.setVisibility(View.GONE);
-            mCenterLayout.addView(mExpandedCandidateView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            // ★ 2026-12-07：候选面板放**最底层**（index 0，键盘之下）——展开时提前渲染在下层，
+            //   键盘下沉/淡出让位时它**自然揭幕露出**（对齐 cyime KeyboardPanelReveal），而非键盘消失完才弹。
+            mCenterLayout.addView(mExpandedCandidateView, 0,
+                    new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
-        mExpandedCandidateView.setVisibility(b ? View.VISIBLE : View.GONE);
-        mInputViewRoot.setVisibility(!b ? View.VISIBLE : View.GONE);
         mShowExtractedCandidatesView = b;
+        if (mCandidateView != null) mCandidateView.setExpanded(b);   // ★ 2026-12-06：同步候选栏箭头旋转
+        // ★ 2026-12-07（用户最终确认）：候选面板**提前渲染在键盘下层**（index 0，被不透明键盘盖住）。
+        //   展开：键盘**不动**、保持不透明盖住候选，但**从上往下逐栏裁剪**（setClipBounds top 0→h）——
+        //   数字排先被"撕掉"，那排露出下层候选，再 QWER…→空格排（用户："撕掉数字这一栏，数字这一栏就显示候选栏"）。
+        //   收起：反向 clip top h→0（键盘从**下往上**逐栏盖回，即撕掉的逆过程：空格排先回、数字排最后回）——**弹出动画**。
+        final View kb = mInputViewRoot;
         if (b) {
             mExpandedCandidateView.setData(mCandidateView.getData());
             mExpandedCandidateView.setIdx(mCandidateView.getIdx());
+            mExpandedCandidateView.setVisibility(View.VISIBLE);
+            if (mInputView != null && mInputView.getHeight() > 0) {
+                mKbW = mInputView.getWidth();
+                mKbH = mInputView.getHeight();
+                final int w = mKbW, h = mKbH;
+                kb.animate().cancel();
+                if (mKbAnim != null) mKbAnim.cancel();   // ★ 2026-12-07：清掉残留 clip，别两个动画器打架
+                android.animation.ValueAnimator va = android.animation.ValueAnimator.ofInt(0, h);
+                va.setDuration(200);
+                va.setInterpolator(new AccelerateInterpolator());
+                va.addUpdateListener(a -> mInputView.setClipBounds(
+                        new android.graphics.Rect(0, (int) a.getAnimatedValue(), w, h)));
+                va.addListener(new android.animation.AnimatorListenerAdapter() {
+                    @Override public void onAnimationEnd(android.animation.Animator a) {
+                        mInputView.setClipBounds(null);
+                        // ★★ 2026-12-07 修「卡死」：只有**仍处于展开态**才隐藏键盘根容器。
+                        //   这个回调是延后 280ms 跑的，用户在这期间点「收起」之后，它照样会触发；
+                        //   不加判断就会在收起之后把键盘藏掉 ⇒ 键盘区空白、只剩输入码。
+                        if (mShowExtractedCandidatesView) kb.setVisibility(View.GONE);
+                    }
+                });
+                mKbAnim = va;   // ★ 存起来，下一轮切换时才能 cancel 掉它
+                va.start();
+            } else {
+                kb.setVisibility(View.GONE);
+            }
         } else {
+            mExpandedCandidateView.setVisibility(View.GONE);
+            kb.animate().cancel();
+            kb.setVisibility(View.VISIBLE);
+            // ★ 用方法开头捕获的状态判断（showCustomView(null) 已把 kb 设回 VISIBLE，之后再读可见性无意义）。
+            boolean animPopIn = (kbWasGone || wasExpanded);
+            if (animPopIn && mInputView != null) {
+                // ★ 2026-12-06：键盘**弹出动画**——clip top h→0，从下往上逐栏盖回（撕掉逆过程）。
+                //   用缓存宽高（GONE 时 getHeight 为 0 会跳过动画）；缓存无效时兜底取当前值。
+                final int w = mKbW > 0 ? mKbW : mInputView.getWidth();
+                final int h = mKbH > 0 ? mKbH : mInputView.getHeight();
+                if (h > 0) {
+                    if (mKbAnim != null) mKbAnim.cancel();   // ★ 2026-12-07：先停掉展开那次动画
+                    mInputView.setClipBounds(new android.graphics.Rect(0, h, w, h));
+                    android.animation.ValueAnimator va = android.animation.ValueAnimator.ofInt(h, 0);
+                    va.setDuration(200);
+                    va.setInterpolator(new DecelerateInterpolator());
+                    va.addUpdateListener(a -> mInputView.setClipBounds(
+                            new android.graphics.Rect(0, (int) a.getAnimatedValue(), w, h)));
+                    va.addListener(new android.animation.AnimatorListenerAdapter() {
+                        @Override public void onAnimationEnd(android.animation.Animator a) { mInputView.setClipBounds(null); }
+                        @Override public void onAnimationCancel(android.animation.Animator a) { mInputView.setClipBounds(null); }
+                    });
+                    mKbAnim = va;   // ★ 2026-12-07：存起来才能在下一次切换时 cancel
+                    va.start();
+                }
+            }
             if (mExpandedCandidateView != null) {
                 mCandidateView.setData(mExpandedCandidateView.getData());
                 mCandidateView.setIdx(mExpandedCandidateView.getIdx());

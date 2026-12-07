@@ -149,7 +149,7 @@ public class EditorActivity extends Activity {
     private String readAsset(String path) throws IOException {try(InputStream in=getAssets().open(path);ByteArrayOutputStream out=new ByteArrayOutputStream()){byte[] buf=new byte[8192];int n;while((n=in.read(buf))!=-1)out.write(buf,0,n);return new String(out.toByteArray(),StandardCharsets.UTF_8);}}
     private void loadKeyboardPalette(Parsed r,Globals theme){
         String name=Config.getStyle();File dir=new File(Config.getStyleDir(name));
-        try{File base=new File(dir,"main.lua");String baseText=read(base);r.palette=evaluatePalette(baseText,theme);LuaPatchManager.applyChecked(r.palette,r.palette,baseText,LuaPatchManager.read(base));r.styleDir=dir;r.paletteNotice="当前样式："+name;return;}catch(Exception e){r.paletteNotice="当前样式加载失败，使用内置白昼预览："+e.getMessage();}
+        try{File base=new File(dir,"main.lua");String baseText=read(base);r.palette=evaluatePalette(baseText,theme);LuaPatchManager.applyResolving(r.palette,r.palette,baseText,LuaPatchManager.loadResolved(base));r.styleDir=dir;r.paletteNotice="当前样式："+name;return;}catch(Exception e){r.paletteNotice="当前样式加载失败，使用内置白昼预览："+e.getMessage();}
         try{r.palette=evaluatePalette(readAsset("themes/default/styles/light/main.lua"),theme);r.styleDir=new File(Config.getStyleDir("light"));}catch(Exception e){r.paletteNotice="样式解析失败："+e.getMessage();}
     }
     private Globals evaluatePalette(String input,Globals theme){Globals g=evaluate("");if(theme!=null){org.luaj.LuaTable mt=new org.luaj.LuaTable();mt.set("__index",theme);g.setmetatable(mt);}g.load(input,"palette preview").call();return g;}
@@ -456,7 +456,7 @@ public class EditorActivity extends Activity {
             result.targetExisted = target.exists();
             File sourceFile = mode == 3 && result.targetExisted ? target : selectedFile;
             result.base = read(sourceFile);
-            result.input = mode == 3 ? result.base : LuaPatchManager.read(sourceFile);
+            result.input = mode == 3 ? result.base : LuaPatchManager.loadResolved(sourceFile);
             result.parsed = parse(result.input, true, result.base);
             return result;
         }, result -> {
@@ -471,7 +471,7 @@ public class EditorActivity extends Activity {
             render();
         });
     }
-    private Globals evaluatePatched(String base,String patch){Globals g=evaluate(base);LuaPatchManager.applyChecked(g,g,base,patch);return g;}
+    private Globals evaluatePatched(String base,String patch){Globals g=evaluate(base);LuaPatchManager.applyResolving(g,g,base,patch);return g;}
     private Globals evaluateFile(File f)throws IOException{return evaluatePatched(read(f),LuaPatchManager.read(f));}
     private String compact(String previous,String code){Globals g=evaluate(baseSource);LuaPatchManager.Snapshot before=new LuaPatchManager.Snapshot(g);LuaPatchManager.applyChecked(g,g,baseSource,previous);g.load(code,"editor change").call();return LuaPatchManager.bindToBase(baseSource,before.delta());}
     private Globals newEditorGlobals(){Globals g=JsePlatform.standardGlobals();for(String k:new String[]{"io","os","luajava","debug","package","require","dofile","loadfile","load","loadstring","module"})g.set(k,LuaValue.NIL);return g;}
@@ -2041,6 +2041,8 @@ public class EditorActivity extends Activity {
         final String input=lua&&source.trim().isEmpty()?"":source,previous=original,baseText=baseSource;
         final boolean targetExisted = schemaTargetExisted;
         background("正在保存…",()->{
+            // 保存时把补丁指纹更新为当前 base（用户手改补丁或 base 更新后旧指纹会失配）。
+            final String toWrite = lua ? LuaPatchManager.resolve(baseText, input) : input;
             if (!lua) checkScopedSchemaTarget(target);
             // 防止共享方案的本地副本或指定方案组文件在编辑期间被外部修改。
             if (!lua && (target.exists() != targetExisted
@@ -2050,19 +2052,19 @@ public class EditorActivity extends Activity {
             if(lua){
                 if(!read(base).equals(baseText))throw new IOException("原始文件已变化，请重新打开后编辑");
                 if(!LuaPatchManager.read(base).equals(previous))throw new IOException("补丁文件已被其他程序修改，请重新打开后编辑");
-                if(mode==1&&input.equals(previous)&&(!input.isEmpty()||!target.exists()))return input;
-                if(mode==1)paletteEdits.evaluate(baseText,input);else evaluatePatched(baseText,input);
-                if(input.equals(previous)&&(!input.isEmpty()||!target.exists()))return input;
+                if(mode==1&&toWrite.equals(previous)&&(!toWrite.isEmpty()||!target.exists()))return toWrite;
+                if(mode==1)paletteEdits.evaluate(baseText,toWrite);else evaluatePatched(baseText,toWrite);
+                if(toWrite.equals(previous)&&(!toWrite.isEmpty()||!target.exists()))return toWrite;
             }
             File parent=target.getParentFile();if(!parent.exists()&&!parent.mkdirs())throw new IOException("无法创建目录");
             File tmp=File.createTempFile("editor-", ".tmp",parent);
             try{
-                if(!(lua&&input.isEmpty()))try(FileOutputStream out=new FileOutputStream(tmp)){out.write(input.getBytes(StandardCharsets.UTF_8));out.getFD().sync();}
+                if(!(lua&&toWrite.isEmpty()))try(FileOutputStream out=new FileOutputStream(tmp)){out.write(toWrite.getBytes(StandardCharsets.UTF_8));out.getFD().sync();}
                 if(target.exists()){try(FileOutputStream out=new FileOutputStream(new File(parent,target.getName()+".editor.bak"))){out.write(read(target).getBytes(StandardCharsets.UTF_8));out.getFD().sync();}}
-                if(lua&&input.isEmpty()){if(target.exists()&&!target.delete())throw new IOException("无法移除补丁文件");}
+                if(lua&&toWrite.isEmpty()){if(target.exists()&&!target.delete())throw new IOException("无法移除补丁文件");}
                 else if(!tmp.renameTo(target))throw new IOException("无法替换文件");
             }finally{tmp.delete();}
-            return input;
+            return toWrite;
         },saved->{source=original=saved;if(codeEditor!=null&&!codeEditor.getText().toString().equals(saved))codeEditor.setText(saved);updateEditorSubtitle(true);if(lua)Toast.makeText(this,"补丁已保存。"+refreshSavedLua(base),Toast.LENGTH_LONG).show();else {schemaTargetExisted=true;confirmSchemaDeploy(base);}});
     }
 }

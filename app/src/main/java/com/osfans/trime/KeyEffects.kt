@@ -40,11 +40,17 @@ object KeyEffects {
     }
 
     /**
-     * 读取当前样式顶层 `effects` 表并写入全局偏好。
-     * 只在「用户主动选主题/选配色」时调用；返回是否真的改动过。
+     * 读取当前样式（或主题，样式表通过 `__index` 继承主题表）顶层 `effects` 表并写入全局偏好。
+     *
+     * <p>调用点：① 用户主动选主题/配色；② **主题/样式加载完成时**（[ThemeManager.setStyle]），
+     * 所以定时换主题、冷启动都会按主题声明自动生效，不需要每个时段单独配。
+     *
+     * @param applyGlow false = 只应用 `effects.anim`，不碰炫光开关（定时时段显式指定炫光时用）。
+     * @return 是否真的改动过偏好。
      */
     @JvmStatic
-    fun applyFromCurrentStyle(context: Context): Boolean {
+    @JvmOverloads
+    fun applyFromCurrentStyle(context: Context, applyGlow: Boolean = true): Boolean {
         val table = runCatching { ThemeManager.getStyle().getTable().get("effects") }.getOrNull()
             ?: return false
         if (!table.istable()) return false
@@ -57,7 +63,9 @@ object KeyEffects {
             edit.putBoolean(PREF_PRESS_ANIM, anim.toboolean())
             changed = true
         }
-        if (!glow.isnil() && glow.isboolean() && prefs.getBoolean(PREF_GLOW, false) != glow.toboolean()) {
+        if (applyGlow && !glow.isnil() && glow.isboolean()
+            && prefs.getBoolean(PREF_GLOW, false) != glow.toboolean()
+        ) {
             edit.putBoolean(PREF_GLOW, glow.toboolean())
             changed = true
         }

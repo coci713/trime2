@@ -9,6 +9,10 @@ import org.luaj.lib.BaseLib;
 import org.luaj.lib.PackageLib;
 import org.luaj.lib.TableLib;
 import org.luaj.lib.StringLib;
+import org.luaj.lib.MathLib;
+import org.luaj.lib.Bit32Lib;
+import org.luaj.lib.Utf8Lib;
+import org.luaj.lib.CoroutineLib;
 import org.luaj.LuaValue;
 import org.luaj.Prototype;
 import java.io.*;
@@ -29,6 +33,8 @@ public final class LuaSourceMerger {
     public static Globals evaluateEditor(String source) { return evaluateSandbox(source,false); }
     private static Globals evaluateSandbox(String source,boolean file) {
         Globals g=new Globals();g.load(new BaseLib());g.load(new PackageLib());g.load(new TableLib());g.load(new StringLib());
+        // 与真实运行时保持一致，避免含 math.* / bit32.* / utf8.* 的样式在合并校验时因缺少库而失败。
+        g.load(new MathLib());g.load(new Bit32Lib());g.load(new Utf8Lib());g.load(new CoroutineLib());
         LoadState.install(g);LuaC.install(g);
         for(String k:new String[]{"io","os","luajava","debug","package","require","dofile","loadfile","load","loadstring","module","print"})g.set(k,LuaValue.NIL);
         if(file)g.load(new ByteArrayInputStream(source.getBytes(StandardCharsets.UTF_8)),"@editor.lua","t",g).call();
@@ -192,6 +198,7 @@ public final class LuaSourceMerger {
     }
     private static final class Document {
         final String text;final List<Token> tokens;final Globals literals;int pos;boolean patchMode;final Set<String> externalRoots=new HashSet<>();
+        final Set<String> locals=new HashSet<>();
         final List<Statement> statements=new ArrayList<>();
         final Map<List<LuaValue>,Node> locations=new LinkedHashMap<>();
         final LinkedHashSet<String> roots=new LinkedHashSet<>(),functions=new LinkedHashSet<>();
@@ -209,6 +216,7 @@ public final class LuaSourceMerger {
         void registerTree(List<LuaValue> p,Node n){locations.put(p,n);if(n.table)for(Map.Entry<LuaValue,Node> e:n.fields.entrySet())registerTree(child(p,e.getKey()),e.getValue());}
         void parse(){while(t().kind!='e'){
             if(take(";"))continue;int start=t().start;
+            if(take("local")){parseLocal();continue;}
             if(take("function")){
                 String root=name();if(HOST_NAMES.contains(root)||!literals.rawget(root).isnil())throw fail("不支持修改内置全局 "+root);if(!is("("))throw fail("不支持成员函数声明");
                 // Named function body is preserved verbatim, never evaluated during scan.
@@ -221,13 +229,53 @@ public final class LuaSourceMerger {
                 consume();need("(");List<LuaValue> p=path();need(",");expr(0);need(")");String r=p.get(0).tojstring();if(!patchMode&&!roots.contains(r))throw fail("元表目标尚未声明");
                 statements.add(new Statement(r,p,start,tokens.get(pos-1).end,null,false));take(";");continue;
             }
+            // 可执行块语句（if/for/while/do）：不参与合并，整体跳过并保留原文。
+            if(is("if")||is("for")||is("while")||is("do")){skipBlock();continue;}
+            if(is("repeat"))throw fail("不支持 repeat 块");
             List<LuaValue> p=path();String r=p.get(0).tojstring();
+            // 顶层函数调用语句（如 panelStyle(symbol)）：可执行语句，不参与合并，整体跳过。
+            if(take("(")){
+                if(!take(")")){do{expr(0);}while(take(","));need(")");}
+                continue;
+            }
             if(HOST_NAMES.contains(r)||!literals.rawget(r).isnil())throw fail("不支持修改内置全局 "+r);
             if(functions.contains(r))throw fail("不支持重写函数");
             if(!patchMode&&p.size()>1&&!roots.contains(r))throw fail("属性根未声明："+r);
             need("=");Node n=expr(0);roots.add(r);register(p,n);
             statements.add(new Statement(r,p,start,n.end,n,false));take(";");
         }}
+        /** 局部声明不参与合并：注册局部符号（供后续表达式引用/调用），值表达式按需扫描。 */
+        void parseLocal(){
+            if(take("function")){
+                String n=name();if(!is("("))throw fail("不支持成员函数声明");skipFunctionBody();locals.add(n);return;
+            }
+            do{locals.add(name());}while(take(","));
+            if(take("=")){do{expr(0);}while(take(","));}
+        }
+        /** 跳过函数体：函数本身是一个块（depth 从 1 起），内部的 if/for/do 正确配对。 */
+        void skipFunctionBody(){
+            int depth=1;
+            while(depth>0){
+                Token q=consume();
+                if(q.kind=='e')throw fail("函数体未闭合");
+                if(q.kind!='n')continue;
+                String s=q.text;
+                if(s.equals("function")||s.equals("if")||s.equals("do")||s.equals("repeat"))depth++;
+                else if(s.equals("end")||s.equals("until"))depth--;
+            }
+        }
+        /** 跳过 if/for/while/do 块：按 if/function/repeat/do 与 end/until 配对，整体不参与合并。 */
+        void skipBlock(){
+            int depth=0;
+            while(true){
+                Token q=consume();
+                if(q.kind=='e')throw fail("块未闭合");
+                if(q.kind!='n')continue;
+                String s=q.text;
+                if(s.equals("if")||s.equals("function")||s.equals("repeat")||s.equals("do"))depth++;
+                else if(s.equals("end")||s.equals("until")){if(--depth<=0)return;}
+            }
+        }
         int precedence(String op){switch(op){case "or":return 1;case "and":return 2;case "<":case ">":case "<=":case ">=":case "~=":case "==":return 3;case "|":return 4;case "~":return 5;case "&":return 6;case "<<":case ">>":return 7;case "..":return 8;case "+":case "-":return 9;case "*":case "/":case "//":case "%":return 10;case "^":return 12;default:return -1;}}
         Node expr(int min){Node n=atom();while(t().kind!='s'&&precedence(t().text)>=min){String op=consume().text;int p=precedence(op);Node rhs=expr(p+(op.equals("^")||op.equals("..")?0:1));Node all=new Node(n.start);all.end=rhs.end;n=all;}return n;}
         Node atom(){int start=t().start;Node n=new Node(start);
@@ -245,9 +293,11 @@ public final class LuaSourceMerger {
                 List<LuaValue> p=path();
                 if(take("(")){
                     String f=p.toString();
-                    if(!(p.size()==2&&p.get(0).tojstring().equals("table")&&p.get(1).tojstring().equals("clone"))&&!(p.size()==1&&p.get(0).tojstring().equals("getmetatable")))throw fail("不支持动态调用 "+f);
-                    expr(0);need(")");
-                }else {String r=p.get(0).tojstring();if(!roots.contains(r)&&!functions.contains(r)&&!externalRoots.contains(r))throw fail("不支持依赖外部环境的值 "+r);}
+                    boolean builtin=(p.size()==2&&p.get(0).tojstring().equals("table")&&p.get(1).tojstring().equals("clone"))||(p.size()==1&&p.get(0).tojstring().equals("getmetatable"));
+                    boolean localFn=p.size()==1&&locals.contains(p.get(0).tojstring());
+                    if(!builtin&&!localFn)throw fail("不支持动态调用 "+f);
+                    if(!take(")")){do{expr(0);}while(take(","));need(")");}
+                }else {String r=p.get(0).tojstring();if(!roots.contains(r)&&!functions.contains(r)&&!externalRoots.contains(r)&&!locals.contains(r))throw fail("不支持依赖外部环境的值 "+r);}
             }else throw fail("不支持的动态表达式");
             n.end=tokens.get(pos-1).end;return n;
         }
@@ -332,13 +382,15 @@ public final class LuaSourceMerger {
     }
     private static String normalize(Document doc,Globals after,Set<String> rewrite,Set<String> added) {
         Writer writer=new Writer();List<Edit> edits=new ArrayList<>();Set<String> done=new HashSet<>();
+        Map<String,Integer> lastPos=new HashMap<>();
+        for(Statement s:doc.statements)lastPos.put(s.root,s.start);
         for(Statement s:doc.statements){
             if(s.function){writer.register(after.rawget(s.root),s.root);continue;}
             if(!rewrite.contains(s.root)){
                 // Register only after the last statement for this root; aliases to
                 // incomplete values would otherwise point to not-yet-created paths.
-                boolean last=true;for(Statement q:doc.statements)if(q.start>s.start&&q.root.equals(s.root)){last=false;break;}
-                if(last)writer.register(after.rawget(s.root),s.root);continue;
+                Integer last=lastPos.get(s.root);
+                if(last!=null&&last==s.start)writer.register(after.rawget(s.root),s.root);continue;
             }
             if(done.add(s.root)){
                 LuaValue v=after.rawget(s.root);
@@ -381,7 +433,7 @@ public final class LuaSourceMerger {
     public static Result merge(String base,String patch,Evaluator evaluator) {
         LuaPatchManager.verifyBase(base,patch);
         Globals empty=evaluator.evaluate("");Document doc=new Document(base,empty);checkPatch(patch,empty,doc);
-        Globals before=evaluator.evaluate(base),after=evaluator.evaluate(base);LuaPatchManager.applyChecked(after,after,base,patch);
+        Globals before=evaluator.evaluate(base),after=evaluator.evaluate(base);LuaPatchManager.apply(after,after,patch);
         checkHost(empty,before);checkHost(empty,after);
         LinkedHashSet<String> roots=new LinkedHashSet<>(doc.roots),added=new LinkedHashSet<>(names(after));added.removeAll(names(empty));added.removeAll(roots);added.removeAll(doc.functions);
         for(String r:added)if(after.rawget(r).isfunction())throw unsupported("新增动态函数 "+r);

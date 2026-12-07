@@ -1,5 +1,6 @@
 package com.osfans.trime;
 
+import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
@@ -49,6 +50,8 @@ public class DefOverlay {
     private TextView mBody;
     private MaxScrollView mScroll;
     private String mLastKey;
+    /** ★ 2026-12-06：上次 applyColors() 应用的配色版本号。主题/配色切换后浮层发灰，靠它检测重取。 */
+    private long mAppliedEpoch = -1;
 
     /**
      * ★ 2026-11-21：带最大高度的 ScrollView。
@@ -89,6 +92,7 @@ public class DefOverlay {
                     hide();
                     return;
                 }
+                applyColors();   // ★ 2026-12-06：配色变了（定时夜间切换）立即重取色
                 refresh();
             } catch (Throwable ignored) {
             }
@@ -110,25 +114,18 @@ public class DefOverlay {
     public void show() {
         if (mPopup != null) {
             // 已建过：按当前释义决定显隐，并恢复轮询
+            applyColors();   // ★ 2026-12-06：若配色已变（定时切换），立即重取色
             refresh();
             mHandler.removeCallbacks(mPoll);
             mHandler.postDelayed(mPoll, POLL_MS);
             return;
         }
 
-        // ★ 2026-11-21：半透明。原来 alpha=0xF2（95%）跟实心没区别，用户反馈"为什么不是半透明"。
-        //   这里降到 0xCC（80% 不透明 / 20% 透出背后内容），既能看到后面的界面，文字仍清晰。
+        // ★ 2026-12-06：颜色先给默认值，真正取色统一放 applyColors()（可随配色切换刷新）。
+        //   原实现在这里一次性快照：定时切夜间配色时浮层不刷新，灰字灰底看不清。
         int bgColor = 0xCCFFFFFF;
         int textColor = 0xFF222222;
         int subColor = 0xFF888888;
-        try {
-            KeyStyle ks = ThemeManager.getStyle().getKeyStyle();
-            if (ks != null) {
-                textColor = ks.getTextColor();
-                bgColor = (ks.getBackgroundColor() & 0x00FFFFFF) | 0xCC000000;
-            }
-        } catch (Throwable ignored) {
-        }
 
         LinearLayout root = new LinearLayout(mService);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -178,10 +175,53 @@ public class DefOverlay {
         mPopup.setBackgroundDrawable(null);  // 背景由 root 自己画，避免系统默认阴影矩形
 
         mLastKey = null;
+        applyColors();   // ★ 2026-12-06：创建时按当前配色取色（此后配色变了靠轮询重取）
         refresh();   // ★ 有释义才显示（内部 setVisible），避免先弹一个空壳再收起
 
         mHandler.removeCallbacks(mPoll);
         mHandler.postDelayed(mPoll, POLL_MS);
+    }
+
+    /**
+     * ★ 2026-12-06：按当前主题配色重设浮层三色（标题/正文/背景）。
+     * 定时切夜间配色时键盘会换样式，但浮层是创建时一次性快照，导致灰字灰底看不清。
+     * 这里在每次轮询比对 {@link ThemeManager#styleEpoch}，变了就重取。标题色不再写死，
+     * 从正文色与背景色按比例派生。
+     */
+    private void applyColors() {
+        if (mPopup == null || mHead == null || mBody == null || mRoot == null) return;
+        long epoch = ThemeManager.styleEpoch;
+        if (epoch == mAppliedEpoch) return;   // 配色没变，不重复设
+        mAppliedEpoch = epoch;
+        try {
+            KeyStyle ks = ThemeManager.getStyle().getKeyStyle();
+            int textColor = 0xFF222222;
+            int bgColor = 0xCCFFFFFF;
+            if (ks != null) {
+                textColor = ks.getTextColor();
+                bgColor = (ks.getBackgroundColor() & 0x00FFFFFF) | 0xCC000000;
+            }
+            int subColor = blend(textColor, bgColor, 0.30f);   // 标题从正文+背景派生，不再固定灰
+            mBody.setTextColor(textColor);
+            mHead.setTextColor(subColor);
+            GradientDrawable bg = (GradientDrawable) mRoot.getBackground();
+            if (bg == null) {
+                bg = new GradientDrawable();
+                bg.setCornerRadius(dp(10));
+                mRoot.setBackground(bg);
+            }
+            bg.setColor(bgColor);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 按比例把 fg 混到 bg 上（0=全 bg，1=全 fg），得到中间色。 */
+    private int blend(int fg, int bg, float f) {
+        int a = (int) (0xff * f + 0.5f);
+        int r = (Color.red(fg) * a + Color.red(bg) * (255 - a)) / 255;
+        int g = (Color.green(fg) * a + Color.green(bg) * (255 - a)) / 255;
+        int b = (Color.blue(fg) * a + Color.blue(bg) * (255 - a)) / 255;
+        return Color.rgb(r, g, b);
     }
 
     /** 浮层高度上限：1/3 屏高。超过这个高度就固定住、内容在框内上下滑。 */

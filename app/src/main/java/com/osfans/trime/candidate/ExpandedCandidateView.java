@@ -13,6 +13,7 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
+import android.graphics.PorterDuffXfermode;
 import android.graphics.drawable.BitmapDrawable;
 import android.text.Spannable;
 import android.text.SpannableString;
@@ -59,6 +60,10 @@ public class ExpandedCandidateView extends LinearLayout {
     private RecyclerView mListView;
     private FlexboxCandidateAdapter mAdapter;
     private KeyView mChar;
+    /** ★ 2026-12-05：右侧按钮栏（原来是构造函数里的局部变量，按权重布局需要提到字段）。 */
+    private LinearLayout mButtonBar;
+    /** ★ 2026-12-05：右侧按钮栏的「退格」键（方案 A：夹在翻页 ▼ 与 全/单 之间）。 */
+    private KeyView mBackspace;
 
     public ExpandedCandidateView(@NonNull Context context) {
         super(context);
@@ -111,7 +116,7 @@ public class ExpandedCandidateView extends LinearLayout {
         mButtons.setClipChildren(false);
         mButtons.setClipToPadding(false);
 
-        LinearLayout mButtonBar = new LinearLayout(getContext());
+        mButtonBar = new LinearLayout(getContext());
         mButtonBar.setOrientation(VERTICAL);
         mButtonBar.setClipChildren(false);
         mButtonBar.setClipToPadding(false);
@@ -231,6 +236,17 @@ public class ExpandedCandidateView extends LinearLayout {
                 pageDown();
             }
         });
+        // ★ 2026-12-05 本地定制：「退格」键（方案 A 的位置 = 翻页 ▼ 与 全/单 之间）。
+        //   用 (Context, Key, KeyStyle) 构造而不是裸 OnClickListener：
+        //   ① Key 带 BackSpace 预设（repeatable = true）⇒ 长按能连续删；
+        //   ② KeyStyle 取 tool_bar.key（透明底），跟三个箭头、全/单 同一观感，
+        //      不会像 keys 里直接写 "BackSpace" 那样套一层键帽底色。
+        mBackspace = new KeyView(getContext(), new Key(new Event("BackSpace")),
+                mCandidateStyle.getBoolean("glass_panel_styles", false) ? mCandidateStyle.getKeyStyle("tool_bar").getKeyStyle("key", mKeyStyle) : mKeyStyle);
+        CharSequence bsIcon = buildBackspaceIcon();
+        if (bsIcon != null) mBackspace.setTextSpan(bsIcon);
+        mBackspace.setContentDescription("退格");
+
         mChar = new KeyView(getContext(), mCandidateStyle.getBoolean("glass_panel_styles", false) ? mCandidateStyle.getKeyStyle("tool_bar").getKeyStyle("key", mKeyStyle) : mKeyStyle);
         // ★ 2026-10-11 本地定制：原为纯文本 "全/单"（两字同大、折成两行）。
         //   用户要求仿工具栏「中/En」：**当前项字大、非当前项字小**。
@@ -251,28 +267,71 @@ public class ExpandedCandidateView extends LinearLayout {
                 String k = keys.get(i + 1).tojstring();
                 switch (k) {
                     case "hide":
-                        mButtonBar.addView(mHide, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, 1));
+                        addBarButton(mHide, barWeight(k));
                         break;
                     case "page_up":
-                        mButtonBar.addView(mPrev, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, 1));
+                        addBarButton(mPrev, barWeight(k));
                         break;
                     case "page_down":
-                        mButtonBar.addView(mNext, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, 1));
+                        addBarButton(mNext, barWeight(k));
+                        break;
+                    // ★ 2026-12-05：退格键。写 "backspace"（推荐）或旧的 "BackSpace" 都走这里，
+                    //   统一用透明键样式 + ⌫ 图标，不会套出键帽底色。
+                    case "backspace":
+                    case "BackSpace":
+                        addBarButton(mBackspace, barWeight(k));
                         break;
                     case "char_filter":
-                        mButtonBar.addView(mChar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, 1));
+                        addBarButton(mChar, barWeight(k));
                         break;
                     default:
                         KeyView key = new KeyView(getContext(), new Key(new Event(k)), mCandidateStyle.getBoolean("glass_panel_styles", false) ? mCandidateStyle.getKeyStyle("tool_bar").getKeyStyle("key", mKeyStyle) : mKeyStyle);
-                        mButtonBar.addView(key, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, 1));
+                        addBarButton(key, barWeight(k));
                 }
             }
         } else {
-            mButtonBar.addView(mHide, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, 1));
-            mButtonBar.addView(mPrev, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, 1));
-            mButtonBar.addView(mNext, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, 1));
-            mButtonBar.addView(mChar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, 1));
+            addBarButton(mHide, 1f);
+            addBarButton(mPrev, barWeight("page_up"));
+            addBarButton(mNext, barWeight("page_down"));
+            // ★ 2026-12-05：兜底顺序改成「收起 / ▲ / ▼ / ⌫ / 全单」——
+            //   纯色 23 套配色里 18 套没配 tool_bar.keys，全靠这条兜底，这样它们也自动有删除键。
+            addBarButton(mBackspace, barWeight("backspace"));
+            addBarButton(mChar, 1f);
         }
+    }
+
+    /**
+     * ★ 2026-12-05：右侧按钮栏每个按钮的权重。
+     *
+     * <p>翻页键（▲/▼）多占一点空间，退格键小一点 —— 退格键排在下翻页之后，
+     * 自己的格子变小 + 上面两个变大 ⇒ 视觉上自然往下沉，比等分好看。
+     * 全/单 和收起保持 1。
+     */
+    private static float barWeight(String token) {
+        switch (token) {
+            case "page_up":
+            case "page_down":
+                return 1.35f;
+            case "backspace":
+            case "BackSpace":
+                return 0.75f;
+            default:
+                return 1f;
+        }
+    }
+
+    /**
+     * 按权重把按钮加进右侧栏。
+     *
+     * <p>以前一律 {@code (MATCH_PARENT, MATCH_PARENT, 1)} 等分。但 LinearLayout 里
+     * 「主轴 MATCH_PARENT + weight」分配的是**剩余**空间（这里是 0），权重形同虚设；
+     * 要给按钮不同的相对大小，主轴必须是 0、由 weight 决定。
+     */
+    private void addBarButton(View v, float weight) {
+        LinearLayout.LayoutParams lp = mButtonBar.getOrientation() == LinearLayout.VERTICAL
+                ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, weight)
+                : new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, weight);
+        mButtonBar.addView(v, lp);
     }
 
     public boolean pageDown() {
@@ -340,6 +399,64 @@ public class ExpandedCandidateView extends LinearLayout {
         BitmapDrawable drawable = new BitmapDrawable(getResources(), bmp);
         drawable.setBounds(0, 0, w + 1, h + 1);
         SpannableString span = new SpannableString(up ? "mdi_menu_up" : "mdi_menu_down");
+        span.setSpan(new ImageSpan(drawable, DynamicDrawableSpan.ALIGN_CENTER),
+                0, span.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return span;
+    }
+
+    /**
+     * ★ 2026-12-05 本地定制：右侧按钮栏「退格」键的 ⌫ 图标（**实心**，跟 ▲▼ 同一套观感）。
+     *
+     * <p>跟翻页三角同一套思路：**自己画，不用字体字形**。U+232B(⌫) 的墨迹高度只有约 0.6em，
+     * 实际大小还会被 candidate.key.text_size 的字体度量间接决定，放在这一列里会跟三角对不齐。
+     *
+     * <p>画法：实心五边形 + `PorterDuff.CLEAR` 把中间的 × **挖空**（不是描边画出来），
+     * 这样键帽底色会从 × 里透出来，跟实心三角是同一套语言；用背景色硬画的话，
+     * 碰到透明/毛玻璃键帽就会露出一块不匹配的色块。
+     *
+     * <p>尺寸比三角大一号（1.0 vs 0.72）：⌫ 是 1.55:1 的窄形状，三角是 2:1 的扁形状，
+     * 同样高度下 ⌫ 看起来明显更小，所以要按光学重量补一点。
+     */
+    private CharSequence buildBackspaceIcon() {
+        float base = mKeyStyle.getTextSize();
+        int h = Math.max(1, ThemeManager.dp2px(base * 1.0f));
+        int w = Math.max(1, Math.round(h * 1.55f));
+        Bitmap bmp = Bitmap.createBitmap(w + 2, h + 2, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bmp);
+        int color = mKeyStyle.getTextColor();
+        if (color == 0) color = 0xFF000000;
+
+        // 内缩 1px：抗锯齿会让边缘向外溢，不缩会正好压在位图边界上被裁掉
+        float o = 1f;
+        float left = o, right = o + w, top = o, bottom = o + h, midY = o + h / 2f;
+        float notch = w * 0.30f;   // 左尖角 → 矩形左边
+
+        Path path = new Path();
+        path.moveTo(left, midY);
+        path.lineTo(left + notch, top);
+        path.lineTo(right, top);
+        path.lineTo(right, bottom);
+        path.lineTo(left + notch, bottom);
+        path.close();
+
+        Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        fill.setStyle(Paint.Style.FILL);
+        fill.setColor(color);
+        canvas.drawPath(path, fill);
+
+        Paint cut = new Paint(Paint.ANTI_ALIAS_FLAG);
+        cut.setStyle(Paint.Style.STROKE);
+        cut.setStrokeWidth(Math.max(1f, h * 0.13f));
+        cut.setStrokeCap(Paint.Cap.ROUND);
+        cut.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.CLEAR));
+        float cx = (left + notch + right) / 2f;
+        float r = h * 0.19f;
+        canvas.drawLine(cx - r, midY - r, cx + r, midY + r, cut);
+        canvas.drawLine(cx + r, midY - r, cx - r, midY + r, cut);
+
+        BitmapDrawable drawable = new BitmapDrawable(getResources(), bmp);
+        drawable.setBounds(0, 0, w + 2, h + 2);
+        SpannableString span = new SpannableString("mdi_backspace");
         span.setSpan(new ImageSpan(drawable, DynamicDrawableSpan.ALIGN_CENTER),
                 0, span.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
         return span;

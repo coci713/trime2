@@ -41,8 +41,16 @@ final class PaletteEditSession {
         Globals g=factory.create();baseChunk.load(g,source,"editor").call();return g;
     }
     private void apply(Globals g,String source,String patch)throws IOException {
-        LuaPatchManager.verifyBase(source,patch);
-        if(!patch.trim().isEmpty())patchChunk.load(g,patch,"@editor.custom.lua").call(g);
+        // 样式编辑器预览/编辑：base 随版本更新后旧补丁指纹会失效，这里自动重绑到当前 base
+        // （补丁正文是 rawset 绝对覆盖，与 base 具体值无关），避免「无法生成预览」。
+        String resolved=LuaPatchManager.resolve(source,patch);
+        if(resolved.trim().isEmpty())return;
+        try{
+            patchChunk.load(g,resolved,"@editor.custom.lua").call(g);
+        }catch(RuntimeException e){
+            // 重绑后仍失败（补丁引用了已删除的表）：跳过补丁，保留 base 预览而不是整页失败。
+            android.util.Log.w("PaletteEditSession","补丁应用失败，已跳过: "+e.getMessage());
+        }
     }
     Globals evaluate(String source,String patch)throws IOException {
         Globals g=base(source);apply(g,source,patch);return g;
