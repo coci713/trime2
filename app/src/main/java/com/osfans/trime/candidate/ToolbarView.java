@@ -14,6 +14,7 @@ import android.graphics.PorterDuff;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Handler;
+import android.os.SystemClock;
 import android.os.Looper;
 import android.text.TextUtils;
 import android.util.TypedValue;
@@ -116,6 +117,12 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
     private android.net.Uri mClipUri;
     private String mClipMime;
     private boolean mClipShowing;
+    /** ★ 2026-12-10：用户点 ✕ 主动关掉的内容；同源内容短时间内再弹时跳过，避免「删不掉」。 */
+    private String mDismissedContent;
+    private long mDismissedAt;
+    private static final long CLIP_DISMISS_SUPPRESS_MS = 60000L;
+    /** ★ 2026-12-10：录音遮罩是否生效（setContentHidden）。生效时药丸强制不显示。 */
+    private boolean mContentHidden;
     private final Handler mClipHandler = new Handler(Looper.getMainLooper());
     private final Runnable mClipTimeout = new Runnable() {
         @Override
@@ -608,6 +615,10 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         dismiss.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
+                // ★ 2026-12-10：记住用户主动关掉的内容，
+                //   同步服务短时间内用同一条 setPrimaryClip 反复弹时直接跳过（修「删不掉」）。
+                mDismissedContent = mClipContent;
+                mDismissedAt = SystemClock.uptimeMillis();
                 dismissClipboardSuggestion();
             }
         });
@@ -897,7 +908,7 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         if (mDictHintBar == null || mListView == null) return;
         boolean showCode = mCodeShowing;
         boolean showDict = !showCode && mDictHintShowing;
-        boolean showClip = !showCode && !showDict && mClipShowing;
+        boolean showClip = !showCode && !showDict && mClipShowing && !mContentHidden;
 
         if (mCodeBar != null) mCodeBar.setVisibility(showCode ? VISIBLE : GONE);
         if (mDictHintBar != null) mDictHintBar.setVisibility(showDict ? VISIBLE : GONE);
@@ -918,6 +929,14 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
             return;
         }
         String full = text.toString();
+        // ★ 2026-12-10：用户点 ✕ 主动关掉的同一条内容，不再自动弹出（修「删不掉」）。
+        //   同步服务 setPrimaryClip → onPrimaryClipChanged 会把同一条反复弹药丸，
+        //   点 ✕ 跟不上它弹的速度，看起来就是关不掉。记住被关掉的内容，同源跳过。
+        //   ⚠️ 只比对「内容相同」不算：用户重新复制同一段文字是要弹的 ⇒ 用带超时的抑制窗。
+        if (full.equals(mDismissedContent)
+                && SystemClock.uptimeMillis() - mDismissedAt < CLIP_DISMISS_SUPPRESS_MS) return;
+        // ★ 2026-12-10：录音遮罩期间不弹药丸（会从波形旁边冒出来，见 applyClipState）。
+        if (mContentHidden) return;
         String preview = clipPreview(full);
         if (preview.isEmpty()) {
             dismissClipboardSuggestion();
@@ -1008,7 +1027,8 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         //   一旦走到 applyClipState()（显示/收起剪贴板建议）就把候选栏强行改回 VISIBLE，
         //   和词组提示条抢同一格 ⇒ 提示条被压成 0 宽/看不见。现在两者都算「中间格被占用」。
         mListView.setVisibility((mClipShowing || mDictHintShowing) ? GONE : VISIBLE);
-        mClipBar.setVisibility(mClipShowing ? VISIBLE : GONE);
+        // ★ 2026-12-10：录音遮罩期间药丸强制隐藏，绝不从波形旁边冒出来。
+        mClipBar.setVisibility((mClipShowing && !mContentHidden) ? VISIBLE : GONE);
         // ★ 2026-12-07：每次显示前把药丸上限重置成「按屏幕宽算出的安全值」。
         //   防止上一次因布局时序异常被压扁后，那个过小的 maxWidth 残留下来（见 layout 监听里的说明）。
         if (mClipShowing) {
@@ -1315,6 +1335,9 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
      */
     public void setContentHidden(boolean hidden) {
         if (mRoot == null) return;
+        // ★ 2026-12-10：记录遮罩状态，applyClipState() 据此强制药丸隐藏，
+        //   防止录音期间剪贴板变化把它从波形旁边弹出来。
+        mContentHidden = hidden;
         if (hidden) {
             if (!mHiddenChildren.isEmpty()) return;
             for (int i = 0; i < mRoot.getChildCount(); i++) {

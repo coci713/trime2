@@ -508,7 +508,8 @@ public class SwitchBoard {
         cell.setPadding(dp(2), dp(BOX_TOP_DP), dp(2), 0);
         cell.setOnClickListener(v -> {
             pick.pick();
-            if (icon == null) fillRows(); // 功能格点了就走（不需要原地刷新）
+            // ★ 2026-12-12：开关/单手格点了已经 dismiss（关板），别再对已移除的视图刷新
+            if (icon == null && isAttached()) fillRows();
         });
 
         // ---- 48dp 方墩：背景直接用**主题的按键背景** ----
@@ -674,24 +675,31 @@ public class SwitchBoard {
             boolean nv = !Rime.getRimeOption(name);
             Rime.setRimeOption(name, nv);
             // ★ 2026-11-21：释义开关联动浮层。zidian「字典 ⇄ 释义」打开（释义）→ 弹释义浮层；
-            //   关回字典 → 收浮层。顺带收起开关板，免得面板挡着浮层。
+            //   关回字典 → 收浮层。
             if (isDefSwitch(name, sw)) {
                 // ★ 释义模式下候选栏不再画 comment（全部走浮层）——先同步标记，
                 //   再弹/收浮层，保证候选栏下一次重 bind 就用新规则。
                 Config.setZidianMode(nv);
                 mService.setDefOverlay(nv);
-                dismiss();
             }
-            return;
+        } else {
+            if (opts.isEmpty()) {
+                dismiss();
+                return;
+            }
+            int cur = 0;
+            for (int i = 0; i < opts.size(); i++) {
+                if (Rime.getRimeOption(opts.get(i))) { cur = i; break; }
+            }
+            int next = (cur + 1) % opts.size();
+            for (String o : opts) Rime.setRimeOption(o, false);
+            Rime.setRimeOption(opts.get(next), true);
         }
-        if (opts.isEmpty()) return;
-        int cur = 0;
-        for (int i = 0; i < opts.size(); i++) {
-            if (Rime.getRimeOption(opts.get(i))) { cur = i; break; }
-        }
-        int next = (cur + 1) % opts.size();
-        for (String o : opts) Rime.setRimeOption(o, false);
-        Rime.setRimeOption(opts.get(next), true);
+        // ★★ 2026-12-12 用户要求：所有开关项（简繁/直译/注音/拆分/UTF-8…）点一次就关闭菜单，
+        //   跟「字典释义」一致 —— 原来只有 zidian 和单手格 dismiss，其余点完面板留着，
+        //   用户得再手动关一次才能打字。切换本身已生效（Rime.setRimeOption 同步），
+        //   这里统一收板，关板后键盘恢复、直接接着打字。
+        dismiss();
     }
 
     /** 是否是「释义」开关：option 名为 zidian，或它的两态里出现「释义」。 */

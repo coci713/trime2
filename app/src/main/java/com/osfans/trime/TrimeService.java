@@ -3824,6 +3824,17 @@ public class TrimeService extends InputMethodService {
         deleteSyncedFile(name);
     }
 
+    /** ★★ 2026-12-10：一次清空文字剪贴板历史（内存 + 加密库只写一次）。
+     *  面板「清空」按钮原本在 Lua 里逐条 removeClipboard(i)，每条都触发一次
+     *  {@link ClipboardStore#save}（整库 DELETE + 逐条加密 INSERT），n 条 = n 次事务
+     *  + O(n²) 次加密，全在主线程 ⇒ 条目一多就卡。这里一次 clear + 一次 save。 */
+    public void clearClipboardText() {
+        if (mClipboard != null && !mClipboard.isEmpty()) {
+            mClipboard.clear();
+            ClipboardStore.get(this).save(ClipboardStore.KIND_TEXT, mClipboard);
+        }
+    }
+
     /** ★★ 2026-10-31：只清空图片剪贴板历史（内存列表 + 磁盘文件），文字不动。
      *  剪贴板面板「清空」按钮点击走这条 —— 用户能单独清掉图片而不动文字。 */
     public void clearClipboardImages() {

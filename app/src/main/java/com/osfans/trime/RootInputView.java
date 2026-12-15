@@ -74,6 +74,12 @@ public class RootInputView extends FrameLayout {
     private boolean mPanelInCenter = false;
     /** ★ 2026-12-06：正在跑的键盘 clip 动画（切换方向时先 cancel，避免 onAnimationEnd 互相打架）。 */
     private android.animation.ValueAnimator mKbAnim;
+    /** ★ 2026-12-08：计算器「悬浮显示屏」的 tag，由主题脚本 {@code scripts/calc_open.lua} 设置。
+     *  <p>它是 {@code mCenterLayout} 里的**常驻悬浮层**（不是面板，靠负 translationY 浮在键盘上方），
+     *  由 calc_key.lua 按键时 setText、退出时主动 removeView。
+     *  <p>⚠️ {@link #removeStrayCustomViews()} 的 mCenterLayout 清扫必须放行它，否则计算器
+     *  一打开显示屏就被当成「残留面板」删掉 ⇒ 用户看到的「计算器看不到输出」。 */
+    private static final String TAG_CALC_DISPLAY = "calc_disp_float";
     /** ★ 2026-12-06：关闭动画进行中、尚未从视图树摘掉的面板（动画结束或下次 showCustomView 时摘）。 */
     private View mClosingPanel;
     private ExpandedCandidateView mExpandedCandidateView;
@@ -955,12 +961,14 @@ public class RootInputView extends FrameLayout {
         }
         // ★ 2026-12-06：面板改挂 mCenterLayout（键盘之下）后，这里一并扫，防残留空壳。
         //   白名单 = 常驻容器/内置面板/当前及待关闭的面板，其余一律视为残留面板。
+        //   ★ 2026-12-08：再加上计算器悬浮显示屏 —— 它是常驻悬浮层不是面板，扫掉就没输出了。
         if (mCenterLayout != null) {
             for (int i = mCenterLayout.getChildCount() - 1; i >= 0; i--) {
                 View c = mCenterLayout.getChildAt(i);
                 if (c == mInputViewRoot || c == mExpandedCandidateView || c == mSymbolsKeyboardView
                         || c == mClipboardKeyboardView || c == mCustomView || c == mClosingPanel)
                     continue;
+                if (isCalcDisplay(c)) continue;
                 mCenterLayout.removeViewAt(i);
                 removed++;
             }
@@ -972,6 +980,18 @@ public class RootInputView extends FrameLayout {
                         + " mCustomView=" + (mCustomView == null ? "null" : mCustomView.getClass().getSimpleName()));
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    /** ★ 2026-12-08：判断某个子 View 是不是计算器悬浮显示屏（tag = {@link #TAG_CALC_DISPLAY}）。 */
+    private static boolean isCalcDisplay(View v) {
+        if (v == null) return false;
+        try {
+            Object tag = v.getTag();
+            return tag instanceof CharSequence
+                    && TAG_CALC_DISPLAY.contentEquals((CharSequence) tag);
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 

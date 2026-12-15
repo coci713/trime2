@@ -76,6 +76,10 @@ public class LiquidGlassFrameLayout extends FrameLayout {
     private float radius, refraction, tint = .12f;
     private float bevel, thickness, ior = 1.46f, highlight = .30f, innerShadow = .15f;
     private float cornerPower = 3.5f, pressDepth = .25f, softness = .65f;
+    // ★ 2026-12-14：磨砂颗粒强度（0~0.15）。磨砂玻璃的质感来自表面微颗粒的漫散射，
+    //   原来只有「降采样模糊」这一层，表面完全光滑 ⇒ 看起来像塑料/亚克力。
+    //   默认 0.04 走「细腻磨砂」；主题可用 glass_grain 单独调（0 = 关闭，退回原效果）。
+    private float grain = .04f;
     private float restInsetDp = 2.5f;
     private float wavePhase = 1f;
     private float pressure, touchX = .5f, touchY = .5f;
@@ -121,6 +125,8 @@ public class LiquidGlassFrameLayout extends FrameLayout {
         cornerPower = clamp(style.getFloat("glass_corner_power", 3.5f), 2, 6);
         pressDepth = clamp(style.getFloat("glass_press_depth", .25f), 0, .8f);
         softness = clamp(style.getFloat("glass_softness", .65f), 0, 1);
+        // ★ 磨砂颗粒：磨砂玻璃表面微颗粒的强度，0 = 关闭（旧观感）。
+        grain = clamp(style.getFloat("glass_grain", .04f), 0, .15f);
         // 静止玻璃的内缩距离；与布局 margins 分开，便于控制键间距。
         restInsetDp = clamp(style.getFloat("glass_rest_inset", 2.5f), 0, 6);
         panelEffect = style.get("glass_panel_effect").optboolean(true);
@@ -348,6 +354,7 @@ public class LiquidGlassFrameLayout extends FrameLayout {
             float power = clamp(style.getFloat("glass_corner_power", 3.5f), 2, 6);
             float pressDepth = clamp(style.getFloat("glass_press_depth", .25f), 0, .8f);
             float softness = clamp(style.getFloat("glass_softness", .65f), 0, 1);
+            float grain = clamp(style.getFloat("glass_grain", .04f), 0, .15f);
             // 透镜坐标即 host 坐标：纹理 1:1 映射，恒等矩阵即可。
             Matrix inverse = new Matrix();
             float tx = touchXRatio * host.getWidth();
@@ -355,11 +362,11 @@ public class LiquidGlassFrameLayout extends FrameLayout {
             if (Build.VERSION.SDK_INT >= 33 && canvas.isHardwareAccelerated()) {
                 GlassRenderer r = new GlassRenderer();
                 r.draw(canvas, bg, inverse, shape, radius, refraction, tint, pressure, 0f,
-                        tx, ty, bevel, thickness, ior, highlight, shadow, power, pressDepth, softness);
+                        tx, ty, bevel, thickness, ior, highlight, shadow, power, pressDepth, softness, grain);
             } else {
                 CompatGlassRenderer r = new CompatGlassRenderer();
                 r.draw(canvas, bg, inverse, shape, radius, refraction, tint, pressure,
-                        tx, ty, bevel, thickness, ior, highlight, shadow, pressDepth, softness);
+                        tx, ty, bevel, thickness, ior, highlight, shadow, pressDepth, softness, grain);
             }
             return true;
         } catch (Throwable t) {
@@ -407,8 +414,16 @@ public class LiquidGlassFrameLayout extends FrameLayout {
         int factor = Math.max(2, Math.round(4 * dp));
         Bitmap small = Bitmap.createScaledBitmap(bitmap, Math.max(1, bw / factor),
                 Math.max(1, bh / factor), true);
-        // 兼容渲染器直接采样小纹理，无需再分配全尺寸柔化图。
-        Bitmap soft = Build.VERSION.SDK_INT < 33 ? small : Bitmap.createScaledBitmap(small, bw, bh, true);
+        // ★ 2026-12-14：两级降采样（1/14 → 1/28）再放大，比单级更接近高斯模糊，
+        //   去掉原来「缩小再放大」的块状感；兼容渲染器仍直接采样 small，避免过度模糊。
+        Bitmap soft;
+        if (Build.VERSION.SDK_INT < 33) {
+            soft = small;
+        } else {
+            Bitmap softer = Bitmap.createScaledBitmap(small,
+                    Math.max(1, small.getWidth() / 2), Math.max(1, small.getHeight() / 2), true);
+            soft = Bitmap.createScaledBitmap(softer, bw, bh, true);
+        }
         // 不回收旧帧：RenderThread 可能仍持有旧纹理，交由 GC 安全释放。
         return new Backdrop(source, bitmap, soft, w, h, dynamic,
                 dynamic ? animated.getGlassFrameVersion() : 0, now);
@@ -471,12 +486,12 @@ public class LiquidGlassFrameLayout extends FrameLayout {
                 if (renderer == null) renderer = new GlassRenderer();
                 renderer.draw(canvas, background, inverse, shape, r, refraction,
                         faceTint, pressure, wavePhase, touchX * w, touchY * h,
-                        bevel, thickness, ior, highlight, innerShadow, cornerPower, pressDepth, softness);
+                        bevel, thickness, ior, highlight, innerShadow, cornerPower, pressDepth, softness, grain);
             } else {
                 if (compatRenderer == null) compatRenderer = new CompatGlassRenderer();
                 compatRenderer.draw(canvas, background, inverse, shape, r, refraction,
                         faceTint, pressure, touchX * w, touchY * h, bevel, thickness,
-                        ior, highlight, innerShadow, pressDepth, softness);
+                        ior, highlight, innerShadow, pressDepth, softness, grain);
             }
         } catch (RuntimeException e) {
             shaderFailed = true;
@@ -499,7 +514,7 @@ public class LiquidGlassFrameLayout extends FrameLayout {
         private final Matrix panelToPreview = new Matrix();
         private final Path panelClip = new Path();
         private final float radius, bend, tint, bevel, thickness, ior;
-        private final float highlight, shadow, power, softness;
+        private final float highlight, shadow, power, softness, grain;
         private GlassRenderer previewRenderer;
         private CompatGlassRenderer compatPreview;
         private boolean failed;
@@ -518,6 +533,7 @@ public class LiquidGlassFrameLayout extends FrameLayout {
             shadow = clamp(style.getFloat("glass_inner_shadow", .045f), 0, 1);
             power = clamp(style.getFloat("glass_corner_power", 3.5f), 2, 6);
             softness = clamp(style.getFloat("glass_softness", .10f), 0, 1);
+            grain = clamp(style.getFloat("glass_grain", .04f), 0, .15f);
         }
 
         @Override protected void onDraw(Canvas canvas) {
@@ -590,12 +606,12 @@ public class LiquidGlassFrameLayout extends FrameLayout {
                     if (previewRenderer == null) previewRenderer = new GlassRenderer();
                     previewRenderer.draw(canvas, background, panelToPreview, lens, r, bend, tint,
                             0f, 1f, lens.centerX(), lens.centerY(), bevel, thickness,
-                            ior, highlight, shadow, power, 0f, softness);
+                            ior, highlight, shadow, power, 0f, softness, grain);
                 } else {
                     if (compatPreview == null) compatPreview = new CompatGlassRenderer();
                     compatPreview.draw(canvas, background, panelToPreview, lens, r, bend, tint,
                             0f, lens.centerX(), lens.centerY(), bevel, thickness,
-                            ior, highlight, shadow, 0f, softness);
+                            ior, highlight, shadow, 0f, softness, grain);
                 }
             } finally {
                 canvas.restoreToCount(saved);
@@ -649,6 +665,31 @@ public class LiquidGlassFrameLayout extends FrameLayout {
         private final LinearGradient shade = new LinearGradient(0, 0, 1, 1,
                 new int[]{0x00000000, 0x00000000, 0xA0000000},
                 new float[]{0f, .45f, 1f}, Shader.TileMode.CLAMP);
+        // ★ 2026-12-14：磨砂颗粒纹理（透明底 + 随机黑白细点，平铺）。
+        //   只叠极低 alpha 的颗粒，不整体染色，避免暗色主题发灰。
+        private static Bitmap noiseBitmap;
+        private static BitmapShader noiseShader;
+
+        private static BitmapShader noiseShader() {
+            if (noiseShader == null) {
+                final int n = 96;
+                int[] px = new int[n * n];
+                java.util.Random rnd = new java.util.Random(0x5EED5EEDL);
+                for (int i = 0; i < px.length; i++) {
+                    int v = rnd.nextBoolean() ? 255 : 0;
+                    int a = rnd.nextInt(72);   // 0~71，颗粒本身很轻，强度由 grain 再乘
+                    px[i] = Color.argb(a, v, v, v);
+                }
+                noiseBitmap = Bitmap.createBitmap(px, n, n, Bitmap.Config.ARGB_8888);
+                noiseShader = new BitmapShader(noiseBitmap,
+                        Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
+                // 1px 颗粒在高密度屏上几乎看不见，放大到约 2px 更接近磨砂表面。
+                Matrix m = new Matrix();
+                m.setScale(2f, 2f);
+                noiseShader.setLocalMatrix(m);
+            }
+            return noiseShader;
+        }
 
         private void mapTexture(BitmapShader shader, Bitmap bitmap, Backdrop bg,
                                 Matrix panelToLocal, float zoom, float cx, float cy,
@@ -664,7 +705,7 @@ public class LiquidGlassFrameLayout extends FrameLayout {
         void draw(Canvas canvas, Backdrop bg, Matrix panelToLocal, RectF rect, float radius,
                   float bend, float tint, float pressure, float touchX, float touchY,
                   float bevel, float thickness, float ior, float highlight,
-                  float shadow, float pressDepth, float softness) {
+                  float shadow, float pressDepth, float softness, float grain) {
             float size = Math.min(rect.width(), rect.height());
             if (size <= 0f) return;
             float p = clamp(pressure, 0f, 1f);
@@ -720,6 +761,13 @@ public class LiquidGlassFrameLayout extends FrameLayout {
                     canvas.drawRoundRect(rim, rr, rr, paint);
                 }
             }
+            // ★ 磨砂颗粒：叠在光泽之上、文字之下；亮面（高光越强）颗粒越清楚。
+            if (grain > .001f) {
+                paint.setShader(noiseShader());
+                paint.setStyle(Paint.Style.FILL);
+                paint.setAlpha(Math.round(255 * grain * (0.55f + 0.45f * highlight)));
+                canvas.drawRoundRect(rect, radius, radius, paint);
+            }
             paint.setShader(null); paint.setAlpha(255); paint.setStyle(Paint.Style.FILL);
         }
     }
@@ -736,6 +784,13 @@ public class LiquidGlassFrameLayout extends FrameLayout {
                 "uniform float2 touch;\n" +
                 "uniform float4 optics;\n" +
                 "uniform float4 material;\n" +
+                "uniform float grain;\n" +
+                "// 磨砂颗粒噪声：按像素稳定的哈希，避免逐帧闪烁。\n" +
+                "float hash21(float2 p) {\n" +
+                "  p = fract(p * float2(443.897, 441.423));\n" +
+                "  p += dot(p, p + 19.19);\n" +
+                "  return fract(p.x * p.y);\n" +
+                "}\n" +
                 "// 连续曲率圆角：p 范数近似超椭圆角，直边保持平直。\n" +
                 "float sdf(float2 p) {\n" +
                 "  float2 q = abs(p - (bounds.xy + bounds.zw)*0.5) - (bounds.zw-bounds.xy)*0.5 + radius;\n" +
@@ -803,7 +858,11 @@ public class LiquidGlassFrameLayout extends FrameLayout {
                 "  half alpha = half(clamp(base.a+tint*(1.0-base.a),0.0,1.0));\n" +
                 "  half3 rgb = base.rgb*half(1.0-shade);\n" +
                 "  rgb = mix(rgb,half3(alpha),half(clamp(tint+glint,0.0,0.85)));\n" +
-                "  return half4(clamp(rgb,half3(0.0),half3(alpha)),alpha)*half(coverage);\n" +
+                "  // 磨砂颗粒：表面微颗粒的漫散射；越靠近高光/边缘越清楚，中心收敛。\n" +
+                "  float gn = hash21(floor(p)) - 0.5;\n" +
+                "  rgb += half3(gn * grain * (0.55 + 0.45*rim));\n" +
+                "  rgb = clamp(rgb,half3(0.0),half3(alpha));\n" +
+                "  return half4(rgb,alpha)*half(coverage);\n" +
                 "}\n";
         private final RuntimeShader shader = new RuntimeShader(AGSL);
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
@@ -815,7 +874,7 @@ public class LiquidGlassFrameLayout extends FrameLayout {
         void draw(Canvas canvas, Backdrop background, Matrix matrix, RectF rect, float radius,
                   float bend, float tint, float pressure, float phase, float x, float y,
                   float bevel, float thickness, float ior, float highlight,
-                  float shadow, float power, float pressDepth, float softness) {
+                  float shadow, float power, float pressDepth, float softness, float grain) {
             Bitmap bitmap = background.bitmap;
             if (bitmap != lastBitmap || !matrix.equals(lastMatrix)) {
                 if (bitmap != lastBitmap) {
@@ -844,6 +903,7 @@ public class LiquidGlassFrameLayout extends FrameLayout {
             shader.setFloatUniform("touch", x, y);
             shader.setFloatUniform("optics", bevel, thickness, ior, highlight);
             shader.setFloatUniform("material", shadow, power, pressDepth, softness);
+            shader.setFloatUniform("grain", grain);
             paint.setShader(shader);
             // 轮廓由着色器覆盖率决定，不再叠加标准圆角裁剪。
             canvas.drawRect(rect.left - 1, rect.top - 1, rect.right + 1, rect.bottom + 1, paint);
