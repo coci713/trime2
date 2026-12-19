@@ -2621,13 +2621,23 @@ public class TrimeService extends InputMethodService {
 
     public void reloadTheme(boolean clearComposition) {
         if (!isActive() || mRootInputView == null) return;
+        long t0 = System.currentTimeMillis();
         if (clearComposition && Rime.isComposing()) {
             onKey(KeyEvent.KEYCODE_ESCAPE, 0);
             mRime.clearComposition();
         }
         String theme = Config.getTheme();
+        // ★ 2026-12-19：换主题=键盘 lua 全换，必须清缓存（老版本 setTheme 一直有，
+        //   上游 AppearanceDialogSupport 的 reloadTheme 漏了 ⇒ 残留旧主题视图）
+        InputView.clearCache();
+        long t1 = System.currentTimeMillis();
         ThemeManager.loadTheme(theme);
+        long t2 = System.currentTimeMillis();
         mRootInputView.setTheme(theme);
+        long t3 = System.currentTimeMillis();
+        logTiming("reloadTheme '" + theme + "': clear " + (t1 - t0)
+                + "ms, loadTheme " + (t2 - t1) + "ms [lua " + ThemeManager.lastStyleLuaCost
+                + "], rebuild " + (t3 - t2) + "ms, total " + (t3 - t0) + "ms");
     }
 
     public void reloadStyle() {

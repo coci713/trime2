@@ -50,7 +50,8 @@ public final class HomeAppearance {
         return d;
     }
     public void clickable(View v, int color, int radius, int stroke, View.OnClickListener action) {
-        v.setBackground(new RippleDrawable(ColorStateList.valueOf(dark ? 0x28ffffff : 0x20245bb1), shape(color,radius,stroke), shape(Color.WHITE,radius,0)));
+        // ★ 2026-12-19：水波纹颜色跟紫罗兰主题走（原来是写死的蓝色 0x20245bb1）
+        v.setBackground(new RippleDrawable(ColorStateList.valueOf(dark ? 0x28ffffff : 0x266b4ca8), shape(color,radius,stroke), shape(Color.WHITE,radius,0)));
         v.setOnClickListener(action); v.setFocusable(true);
     }
     public TextView text(String text, int sp, int color, boolean medium) {

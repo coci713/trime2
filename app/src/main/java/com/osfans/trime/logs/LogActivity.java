@@ -349,8 +349,10 @@ public final class LogActivity extends Activity {
     private LinearLayout row() { LinearLayout layout = new LinearLayout(this); layout.setGravity(Gravity.CENTER_VERTICAL); return layout; }
     private Button button(String title, Runnable action) {
         Button button = new Button(this); button.setText(title); button.setTextSize(13); button.setAllCaps(false);
-        button.setTextColor(ui.accent); button.setMinWidth(0); button.setMinimumWidth(0); button.setMinHeight(ui.dp(44));
-        button.setPadding(ui.dp(10), 0, ui.dp(10), 0); button.setStateListAnimator(null);
-        button.setOnClickListener(view -> action.run()); return button;
+        button.setTextColor(ui.accent); button.setMinWidth(0); button.setMinimumWidth(0); button.setMinHeight(ui.dp(40));
+        button.setPadding(ui.dp(14), 0, ui.dp(14), 0); button.setStateListAnimator(null);
+        // ★ 2026-12-19：圆角胶囊底 + 水波纹，跟设置页紫色圆角控件一致（原来系统默认方角太生硬）
+        ui.clickable(button, ui.soft, 20, 0, view -> action.run());
+        return button;
     }
 }

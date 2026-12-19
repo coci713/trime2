@@ -147,8 +147,13 @@ fun ThemeCustomizeScreen(onBack: () -> Unit) {
     fun selectTheme(id: String) {
         themeId = id
         runCatching {
-            ThemeManager.setTheme(id)
-            TrimeService.getInstance()?.setTheme(id)
+            // ★ 2026-12-19：只让 TrimeService.setTheme 做一次完整切换。
+            //   原来这里先 ThemeManager.setTheme(id)（跑一遍主题+样式 lua），
+            //   接着 TrimeService.setTheme(id) 内部**又**调 ThemeManager.setTheme（再跑一遍），
+            //   主题 lua 执行两遍 + 视图重建两遍 ⇒ 设置页切主题明显卡顿。
+            //   TrimeService.setTheme 已包含 clearCache + ThemeManager.setTheme + setTheme 视图重建。
+            val svc = TrimeService.getInstance()
+            if (svc != null) svc.setTheme(id) else ThemeManager.setTheme(id)
         }
         syncAppearanceFromStyle()
         scope.launch {
@@ -179,8 +184,10 @@ fun ThemeCustomizeScreen(onBack: () -> Unit) {
     fun selectStyle(id: String) {
         styleId = id
         runCatching {
-            ThemeManager.setStyle(id)
-            TrimeService.getInstance()?.setStyle(id)
+            // ★ 2026-12-19：同 selectTheme，去掉重复的 ThemeManager.setStyle——
+            //   TrimeService.setStyle 内部已调，避免配色 lua 执行两遍。
+            val svc = TrimeService.getInstance()
+            if (svc != null) svc.setStyle(id) else ThemeManager.setStyle(id)
         }
         syncAppearanceFromStyle()
         rebuildPreview()
