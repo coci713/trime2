@@ -11,7 +11,14 @@ import android.os.Build;
 import android.view.View;
 import android.widget.TextView;
 
-/** Visual tokens for the launcher, independent of the active keyboard theme. */
+/**
+ * Visual tokens for the launcher and utility pages (log / cloud / schema download).
+ *
+ * <p>★ 2026-12-19：配色与 {@code SettingsTheme.kt} 的紫罗兰方案对齐——设置页是固定的
+ * 紫罗兰（primary 0xFF6B4CA8 / primaryContainer 0xFFEADDFF / background 0xFFFFFBFF），
+ * 之前这里写死一套系统蓝灰，日志页跟设置页放一起严重撞色。日志/云输入/在线方案这些
+ * 独立页统一用这套紫色，观感就和设置页一致。和键盘主题无关（键盘主题是另一码事）。
+ */
 public final class HomeAppearance {
     public final int page, surface, ink, muted, outline, accent, soft, success, successSurface;
     public final boolean dark;
@@ -19,87 +26,17 @@ public final class HomeAppearance {
     public HomeAppearance(Context context, boolean dynamic) {
         this.context = context;
         dark = (context.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-        page = dark ? 0xff171e28 : 0xffeaf0fa;
-        surface = dark ? 0xff26313f : 0xfffafcff;
-        ink = dark ? 0xfff0f4fa : 0xff182230;
-        muted = dark ? 0xffb7c3d3 : 0xff526176;
-        outline = dark ? 0xff425064 : 0xffd7e0ee;
-        accent = dynamic && Build.VERSION.SDK_INT >= 31 ? systemColor(dark ? "system_accent1_200" : "system_accent1_700", dark ? 0xffa9c7ff : 0xff245bb1) : dark ? 0xffa9c7ff : 0xff245bb1;
-        soft = dynamic && Build.VERSION.SDK_INT >= 31 ? systemColor(dark ? "system_accent1_800" : "system_accent1_100", dark ? 0xff34465c : 0xffdbe8fc) : dark ? 0xff34465c : 0xffdbe8fc;
+        // 与 SettingsTheme.kt 的 LightColors / DarkColors 逐项对齐
+        page = dark ? 0xff141218 : 0xfffffbff;            // background
+        surface = dark ? 0xff211f26 : 0xfff2ecf4;         // surfaceContainer
+        ink = dark ? 0xffe6e1e5 : 0xff1c1b1f;             // onSurface
+        muted = dark ? 0xffcac4d0 : 0xff49454e;           // onSurfaceVariant
+        outline = dark ? 0xff938f99 : 0xff79747e;         // outline
+        accent = dark ? 0xffcfbcff : 0xff6b4ca8;          // primary
+        soft = dark ? 0xff4f378b : 0xffeaddff;            // primaryContainer
+        // dynamic 取色一律不用：设置页本身是固定紫，系统动态色会让日志页又变回蓝色
         success = dark ? 0xff85d8ad : 0xff176844;
         successSurface = dark ? 0xff233e38 : 0xffdbefe5;
-    }
-
-    /**
-     * ★ 2026-12-19：跟随**输入法主题**配色的一套 token，供日志页等独立页使用。
-     *
-     * <p>上游原版 {@link #HomeAppearance(Context, boolean)} 写死系统深浅色的蓝灰，
-     * 注释里明说"independent of the active keyboard theme"——日志页用它就跟用户
-     * 设的主题（如「纯色·毛玻璃暖砂」的米白+暖棕）严重冲突。这里从主题里取 4 个
-     * 核心色（页面底 / 键文字 / 键面 / 候选选中），派生其余 token，保持同一色系。
-     * 取不到就回退到系统原配色，绝不崩。
-     */
-    public static HomeAppearance fromInputTheme(Context context) {
-        try {
-            com.osfans.trime.theme.Style s = com.osfans.trime.theme.ThemeManager.ensureStyleForUi();
-            if (s == null) return new HomeAppearance(context, false);
-            com.osfans.trime.theme.Style key = s.getStyle("key", null);
-            int page = s.getBackgroundColor(0);
-            int ink = key != null ? key.getTextColor(0) : 0;
-            int keyBg = key != null ? key.getColor("background", 0) : 0;
-            if (page == 0 || ink == 0) return new HomeAppearance(context, false);
-            return new HomeAppearance(context, page, ink, keyBg);
-        } catch (Throwable t) {
-            return new HomeAppearance(context, false);
-        }
-    }
-
-    /** 用输入法主题色构造。page/ink/keyBg 已由 {@link #fromInputTheme(Context)} 校验非零。 */
-    private HomeAppearance(Context context, int page, int ink, int keyBg) {
-        this.context = context;
-        this.page = opaque(page, 0xffeaf0fa);
-        this.ink = opaque(ink, 0xff182230);
-        // 深色/浅色由页面底色亮度决定，与系统 uiMode 无关（跟随主题）
-        float[] hsv = new float[3];
-        android.graphics.Color.colorToHSV(this.page, hsv);
-        dark = hsv[2] < 0.5f;
-        // 卡片面：键面有透明度，叠到页面底上得到实际显示色；取不到则用页面色的轻微深浅版
-        int surfaceSrc = keyBg != 0 ? keyBg : mix(this.page, this.ink, 0.06f);
-        surface = blendOver(surfaceSrc, this.page);
-        // 次要文字 = 主文字与页面底混合，降低对比但保持同色系
-        muted = mix(this.ink, this.page, dark ? 0.38f : 0.32f);
-        outline = mix(this.page, this.ink, dark ? 0.28f : 0.18f);
-        // 强调色 = 主文字色（暖砂就是暖棕，跟候选选中同色系）
-        accent = this.ink;
-        soft = mix(this.page, this.ink, dark ? 0.20f : 0.10f);
-        success = dark ? 0xff85d8ad : 0xff176844;
-        successSurface = dark ? 0xff233e38 : 0xffdbefe5;
-    }
-
-    /** 把可能带 alpha 的颜色叠在不透明底色上，得到实际显示色。 */
-    private static int blendOver(int fg, int bg) {
-        int a = android.graphics.Color.alpha(fg);
-        if (a >= 255) return fg;
-        if (a <= 0) return bg;
-        return android.graphics.Color.rgb(
-                (android.graphics.Color.red(fg) * a + android.graphics.Color.red(bg) * (255 - a)) / 255,
-                (android.graphics.Color.green(fg) * a + android.graphics.Color.green(bg) * (255 - a)) / 255,
-                (android.graphics.Color.blue(fg) * a + android.graphics.Color.blue(bg) * (255 - a)) / 255);
-    }
-
-    /** 两色线性混合，ratio 为 toward 的占比。 */
-    private static int mix(int from, int toward, float ratio) {
-        int r = Math.round(android.graphics.Color.red(from) * (1 - ratio) + android.graphics.Color.red(toward) * ratio);
-        int g = Math.round(android.graphics.Color.green(from) * (1 - ratio) + android.graphics.Color.green(toward) * ratio);
-        int b = Math.round(android.graphics.Color.blue(from) * (1 - ratio) + android.graphics.Color.blue(toward) * ratio);
-        return android.graphics.Color.rgb(r, g, b);
-    }
-
-    /** 保证颜色不透明（去掉 alpha 通道，用 def 兜底全透明）。 */
-    private static int opaque(int color, int def) {
-        if (color == 0 || android.graphics.Color.alpha(color) == 0) return def;
-        if (android.graphics.Color.alpha(color) == 255) return color;
-        return blendOver(color, def);
     }
     private int systemColor(String name, int fallback) {
         int id = context.getResources().getIdentifier(name, "color", "android");

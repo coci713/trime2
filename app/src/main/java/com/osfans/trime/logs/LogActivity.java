@@ -79,8 +79,7 @@ public final class LogActivity extends Activity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state); requestWindowFeature(Window.FEATURE_NO_TITLE);
-        // ★ 2026-12-19：跟随输入法主题配色（原上游版本写死系统蓝灰，和用户主题冲突）
-        ui = HomeAppearance.fromInputTheme(this);
+        ui = new HomeAppearance(this, false);
         if (state != null) {
             tab = Math.max(0, Math.min(2, state.getInt("tab", 0)));
             int level = Math.max(0, Math.min(RuntimeLogDocument.Level.values().length - 1, state.getInt("level", 0)));
@@ -167,7 +166,7 @@ public final class LogActivity extends Activity {
             else startActivity(new Intent(this, RimeOperationActivity.class).putExtra(
                     RimeOperationActivity.EXTRA_OPERATION_ID, ((RimeOperationLog.Snapshot) item).id));
         }); body.addView(list, new FrameLayout.LayoutParams(-1, -1));
-        // ★ 2026-12-19：console 底色也跟随主题（page 与 surface 之间，避免和暖色主题冲突）
+        // ★ 2026-12-19：console 底色跟着设置页紫色走，不再写死蓝灰（原 0xfff7f9fd）
         console = new ScrollView(this); console.setFillViewport(true); console.setBackgroundColor(ui.surface);
         HorizontalScrollView horizontal = new HorizontalScrollView(this); horizontal.setFillViewport(true);
         code = ui.text("", 12, ui.ink, false); code.setTypeface(Typeface.MONOSPACE); code.setTextIsSelectable(true);

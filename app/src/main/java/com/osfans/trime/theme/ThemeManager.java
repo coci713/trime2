@@ -343,36 +343,6 @@ public class ThemeManager {
         return mStyle;
     }
 
-    /**
-     * ★ 2026-12-19：给设置页/日志页等独立 Activity 用的「确保主题已加载」。
-     *
-     * <p>这些页面不一定经过 {@link TrimeService#onCreate()}，直接 {@link #getStyle()}
-     * 会拿到 {@code new Style(null)}（后续取色 NPE / 空值）。这里只在 mGlobals 为空时
-     * **轻量**加载主题 + 样式表；刻意不调用 {@link #loadTheme} 尾部那串
-     * {@code loadAiClient/loadAsrClient}，避免打开一个设置页就初始化云输入/语音客户端。
-     */
-    public static Style ensureStyleForUi() {
-        try {
-            if (mGlobals == null) {
-                String theme = Config.getTheme();
-                mDefaultStyleName = "light";
-                try {
-                    mGlobals = loadThemeGlobals(theme);
-                } catch (Exception e) {
-                    mGlobals = loadBundledTheme();
-                    mLoadedThemeName = "default";
-                }
-                mDefaultStyleName = mGlobals.get("style").optjstring("light");
-                String styleName = Config.getStyle(theme, Config.getKeyboardState(), mDefaultStyleName);
-                mColor = loadStyleTable(styleName);
-                mStyle = null;
-            }
-        } catch (Throwable ignore) {
-            // 加载失败时返回空样式，调用方用 def 色兜底即可
-        }
-        return getStyle();
-    }
-
     public static int getHeight() {
         if (isCandidateHidden())
             return getStyle().getSize("height", mCandidateHeight + mKeyboardHeight) - getStyle().getStyle("keyboard").getSize("height", mKeyboardHeight) - getStyle().getStyle("candidate").getSize("height", mCandidateHeight) + getKeyboardHeight();

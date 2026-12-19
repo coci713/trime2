@@ -57,12 +57,40 @@ public final class MenuAppearanceChoices {
         File source=themes?new File(Config.getThemeDir(theme),"main.lua"):new File(Config.getThemeDir(theme),"styles/"+id+"/main.lua");
         return resourceName(theme,source,id);
     }
+    /**
+     * ★★ 2026-12-19：名称两级缓存（进程内 Map + SharedPreferences），解决 Q40 换色菜单卡顿。
+     *
+     * <p>上游每打开一次配色菜单都会对每个样式执行一遍 main.lua 只为取一个 name。
+     * Q40 的样式脚本 1300+ 行、20 多个样式 ⇒ 串行跑 20 多次 lua，明显卡。
+     * 本地老版本 StyleDialog 早有此缓存（见 2026-10-25 注释），合并时丢了，
+     * 这里补回。缓存 key 带上文件修改时间，编辑了 lua 会自动失效。
+     */
+    private static final java.util.Map<String,String> sNameCache=new java.util.HashMap<>();
+
     public static String resourceName(String theme,File source,String fallback){
+        String cacheKey=source.getAbsolutePath()+"@"+source.lastModified();
+        String cached=sNameCache.get(cacheKey);
+        if(cached!=null)return cached;
+        String prefKey="menu_appearance_name:"+cacheKey;
+        try{
+            String stored=com.osfans.trime.util.Function.loadString(
+                    com.androlua.LuaApplication.getInstance(),prefKey,null);
+            if(stored!=null&&!stored.isEmpty()){
+                sNameCache.put(cacheKey,stored);
+                return stored;
+            }
+        }catch(Throwable ignore){}
         Globals globals=JsePlatform.standardGlobals();globals.finder=AppearanceDialogSupport.finder(theme);
         LuaTable env=new LuaTable(),meta=new LuaTable();meta.set("__index",globals);env.setmetatable(meta);
         try{globals.loadfilex(source.getAbsolutePath(),env).call();LuaPatchManager.applyFile(globals,env,source);}catch(Exception ignored){/* A broken optional name must not hide an installed choice. */}
         LuaValue name=env.get("name");String label=name.type()==LuaValue.TSTRING?name.tojstring().trim():"";
-        return label.isEmpty()?fallback:label;
+        String result=label.isEmpty()?fallback:label;
+        sNameCache.put(cacheKey,result);
+        try{
+            com.osfans.trime.util.Function.saveString(
+                    com.androlua.LuaApplication.getInstance(),prefKey,result);
+        }catch(Throwable ignore){}
+        return result;
     }
     /** A detached menu or a removed resource must not change another mode's settings. */
     public boolean apply(Item item){
