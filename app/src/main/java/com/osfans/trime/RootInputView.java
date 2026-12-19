@@ -1706,7 +1706,8 @@ public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
         if (!isActive() || id == null) return;
         mHandler.post(() -> {
             if (!isActive()) return;
-            if("menu".equals(id)){showMenu(false);return;}
+            // ★ 2026-12-19：菜单 id 也走本地老菜单（SwitchBoard），不用上游 MenuKeyboardView
+            if("menu".equals(id)){if(mService!=null)mService.toggleSwitchBoard();return;}
             hideMenu();
             // ★★ 2026-11-07 修复「编辑盘按方向键就退出 + 底部残留两块色块 + 之后所有面板都变编辑盘」：
             //   ① 为什么按 ↑ 会退出：微信里移动光标会重连输入会话 ⇒ onStartInput ⇒ setKeyboard，

@@ -316,6 +316,20 @@ private fun SettingsHomeScreen(
                             )
                         },
                     )
+                    // ★ 2026-12-19：1.0.7 上游新增的日志查看页（崩溃/部署/同步日志）。
+                    //   上游入口在 PrefLauncher.java，我们用的是 Compose 版 PrefLauncher.kt，
+                    //   合并时漏了入口 ⇒ 功能存在但设置里看不到。这里补上。
+                    RowDivider()
+                    SettingsRow(
+                        icon = Icons.Outlined.TextSnippet,
+                        label = "日志",
+                        summary = "查看崩溃、部署与同步日志",
+                        onClick = {
+                            editorContext.startActivity(
+                                Intent(editorContext, com.osfans.trime.logs.LogActivity::class.java)
+                            )
+                        },
+                    )
                 }
             }
 

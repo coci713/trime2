@@ -1385,11 +1385,10 @@ public class TrimeService extends InputMethodService {
     }
 
     public void onEvent(Event event) {
-        // Virtual theme menu entries bypass Rime's configurable switcher hotkeys.
-        if(event.getCode()==KeyEvent.KEYCODE_MENU||event.getCode()==KeyEvent.KEYCODE_F4
-                ||event.getCode()==KeyEvent.KEYCODE_GRAVE&&event.getMask()==KeyEvent.META_CTRL_ON){
-            showMenu();return;
-        }
+        // ★★ 2026-12-19：恢复本地老菜单（SwitchBoard）。
+        //   1.0.7 上游在这里提前拦截 MENU/F4/Ctrl+Grave 调 showMenu()（MenuKeyboardView），
+        //   导致下面 switch 的 KEYCODE_MENU → SwitchBoard.toggle() 永远走不到。
+        //   用户明确要原来那个菜单，删掉这段拦截，让 ⊞ 键回到老分支。
         // ★★ 2026-11-21：软键盘**唯一**的按键入口就是这里（KeyView → mTrime.onEvent）。
         //   之前把打字统计挂在 onKey() 上是错的 —— 那个方法只有剪贴板面板和符号面板会调，
         //   普通字母键一个都不经过它，所以「按键次数」长期偏小、码长也数不准。
@@ -1466,7 +1465,8 @@ public class TrimeService extends InputMethodService {
                     String cmd = event.getCommand();
                     String opt = event.getOption();
                     panelLog("KEYCODE_FUNCTION cmd=" + cmd + " opt=" + opt + " tag=" + getCustomViewTag());
-                    if("menu".equals(cmd)){showMenu();return;}
+                    // ★ 2026-12-19：菜单命令也走本地老菜单（SwitchBoard），不用上游 MenuKeyboardView
+                    if("menu".equals(cmd)){toggleSwitchBoard();return;}
                     if (cmd.equals("filter")) {
                         if (opt.equals("char"))
                             CandidatesManager.toggleFilterChar();
@@ -1569,11 +1569,7 @@ public class TrimeService extends InputMethodService {
                     showColorDialog();
                     break;
                 case KeyEvent.KEYCODE_MENU:
-                    // ★★ 2026-10-12 本地定制：Windows 键（TB_menu）改为打开「方案开关」板
-                    //   （简繁 / 释义 / 注音 等 OpenCC 开关），照同文做法**在键盘位置原地展开**
-                    //   （挂在 RootInputView 的键盘区域容器上），再按一次即关闭。
-                    if (mSwitchBoard == null) mSwitchBoard = new SwitchBoard(this);
-                    mSwitchBoard.toggle();
+                    toggleSwitchBoard();
                     break;
                 case KeyEvent.KEYCODE_CLEAR:
                     // ★ 2026-12-03：Q/A 下滑「swipe_down: Clear」= 删除全部（全选+清空）。
@@ -2226,7 +2222,8 @@ public class TrimeService extends InputMethodService {
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         // ★ 2026-12-01 实体键盘：先观察设备，再按配对机制送进 Rime。
-        if(isActive()&&keyCode==KeyEvent.KEYCODE_MENU){if(event.getRepeatCount()==0)showMenu();mConsumedHardwareKeys.add(hardwareKeyId(event));return true;}
+        // ★ 2026-12-19：实体键盘 MENU 也走本地老菜单（SwitchBoard）
+        if(isActive()&&keyCode==KeyEvent.KEYCODE_MENU){if(event.getRepeatCount()==0)toggleSwitchBoard();mConsumedHardwareKeys.add(hardwareKeyId(event));return true;}
         if(isActive()&&mRootInputView!=null&&(keyCode==KeyEvent.KEYCODE_BACK||keyCode==KeyEvent.KEYCODE_ESCAPE)
                 &&mRootInputView.menuBack()){mConsumedHardwareKeys.add(hardwareKeyId(event));return true;}
         if (isActive()) observeHardwareKeyboard(event);
@@ -3647,7 +3644,8 @@ public class TrimeService extends InputMethodService {
 
     private boolean handleOption(int keyCode) {
         if (keyCode == KeyEvent.KEYCODE_MENU) {
-            showMenu();
+            // ★ 2026-12-19：恢复老版实体键盘 MENU 行为（选项对话框），不用上游菜单面板
+            new com.osfans.trime.dialog.OptionsDialog(this).show(getToken());
             return true;
         }
         return false;
@@ -3752,6 +3750,16 @@ public class TrimeService extends InputMethodService {
     }
 
     public void showMenu(){if(isActive()&&mRootInputView!=null)mRootInputView.showMenu(false);}
+
+    /**
+     * ★★ 2026-10-12 本地定制：Windows 键（TB_menu）打开「方案开关」板。
+     * （简繁 / 释义 / 注音 等 OpenCC 开关，照同文做法在键盘位置原地展开，再按一次关闭。）
+     * ★ 2026-12-19：所有菜单入口统一走这里，不再用上游 1.0.7 的 MenuKeyboardView。
+     */
+    public void toggleSwitchBoard() {
+        if (mSwitchBoard == null) mSwitchBoard = new SwitchBoard(this);
+        mSwitchBoard.toggle();
+    }
 
     public void showColorDialog() {
         new StyleDialog(this).show(getToken());
