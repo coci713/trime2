@@ -52,18 +52,7 @@ public class StyleDialog {
 
     /** 加载并排序全部样式（id + 显示名）。 */
     public static List<StyleItem> loadItems() {
-        String[] rawStyleIds = Config.getStyles();
-        Globals luaGlobals = JsePlatform.standardGlobals();
-        luaGlobals.finder = ThemeManager.getFinder();
-        List<StyleItem> items = new ArrayList<>();
-        for (String id : rawStyleIds) {
-            items.add(new StyleItem(id, getStyleNameFromLuaStatic(luaGlobals, id)));
-        }
-        Collections.sort(items, (s1, s2) -> {
-            int c = new OptionsDialog.LocaleComparator().compare(s1.displayName, s2.displayName);
-            return c != 0 ? c : new OptionsDialog.LocaleComparator().compare(s1.id, s2.id);
-        });
-        return items;
+        return loadItems(Config.getTheme());
     }
 
     public static String getSelected() {
@@ -83,84 +72,18 @@ public class StyleDialog {
     /** ★ 2026-11-03：读<b>指定主题</b>的样式列表（配色与主题绑定）。 */
     public static List<StyleItem> loadItems(String themeId) {
         String[] rawStyleIds = Config.getStyles(themeId);
-        Globals luaGlobals = JsePlatform.standardGlobals();
-        luaGlobals.finder = ThemeManager.getFinder();
         List<StyleItem> items = new ArrayList<>();
         for (String id : rawStyleIds) {
-            items.add(new StyleItem(id, getStyleNameFromLuaForTheme(luaGlobals, themeId, id)));
+            items.add(new StyleItem(id, MenuAppearanceChoices.styleName(themeId, id)));
         }
-        Collections.sort(items, (s1, s2) -> {
-            int c = new OptionsDialog.LocaleComparator().compare(s1.displayName, s2.displayName);
-            return c != 0 ? c : new OptionsDialog.LocaleComparator().compare(s1.id, s2.id);
+        OptionsDialog.LocaleComparator comparator = new OptionsDialog.LocaleComparator();
+        items.sort((s1, s2) -> {
+            int c = comparator.compare(s1.displayName, s2.displayName);
+            return c != 0 ? c : comparator.compare(s1.id, s2.id);
         });
         return items;
     }
-
-    private static String getStyleNameFromLuaForTheme(Globals globals, String themeId, String styleId) {
-        LuaTable env = new LuaTable();
-        LuaTable mt = new LuaTable();
-        mt.set("__index", globals);
-        env.setmetatable(mt);
-        try {
-            String path = Config.getStylePath(themeId, styleId, "main.lua");
-            LuaValue chunk = globals.loadfilex(path, env);
-            if (chunk.isfunction()) {
-                chunk.call();
-                LuaValue nameValue = env.get("name");
-                if (nameValue.isstring()) return nameValue.tojstring();
-            }
-        } catch (Exception e) {
-            return styleId + " (" + e + ")";
-        }
-        return styleId;
-    }
-
-    private static String getStyleNameFromLuaStatic(Globals globals, String styleId) {
-        final String cacheKey = Config.getTheme() + "/" + styleId;
-        String cached = sNameCache.get(cacheKey);
-        if (cached != null) return cached;
-        String prefKey = "style_display_name:" + cacheKey;
-        try {
-            String stored = com.osfans.trime.util.Function.loadString(
-                    com.androlua.LuaApplication.getInstance(), prefKey, null);
-            if (stored != null && !stored.isEmpty()) {
-                sNameCache.put(cacheKey, stored);
-                return stored;
-            }
-        } catch (Throwable ignore) {
-        }
-        LuaTable env = new LuaTable();
-        LuaTable mt = new LuaTable();
-        mt.set("__index", globals);
-        env.setmetatable(mt);
-        try {
-            String path = Config.getStylePath(styleId, "main.lua");
-            LuaValue chunk = globals.loadfilex(path, env);
-            if (chunk.isfunction()) {
-                chunk.call();
-                LuaValue nameValue = env.get("name");
-                if (nameValue.isstring()) {
-                    String name = nameValue.tojstring();
-                    sNameCache.put(cacheKey, name);
-                    try {
-                        com.osfans.trime.util.Function.saveString(
-                                com.androlua.LuaApplication.getInstance(), prefKey, name);
-                    } catch (Throwable ignore) {
-                    }
-                    return name;
-                }
-            }
-        } catch (Exception e) {
-            return styleId + " (" + e + ")";
-        }
-        return styleId;
-    }
     // ==================== ★ Compose 复用接口结束 ====================
-
-    /**
-     * ★★ 2026-10-25 本地定制：样式显示名缓存（进程内 Map + 跨进程 SharedPreferences）。
-     */
-    private static final java.util.Map<String, String> sNameCache = new java.util.HashMap<>();
 
     public StyleDialog(Context context) {
         this(context, Config.getKeyboardState());
@@ -181,25 +104,21 @@ public class StyleDialog {
                         })
                         .setNegativeButton(android.R.string.cancel, null);
 
-        if (Config.getStyles(state).length == 0) {
+        String[] rawStyleIds = Config.getStyles(state);
+        if (rawStyleIds.length == 0) {
             builder.setMessage("当前主题暂无样式，请先导入或部署样式。");
         } else {
             // 1. 获取当前选中的 ID 和所有样式文件夹名
             String currentStyleId = Config.getStyle(state);
-            String[] rawStyleIds = Config.getStyles(state);
+            String themeId = Config.getTheme(state);
 
-            // 2. 准备 Lua 环境
-            Globals luaGlobals = JsePlatform.standardGlobals();
-            luaGlobals.finder = AppearanceDialogSupport.finder(Config.getTheme(state));
-
-            // 3. 遍历并解析每个样式的显示名称
+            // 2. 遍历并解析每个样式的显示名（两级缓存，见 MenuAppearanceChoices.resourceName）
             List<StyleItem> styleItems = new ArrayList<>();
             for (String id : rawStyleIds) {
-                String displayName = getStyleNameFromLua(luaGlobals, id);
-                styleItems.add(new StyleItem(id, displayName));
+                styleItems.add(new StyleItem(id, MenuAppearanceChoices.styleName(themeId, id)));
             }
 
-            // 4. 【核心】按显示名称进行本地化排序
+            // 3. 【核心】按显示名称进行本地化排序
             Collections.sort(styleItems, new Comparator<StyleItem>() {
                 private final OptionsDialog.LocaleComparator localeComp = new OptionsDialog.LocaleComparator();
 
@@ -246,33 +165,6 @@ public class StyleDialog {
                     });
         }
         mDialog = builder.create();
-    }
-
-    /**
-     * 私有工具方法：从 main.lua 中提取 name 变量
-     */
-    private String getStyleNameFromLua(Globals globals, String styleId) {
-        LuaTable env = new LuaTable();
-        LuaTable mt = new LuaTable();
-        mt.set("__index", globals);
-        env.setmetatable(mt);
-
-        try {
-            String path = new java.io.File(Config.getThemeDir(Config.getTheme(mState)),
-                    "styles/" + styleId + "/main.lua").getAbsolutePath();
-            LuaValue chunk = globals.loadfilex(path, env);
-            if (chunk.isfunction()) {
-                chunk.call();
-                com.osfans.trime.editor.LuaPatchManager.applyFile(globals,env,new java.io.File(path));
-                LuaValue nameValue = env.get("name");
-                if (nameValue.isstring()) {
-                    return nameValue.tojstring(); // 仅返回 lua 里的中文名，不追加 (id)
-                }
-            }
-        } catch (Exception e) {
-            return styleId + " (" + e + ")";
-        }
-        return styleId;
     }
 
     public void show() {

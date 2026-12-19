@@ -150,7 +150,10 @@ public final class MenuKeyboardView extends LinearLayout {
     }
     public void refresh(){
         if(disposed)return;
-        Rime rime=service.getRime();MenuSnapshot snapshot=rime!=null&&rime.isReady()?rime.menuSnapshot(menuOptions):null;
+        // ★★ 2026-12-19：主题/样式/脚本/工具/方案组页都不需要 Rime 快照，
+        //   跳过 menuSnapshot 的 JNI 调用，打开外观菜单更快（之前每次刷新都白跑一遍）。
+        boolean needSnapshot=page==Page.MENU||page==Page.SCHEMES||page==Page.SWITCHES;
+        Rime rime=service.getRime();MenuSnapshot snapshot=needSnapshot&&rime!=null&&rime.isReady()?rime.menuSnapshot(menuOptions):null;
         StringBuilder stamp=new StringBuilder(page.name());
         String selectedAppearance=Config.getKeyboardState().name()+"/"+Config.getTheme()+"/"+Config.getStyle();
         if(!selectedAppearance.equals(appearanceKey)){

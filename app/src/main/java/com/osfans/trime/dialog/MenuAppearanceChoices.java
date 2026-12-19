@@ -57,6 +57,14 @@ public final class MenuAppearanceChoices {
         File source=themes?new File(Config.getThemeDir(theme),"main.lua"):new File(Config.getThemeDir(theme),"styles/"+id+"/main.lua");
         return resourceName(theme,source,id);
     }
+    /** 样式显示名（带缓存）。StyleDialog / 设置页与菜单统一走这里，避免每次打开都跑一遍 lua。 */
+    public static String styleName(String theme,String styleId){
+        return resourceName(theme,new File(Config.getThemeDir(theme),"styles/"+styleId+"/main.lua"),styleId);
+    }
+    /** 主题显示名（带缓存）。 */
+    public static String themeName(String themeId){
+        return resourceName(themeId,new File(Config.getThemeDir(themeId),"main.lua"),themeId);
+    }
     /**
      * ★★ 2026-12-19：名称两级缓存（进程内 Map + SharedPreferences），解决 Q40 换色菜单卡顿。
      *

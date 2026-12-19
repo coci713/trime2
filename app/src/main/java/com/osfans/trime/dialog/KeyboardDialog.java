@@ -104,9 +104,10 @@ public class KeyboardDialog {
             if (TextUtils.isEmpty(displayName)) continue;
             items.add(new KeyboardItem(id, displayName));
         }
+        OptionsDialog.LocaleComparator comparator = new OptionsDialog.LocaleComparator();
         Collections.sort(items, (s1, s2) -> {
-            int c = new OptionsDialog.LocaleComparator().compare(s1.displayName, s2.displayName);
-            return c != 0 ? c : new OptionsDialog.LocaleComparator().compare(s1.id, s2.id);
+            int c = comparator.compare(s1.displayName, s2.displayName);
+            return c != 0 ? c : comparator.compare(s1.id, s2.id);
         });
         items.add(0, new KeyboardItem("", "自动匹配"));
         return items;
