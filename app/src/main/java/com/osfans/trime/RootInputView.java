@@ -1316,7 +1316,6 @@ public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
         if (keyboardView != null && keyboardView.getParent() instanceof ViewGroup) {
             ((ViewGroup) keyboardView.getParent()).removeView(keyboardView);
         }
-        }
         mCustomView = keyboardView;
         if (keyboardView == null) {
             mInputViewRoot.setVisibility(View.VISIBLE);
@@ -1582,13 +1581,8 @@ public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
     }
 
     private final Runnable mUpdateCandidateRunnable = () -> {
-        long _t0 = android.os.SystemClock.elapsedRealtimeNanos();
         if (mShowExtractedCandidatesView) mExpandedCandidateView.show();
         else mCandidateView.show(mStartIdx);
-        // ★ 仅 debug：测候选栏刷新本身的耗时（这是「出字」的最后一环）
-        if (com.osfans.trime.BuildConfig.DEBUG)
-            com.osfans.trime.core.RimeDispatcher.perfCandidate(
-                    android.os.SystemClock.elapsedRealtimeNanos() - _t0);
     };
 
     public void updateCandidate() {

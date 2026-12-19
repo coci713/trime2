@@ -196,6 +196,8 @@ dependencies {
     implementation(files("libs/com.vivo.speechsdk.asr_tts_5.2.4.00_external_noopus.aar"))
     ksp(project(":codegen"))
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar", "*.aar"))))
+    // 1.0.7 的 SvgBackgroundDrawable 需要 androidsvg（上游 tag 未声明该依赖，需自行补齐）
+    implementation("com.caverock:androidsvg-aar:1.4")
     implementation(libs.kotlinx.coroutines)
     //implementation(libs.kotlinx.serialization.json)
     implementation(libs.androidx.activity)

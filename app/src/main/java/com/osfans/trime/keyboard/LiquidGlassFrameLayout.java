@@ -421,7 +421,8 @@ public class LiquidGlassFrameLayout extends FrameLayout {
             Backdrop bg = backdrop(host, source);
             if (bg == null) return false;
             float dp = host.getResources().getDisplayMetrics().density;
-            float radius = Math.max(0f, style.getFloat("corner_radius", 12) * dp);
+            float[] radii = style.getCornerRadii(12);
+            float radius = Math.max(radii[0], Math.max(radii[1], Math.max(radii[2], radii[3])));
             float refraction = Math.max(0f, style.getFloat("glass_refraction", 12) * dp);
             float tint = clamp(style.getFloat("glass_tint", .12f), 0, 1);
             float bevel = clamp(style.getFloat("glass_bevel", 6), 1, 24) * dp;
@@ -439,11 +440,11 @@ public class LiquidGlassFrameLayout extends FrameLayout {
             float tx = touchXRatio * host.getWidth();
             float ty = touchYRatio * host.getHeight();
             if (Build.VERSION.SDK_INT >= 33 && canvas.isHardwareAccelerated()) {
-                lensRenderer33().draw(canvas, bg, inverse, shape, radius, refraction, tint,
+                lensRenderer33().draw(canvas, bg, inverse, shape, radii, refraction, tint,
                         pressure, 0f, tx, ty, bevel, thickness, ior, highlight, shadow, power,
                         pressDepth, softness, grain, edgeSmoothness);
             } else {
-                lensCompat().draw(canvas, bg, inverse, shape, radius, refraction, tint, pressure,
+                lensCompat().draw(canvas, bg, inverse, shape, radii, refraction, tint, pressure,
                         tx, ty, bevel, thickness, ior, highlight, shadow, pressDepth, softness, grain, edgeSmoothness);
             }
             return true;
@@ -871,7 +872,7 @@ public class LiquidGlassFrameLayout extends FrameLayout {
                 paint.setShader(noiseShader());
                 paint.setStyle(Paint.Style.FILL);
                 paint.setAlpha(Math.round(255 * grain * (0.55f + 0.45f * highlight)));
-                canvas.drawRoundRect(rect, radius, radius, paint);
+                canvas.drawRoundRect(rect, radii[0], radii[2], paint);
             }
             paint.setShader(null); paint.setAlpha(255); paint.setStyle(Paint.Style.FILL);
         }

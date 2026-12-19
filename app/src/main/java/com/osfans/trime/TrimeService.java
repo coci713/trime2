@@ -209,6 +209,8 @@ public class TrimeService extends InputMethodService {
     private FrameLayout mHardwareCandidatesHost;
     private volatile boolean mHardwareInput;
     private volatile boolean mInputSessionActive;
+    /** 服务已销毁：所有回调统一靠这个短路，避免销毁后触碰已释放的视图。 */
+    private volatile boolean mDestroyed;
     private boolean mHardwareCandidatesShown;
     private boolean mHardwareBarDismissed;
     private boolean mSoftWindowActive;
