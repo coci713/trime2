@@ -478,13 +478,13 @@ public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
         }
         Style color = ThemeManager.getStyle();
         mRoot.setBackground(color.getBackground(0xffdddddd));
-        if (color.getBoolean("shared_background", false)) {
-            // 整个内容区只有一个 Drawable，GIF 也只播放一份。
-            mCenterLayout.setBackground(color.get("shared_background_image").optjstring("").isEmpty()
-                    ? color.getBackground(0xffdddddd)
-                    : color.getDrawable("shared_background_image", 0xffdddddd));
-            LiquidGlassFrameLayout.configureSharedBackdrop(mCenterLayout, color.getStyle("keyboard"));
-        }
+        // ★★ 2026-12-19：恢复本地定制——这里**不设置共享背景**。
+        //   上游 1.0.7 有 `if(shared_background) mCenterLayout.setBackground(shared_background_image)`
+        //   + configureSharedBackdrop()，合并时带进来后「纯色·毛玻璃暖砂」突然变成了整块
+        //   shared_background.png，和之前（每个面板各自渲染背景、出液体玻璃效果）不一样。
+        //   本地在 e131ebda「增加液体玻璃样式效果」时就是刻意删掉这段的——液体玻璃要按
+        //   每个面板独立渲染，整块共享背景会盖掉它。其他视图仍按 shared_background 把
+        //   自己的背景设 null，这里保持不设，就露出 mRoot 的纯色底，和老版本一致。
 
         mPreedit = new Composition(context) {
             private int candSpacing = 0;
