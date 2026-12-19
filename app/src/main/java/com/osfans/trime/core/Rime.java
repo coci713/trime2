@@ -19,6 +19,7 @@ import com.osfans.trime.data.opencc.OpenCCDictManager;
 import com.osfans.trime.util.Function;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -230,6 +231,9 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
                 synchronized (Rime.class) {
                     if (closing) return;
                     Log.w("rime", "nativeStartup: ");
+                    // ★ 2026-11-27 本地定制（2026-12-19 恢复）：进程重建（如切换 IME 回中文2）
+                    //   时先隔离损坏的用户词库，避免 librime 打开损坏的 *.userdb 时 SIGSEGV。
+                    repairCorruptedUserdb();
                     startRime(false, Rime.this, null);
                     nativeStarted = true;
                     if (closing) return;
@@ -1367,6 +1371,76 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
                 });
             }
         }
+    }
+
+    /**
+     * ★ 2026-11-27 本地定制（2026-12-19 合并后恢复）：启动前检测并隔离损坏的用户词库（leveldb）。
+     *
+     * <p>根因：vivo 后台限制杀掉 IME 进程 / 进程异常退出时，librime 的 *.userdb（leveldb）
+     * 来不及正常关闭，反复累积损坏（lost/ 目录里出现隔离的 log + MANIFEST）。
+     * 下次进程重建打开损坏库，UserDictionary::Load → LevelDb::Open → Fetch 空指针 SIGSEGV，
+     * 进程直接死亡 ⇒ 键盘无法唤起。检测条件：{@code *.userdb/lost/} 有隔离数据，或
+     * {@code LOG} 含 corruption。命中就把整个库改名 {@code <name>.corrupt.bak}（保留现场），
+     * librime 启动时自动重建空库。
+     */
+    private static void repairCorruptedUserdb() {
+        try {
+            File root = new File(Config.getDataDir(), "schemas");
+            File[] groups = root.listFiles();
+            if (groups != null) {
+                for (File g : groups) if (g.isDirectory()) repairCorruptedUserdbIn(g);
+            }
+            repairCorruptedUserdbIn(new File(Config.getUserDataDir()));
+        } catch (Throwable t) {
+            Log.w("rime", "repairCorruptedUserdb error: " + t);
+        }
+    }
+
+    private static void repairCorruptedUserdbIn(File dir) {
+        try {
+            File[] dirs = dir.listFiles();
+            if (dirs == null) return;
+            for (File d : dirs) {
+                if (!d.isDirectory() || !d.getName().endsWith(".userdb")) continue;
+                boolean corrupt = false;
+                File lost = new File(d, "lost");
+                if (lost.isDirectory()) {
+                    String[] ls = lost.list();
+                    if (ls != null && ls.length > 0) corrupt = true;
+                }
+                if (!corrupt) {
+                    File log = new File(d, "LOG");
+                    if (log.isFile() && log.length() > 0) {
+                        byte[] buf = new byte[(int) Math.min(log.length(), 64 * 1024)];
+                        int n;
+                        try (FileInputStream in = new FileInputStream(log)) {
+                            n = in.read(buf);
+                        }
+                        if (n > 0) {
+                            String s = new String(buf, 0, n, "UTF-8");
+                            if (s.contains("Corruption") || s.contains("corruption")) corrupt = true;
+                        }
+                    }
+                }
+                if (corrupt) {
+                    File bak = new File(d.getParent(), d.getName() + ".corrupt.bak");
+                    if (bak.exists()) deleteRecursive(bak);
+                    if (d.renameTo(bak)) {
+                        Log.w("rime", "corrupted userdb quarantined -> " + bak.getName());
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w("rime", "repairCorruptedUserdb error: " + t);
+        }
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) deleteRecursive(k);
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
     }
 
     public void startup() {

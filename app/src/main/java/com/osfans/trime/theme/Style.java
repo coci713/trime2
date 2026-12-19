@@ -348,6 +348,19 @@ public class Style {
         return mTable.get(key);
     }
 
+    /**
+     * ★★ 2026-10-25 本地定制：Typeface 全局缓存（按「字段名 + 字体文件名组合」）。
+     *
+     * <p>原实现每次调用都要 {@code new Font.Builder(ttf).build()} +
+     * {@code Typeface.CustomFallbackBuilder.build()} —— 加载字体文件、构建回退链，
+     * 单次几十毫秒。{@link KeyStyle#getFont()} 只在自己实例上缓存一次，而切换配色会
+     * 产生 40 个新的 KeyStyle ⇒ 40 次字体构建（实测切一次配色 ~400ms 主要花在这）。
+     *
+     * <p>字体只跟「字体文件名组合」有关、与配色无关，所以可以跨 KeyStyle 复用。
+     * （★ 2026-12-19：合并 1.0.7 时被上游实现覆盖丢了，这里恢复。）
+     */
+    private static final java.util.HashMap<String, Typeface> sFontCache = new java.util.HashMap<>();
+
     public Typeface getFont(String key) {
         LuaValue n = get(key);
         if (n.isnil()) {
@@ -355,6 +368,30 @@ public class Style {
             if(n.isnil())
                 return Typeface.DEFAULT;
         }
+        // 缓存键：字段名 + 实际取值（字符串，或表里的文件名序列）
+        String cacheKey = null;
+        try {
+            StringBuilder sb = new StringBuilder(key).append('#');
+            if (n.istable()) {
+                for (int i = 1; i <= n.length(); i++)
+                    sb.append(n.get(i).optjstring("")).append('|');
+            } else {
+                sb.append(n.optjstring(""));
+            }
+            cacheKey = sb.toString();
+        } catch (Throwable ignore) {
+        }
+        if (cacheKey != null) {
+            Typeface hit = sFontCache.get(cacheKey);
+            if (hit != null) return hit;
+        }
+        Typeface result = buildFont(n);
+        if (cacheKey != null && result != null) sFontCache.put(cacheKey, result);
+        return result;
+    }
+
+    /** 真正构建 Typeface（字体文件加载 + 回退链），结果由 {@link #sFontCache} 缓存。 */
+    private Typeface buildFont(LuaValue n) {
         if (n.istable()) {
             try {
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
