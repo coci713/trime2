@@ -105,7 +105,7 @@ public final class LogActivity extends Activity {
             tabs[i] = button(names[i], () -> {
                 if (tab == choice) return;
                 tab = choice; selectedFile = null; search.setText(""); load();
-            });
+            }, 13, ui.dp(40), ui.dp(12));
             categories.addView(tabs[i], new LinearLayout.LayoutParams(0, ui.dp(46), 1));
         }
         root.addView(categories);
@@ -348,9 +348,12 @@ public final class LogActivity extends Activity {
     private LinearLayout column() { LinearLayout layout = new LinearLayout(this); layout.setOrientation(LinearLayout.VERTICAL); return layout; }
     private LinearLayout row() { LinearLayout layout = new LinearLayout(this); layout.setGravity(Gravity.CENTER_VERTICAL); return layout; }
     private Button button(String title, Runnable action) {
-        Button button = new Button(this); button.setText(title); button.setTextSize(13); button.setAllCaps(false);
-        button.setTextColor(ui.accent); button.setMinWidth(0); button.setMinimumWidth(0); button.setMinHeight(ui.dp(40));
-        button.setPadding(ui.dp(14), 0, ui.dp(14), 0); button.setStateListAnimator(null);
+        return button(title, action, 12, ui.dp(32), ui.dp(10));
+    }
+    private Button button(String title, Runnable action, int textSize, int minHeight, int hPad) {
+        Button button = new Button(this); button.setText(title); button.setTextSize(textSize); button.setAllCaps(false);
+        button.setTextColor(ui.accent); button.setMinWidth(0); button.setMinimumWidth(0); button.setMinHeight(minHeight);
+        button.setPadding(hPad, 0, hPad, 0); button.setStateListAnimator(null);
         // ★ 2026-12-19：轻微圆角（8dp）+ 水波纹，比胶囊方一些、比系统默认方角柔和
         ui.clickable(button, ui.soft, 8, 0, view -> action.run());
         return button;

@@ -35,15 +35,17 @@ public final class AppLogReader {
 
     public static RuntimeLog runtime(int uid, int pid) throws IOException {
         try {
+            // ★ 2026-12-19：vivo（OriginOS）的 logcat 加 -t 会返回空结果（实测 shell 也一样），
+            //   导致「运行日志」永远显示暂无内容。这里不再用 -t，行数上限由 collect() 自己截断。
             return new RuntimeLog(capture(new String[]{"/system/bin/logcat", "-d", "-v", "threadtime",
-                    "-b", "main", "-b", "system", "-b", "crash", "-t", "2500", "--uid=" + uid}, -1),
+                    "-b", "main", "-b", "system", "-b", "crash", "--uid=" + uid}, -1),
                     "本应用最近的运行与引擎日志 · 最多 2500 行；系统缓冲区会覆盖较早记录");
         } catch (IOException unsupported) {
             if (Thread.currentThread().isInterrupted()) throw unsupported;
             // Older Android builds may not implement --uid. Filter their output by our current PID.
             try {
-                return new RuntimeLog(capture(new String[]{"/system/bin/logcat", "-d", "-v", "threadtime",
-                        "-t", "2500"}, pid), "当前应用进程的最近日志 · 此系统不支持按应用读取历史进程日志");
+                return new RuntimeLog(capture(new String[]{"/system/bin/logcat", "-d", "-v", "threadtime"}, pid),
+                        "当前应用进程的最近日志 · 此系统不支持按应用读取历史进程日志");
             } catch (IOException fallback) {
                 fallback.addSuppressed(unsupported); throw fallback;
             }
