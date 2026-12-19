@@ -46,8 +46,10 @@ public final class MenuAppearanceChoices {
         return themes?new File(Config.getThemeDir(id),"main.lua"):new File(Config.getThemeDir(theme),"styles/"+id+"/main.lua");
     }
     private static String displayName(String theme,File source,String fallback){
-        String label=resourceName(theme,source,fallback);
-        return label.equals(fallback)?fallback:label+" ("+fallback+")";
+        // ★★ 2026-12-19：只显示 lua 里的 name，不追加 " (id)"。
+        //   1.0.7 上游在这里加了括号 ID，但我们的主题/配色向来只显示前面的中文名，
+        //   合并后用户反馈「名字都带上括号了」——恢复老行为。
+        return resourceName(theme,source,fallback);
     }
     /** Effective selection shown by the fixed entry, including inherited values. */
     public static String currentName(boolean themes){

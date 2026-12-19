@@ -2641,6 +2641,12 @@ public class TrimeService extends InputMethodService {
         }
         String style = Config.getStyle();
         ThemeManager.loadStyle(style);
+        // ★★ 2026-12-19：这条是「主题与定制」换配色的入口（AppearanceDialogSupport → reloadStyle）。
+        //   键盘视图是 InputView 的静态缓存，setKeyboard() 的 context/version 都**不含配色**，
+        //   所以换色时 setKeyboard() 会直接命中缓存 return，字母键停留旧颜色。
+        //   必须显式让缓存里的键原地 resolveStyle()（老的 setStyle(String) 路径一直有这一步，
+        //   合并 1.0.7 新增 reloadStyle() 入口时漏掉了）。
+        InputView.refreshCachedStyles();
         mRootInputView.setStyle(style);
     }
 

@@ -242,7 +242,7 @@ public class ThemeDialog {
                 LuaValue luaName = env.get("name");
                 if (luaName.isstring()) {
                     // 返回 Lua 定义的名称
-                    return luaName.tojstring()+ " (" + themeId + ")";
+                    return luaName.tojstring();
                 }
             }
         } catch (Exception e) {
