@@ -149,6 +149,8 @@ class Speech implements RecognitionListener, RecognizerListener {
     private int mComposingMiss = 0;
     /** 已被用户接管而中止的会话：后续迟到的 onPartial/onResult 一律丢弃。 */
     private boolean mAborted = false;
+    /** 诊断：本场是否已经记录过第一帧 onPartial（每场只记一条，不刷屏）。 */
+    private boolean mPartialLogged = false;
     /**
      * 「用户接管」巡查间隔。
      * <p>
@@ -345,6 +347,7 @@ class Speech implements RecognitionListener, RecognizerListener {
         // ★ 2026-10-25：每次开新会话都清掉「用户接管」标记，否则上一轮点了发送之后
         //   所有后续语音都会被 onPartial/onResult 直接丢弃（看着像语音失灵）。
         mAborted = false;
+        mPartialLogged = false;
         stopTakeoverCheck();
         if (mInline) {
             TrimeService t = TrimeService.getInstance();
@@ -451,6 +454,12 @@ class Speech implements RecognitionListener, RecognizerListener {
             return;
         }
         if (vSpeech != null) {
+            // ★ 2026-12-15 回退「点停即定稿」：曾经在这里立刻 finishVoiceComposing()，
+            //   但 onResult 的最终版（二遍/三遍修正版）是靠 setComposingText **整体覆盖**
+            //   composing 区上屏的；提前定稿后 composing 区没了，最终版会被当作新文本
+            //   追加在已定稿的那段后面 ⇒ 同一句话重复一遍（用户 11:40 实测）。
+            //   所以必须让 composing 挂着，等 onResult 覆盖后再定稿；延迟靠缩短握手等待解决。
+            SpeechLog.i("stop: vSpeech.stop()");
             vSpeech.stop();
             // ★ 2026-10-28：立刻回灰。引擎要等 FinishSession/FinishTask 握手完才回调 onEnd，
             //   这中间有 1~2s，期间一直是橙的 —— 用户点了「停」却看着还亮着，以为没反应。
@@ -751,9 +760,12 @@ class Speech implements RecognitionListener, RecognizerListener {
                 //   连续两次判否才动手（一次可能只是 App 的刷新延迟）。
                 //   ★ 2026-10-29：这里也改用三态判断 —— 用户只是按了删除改字时，
                 //   要保留剩下的字并定稿，不能当成「已发送」收尾（否则下划线一直挂着）。
+                // ★ 2026-12-15：这里只跳过这一帧、**不累计 mComposingMiss**。
+                //   连续两帧 partial（间隔可能只有 100ms）各判否一次就会立刻 abort 整场语音，
+                //   而 App 刷新滞后完全可能连续两帧读不到。真正的接管判定交给 150ms 的定时巡查
+                //   （连续两次巡查判否 ≈ 300ms），这里多判一次只会让误杀来得更快。
                 if (!trime.isVoiceComposingIntact()) {
-                    if (handleComposingMismatch(trime)) return;
-                    return; // 本帧先不写，下一帧再确认
+                    return; // 本帧先不写，下一帧/巡查再确认
                 }
                 mComposingMiss = 0;
                 mLastVoiceText = t;
@@ -819,12 +831,16 @@ class Speech implements RecognitionListener, RecognizerListener {
         Log.i(TAG, "input box taken over by user (keepText=" + keepText + "), aborting voice session");
         mAborted = true;          // 先掐掉后续 onPartial / onResult / onError
         stopTakeoverCheck();
-        if (keepText && mInline) {
+        if (mInline) {
             TrimeService t = TrimeService.getInstance();
-            // 定稿：下划线消失 ⇒ 变成编辑器自己的普通文本，后续删除由编辑器逐字处理
-            if (t != null && mLastVoiceText != null && !mLastVoiceText.isEmpty()) {
-                t.finishVoiceComposing();
-            }
+            // ★★ 2026-12-15：**无论 keepText 与否，只要还挂着语音 composing 记录就收尾定稿**。
+            //   以前 keepText=false 分支只 resetVoiceComposing()、不碰输入框 ⇒ 输入框里的
+            //   composing span 还留着（只是我们忘了记录）。用户随后一「改字」（点编辑盘 /
+            //   打字 / commitText），App 的 replaceText 会把**整个 composing 区**替换成新字
+            //   ⇒ 已上屏的整句话全消失 —— 这正是历史 bug（f7e3e793）复现的机制。
+            //   finishVoiceComposing() 幂等：记录为空直接跳过；输入框已被 App 清空时
+            //   finishComposingText() 也无副作用。
+            if (t != null) t.finishVoiceComposing();
         }
         mLastVoiceText = "";
         if (vSpeech != null) vSpeech.cancel();
@@ -878,21 +894,73 @@ class Speech implements RecognitionListener, RecognizerListener {
      * @return true 表示已经处理过（会话已收尾），调用方应立刻 return
      */
     private boolean handleComposingMismatch(TrimeService trime) {
-        if (++mComposingMiss < 2) return false;   // 一次可能只是 App 的刷新延迟
-        if (trime.voiceComposingState() == TrimeService.VOICE_COMPOSING_PARTIAL) {
-            SpeechLog.i("composing partially edited by user -> keep text & finish");
-            onUserEdit();
-        } else {
-            SpeechLog.i("composing gone (sent/cleared) -> abort without touching text");
-            abortByUserTakeover(false);
-        }
+        if (++mComposingMiss < 3) return false;   // 一两次可能只是 App 的刷新延迟（150ms×2≈300ms）
+        // ★ 2026-12-16：PARTIAL（用户改了几个字）与 GONE（被清空/发送）现在都走
+        //   takeOverByEdit()（定稿保留已识别的字 + cancel 立即恢复音量），只留日志区分。
+        int st = trime.voiceComposingState();
+        SpeechLog.i("composing mismatch state=" + st + " -> commit & end session (cancel, restore volume)");
+        takeOverByEdit();
         return true;
+    }
+
+    /**
+     * ★★ 2026-12-15：回读发现输入框对不上 ⇒ 用户/App 动了那段字。
+     *
+     * <p><b>模仿豆包输入法的关键区别在这里</b>：豆包（classes2.dex，
+     * ImeProcessAsrInputBy-CR）发现用户改字时只做两件事 ——
+     * ① 按光标漂移重算并把 composing 区域重新对齐；
+     * ② <b>识别会话继续跑，绝不 cancel</b>。所以它不会出现「说一半停住」。
+     *
+     * <p>我们原来的做法是 {@link #abortByUserTakeover(boolean)} 直接
+     * {@code vSpeech.cancel()} 掐掉整场 —— 而回读判据在微信这类自绘输入框上
+     * 会误判（把「光标点到句中/选区」当成「输入框被清空」），于是正在说话的用户
+     * 被整场掐断：字停在那儿，后面说的全部不再上屏。这就是「说一半停住」的根因。
+     *
+     * <p><b>★★ 2026-12-15：这里又必须 cancel。</b>
+     * 上一版为了「不 cancel 让它自然收尾」，实测出<b>音量不恢复</b>：
+     * 悬浮窗里语音输入、打字发送后，媒体音量一直静音（日志里
+     * {@code media volume muted 51 -> 0} 之后要等 6s~54s 才出现
+     * {@code media volume restored}）。原因很简单 —— 不 cancel 识别器，
+     * 录音线程继续跑、音频 focus 一直被占着，音量就一直被我们压着。
+     *
+     * <p>定稿保留这一点仍要（{@link #abortByUserTakeover(boolean)} 的
+     * keepText=true 就是这个语义），只是<b>补上 cancel</b>：
+     * 已识别的字定稿交出去，同时立即释放音频 focus、恢复媒体音量、按键回灰。
+     */
+    private void takeOverByEdit() {
+        SpeechLog.i("takeOverByEdit: commit current & end session (cancel, restore volume)");
+        // 定稿保留已识别的字 + cancel 识别器（立即释放音频 focus / 恢复音量）
+        abortByUserTakeover(true);
+    }
+
+    /**
+     * ★★ 2026-12-15：**用户把光标移进语音文本里** ⇒ 点光标 = 已说部分上屏 + 结束语音。
+     *
+     * <p>触发源是 {@link TrimeService#onUpdateSelection()} 的**光标漂移检测**（豆包
+     * detect drift 同款）：我们自己写 composing 时先 {@code markVoiceWrite()} 置位，
+     * 下一次回调视为我们的；不在窗口内 = 用户/App 动了光标。
+     *
+     * <p>当天先试「点光标后语音继续 + 增量插光标处」（局部追加），实测不生效；
+     * 又试「定稿 + 不 cancel」（{@link #takeOverByEdit()}），日志显示音频 focus /
+     * 媒体音量被静音到录音自然结束才恢复（实测最久 54s）—— 用户点光标就是
+     * <b>要结束</b>，必须立即释放。
+     *
+     * <p>最终拍板：<b>点光标 = 定稿上屏 + cancel 会话（立即释放音频 focus、恢复音量）</b>，
+     * 即 {@link #abortByUserTakeover(boolean)}。语义 = 用户接管了输入框（他要改字）。
+     */
+    public void takeOverByCursorMove() {
+        SpeechLog.i("takeOverByCursorMove: cursor moved -> commit & end session (cancel, restore volume)");
+        abortByUserTakeover(true);
     }
 
     @Override
     public void onPartial(String text) {
         if (mAborted || TextUtils.isEmpty(text))
             return;
+        if (!mPartialLogged) {
+            mPartialLogged = true;
+            SpeechLog.i("onPartial first len=" + text.length());
+        }
         showPartial(text);
     }
 
@@ -922,12 +990,18 @@ class Speech implements RecognitionListener, RecognizerListener {
 
     @Override
     public void onEnd() {
+        SpeechLog.i("onEnd: pendingLen=" + (mLastVoiceText == null ? 0 : mLastVoiceText.length())
+                + " aborted=" + mAborted);
         stopTakeoverCheck(); // 会话结束，巡查停掉（否则 Handler 会一直空转）
         // ★★ 2026-10-29：会话结束了就把输入框里的 composing 定稿（下划线消失）。
         //   以前这里只改状态，如果服务端只给了中间结果、没给最终结果（说完就静音、
         //   或者被 VAD 截断），下划线会一直挂在字上 —— 用户看到的是「语音明明结束了，
         //   字还带着横线，而且一按删除就整句没了」。
-        if (mInline && !mAborted && mLastVoiceText != null && !mLastVoiceText.isEmpty()) {
+        // ★★ 2026-12-15：判据只看还有没有待定稿的字，不再要求 `!mAborted`。
+        //   局部追加模式（takeOverByCursorMove）会保留 mLastVoiceText 作增量基准，
+        //   会话自然收尾时这里定稿（composing 已定稿则幂等跳过）。编辑接管
+        //   （abortByUserTakeover）已把 mLastVoiceText 清空，不会误触发。
+        if (mInline && mLastVoiceText != null && !mLastVoiceText.isEmpty()) {
             TrimeService t = TrimeService.getInstance();
             if (t != null) t.finishVoiceComposing();
             mLastVoiceText = "";
@@ -940,6 +1014,8 @@ class Speech implements RecognitionListener, RecognizerListener {
 
     @Override
     public void onResult(String result) {
+        SpeechLog.i("onResult len=" + (result == null ? -1 : result.length())
+                + " aborted=" + mAborted + " inline=" + mInline);
         if (vSpeech == null && speech == null)
             return;
         // ★ 2026-10-25：用户已接管输入框（点了发送）⇒ 这段文字已经交付过了，不能再写一遍

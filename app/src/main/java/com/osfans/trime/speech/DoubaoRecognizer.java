@@ -76,6 +76,19 @@ public class DoubaoRecognizer implements Recognizer {
     /** 服务端端口。**别再用别的常量当端口**（踩过：把超时值当端口传，连到 4000 全失败）。 */
     private static final int PORT = 443;
 
+    // ---------------- 连接池参数（2026-12-16） ----------------
+    /** 空闲回收：连接交回池后多久没人用就关断。60s 覆盖「说一段停一下再说」，
+     *  又不会让低频用户在后台空耗连接。 */
+    private static final long POOL_IDLE_MS = 60_000;
+    /** 保活周期：连接空闲时这个间隔内收不到任何帧就发一次 WS ping（也是空闲回收的检查点）。
+     *  25s 远低于服务端连接超时，又比豆包 5s 轮询省电得多。 */
+    private static final long IDLE_PING_MS = 25_000;
+    /** 复用前验证连接存活的等待上限（发 ping 等 pong）。 */
+    private static final long REUSE_VERIFY_MS = 2000;
+    /** 验证超时但连接没死、且空闲很短时直接复用（赌它活着）：别因服务端偶尔不回 pong
+     *  就把短间隔内的复用机会白白丢掉。 */
+    private static final long REUSE_OPTIMISTIC_MS = 10_000;
+
     // 公开常量（与豆包输入法 App 一致，aid=401734）
     private static final String APP_KEY = "OrnqKvSSrs";
     private static final String AID = "401734";
@@ -103,6 +116,11 @@ public class DoubaoRecognizer implements Recognizer {
     private Thread mRecvThread;
     private Thread mRecThread;
     private final Object mSendLock = new Object();
+    // ★ 2026-12-16：连接池。mCurrConn = 本场会话在用的连接；mPooled = 交回池里待复用的那条。
+    private volatile VoiceConn mCurrConn = null;
+    private volatile VoiceConn mPooled = null;
+    /** 本场会话是否已真正建立（握手过了、业务帧该交给 handleMessage）。 */
+    private volatile boolean mSessionActive = false;
     /** 保护 Opus 编码器句柄：录音线程 encode 与 cleanup 的 destroyEncoder 必须互斥，
      *  否则取消/重开语音时会在 native 层 use-after-free（SIGSEGV，进程闪退，
      *  Java 侧 catch(Throwable) 拦不住）。 */
@@ -134,6 +152,8 @@ public class DoubaoRecognizer implements Recognizer {
     private boolean mSessionFinished = false;
     private boolean mTaskFinished = false;
     private boolean mGotFinal = false; // 已收到最终识别文本（AsrResponse is_final / stream_asr_finish）
+    /** 诊断：本场是否已经记录过第一帧识别结果（每场只记一条，看「说话不出字」是卡在服务端还是上屏）。 */
+    private boolean mPartialLogged = false;
 
     // ★★ 2026-10-28「按下即收音」：
     //   旧顺序是「连 WS → StartTask → StartSession → 才开 AudioRecord」，所以从点语音键
@@ -152,6 +172,61 @@ public class DoubaoRecognizer implements Recognizer {
         PendingFrame(byte[] data, long ts) {
             this.data = data;
             this.ts = ts;
+        }
+    }
+
+    // ---------------- 连接池（跨语音会话复用已握手的连接） ----------------
+    /**
+     * ★★ 2026-12-16：连接池 —— **语音会话结束不关连接，而是留池复用**。
+     *
+     * <p>为什么：以前每说一句话都要从 DNS → TCP → TLS → WS 握手<b>整条走一遍</b>
+     * （正常 0.3~0.4s，走代理/网络抖动时 6~18s），四个环节每场全过一遍，
+     * 抖一下就整场失败 —— 用户感觉就是我们「网络不稳」。豆包输入法用的是
+     * SAMI Core 的连接池（反编译证据 `SAMICoreConnectPoolSetting`：
+     * {@code clientCnt=2} / {@code retryCnt=5} / {@code pollingIntervalTime=5000}），
+     * 常驻连接、随用随发，所以它稳。
+     *
+     * <p>这里做成<b>单槽</b>（语音串行，一次只说一句，一条够）+<b>懒复用</b>
+     * +<b>空闲回收</b>，不常驻常驻轮询（照抄豆包 5s 保活轮询会白耗电）：
+     * <ul>
+     *   <li>会话自然收尾（说完）⇒ 连接交回池，60s 内下句话直接复用，零握手。</li>
+     *   <li>60s 没人说话 ⇒ 连接被回收关断，低频使用时等于现在的行为，不多耗电。</li>
+     *   <li>取消/重启（{@link #cancel()}）⇒ <b>关连接</b>不留下，下回重连。</li>
+     * </ul>
+     */
+    private final class VoiceConn {
+        final SSLSocket socket;
+        final InputStream in;
+        final OutputStream out;
+        Thread recvThread;
+        volatile boolean alive = true;
+        volatile long lastUsedAt;   // 最近一次会话用到它的时刻（空闲回收判据）
+        volatile long lastPongAt;  // 最近一次收到 pong（复用前验证连接真的活着）
+
+        VoiceConn(SSLSocket socket, InputStream in, OutputStream out) {
+            this.socket = socket;
+            this.in = in;
+            this.out = out;
+            this.lastUsedAt = System.currentTimeMillis();
+        }
+
+        /** 连接级发送（保活 ping 用）：不依赖会话级 mOut —— 会话结束后 mOut 已置空。 */
+        void sendRaw(int opcode, byte[] payload) {
+            byte[] buf = encodeFrame(opcode, payload);
+            synchronized (mSendLock) {
+                try {
+                    out.write(buf);
+                    out.flush();
+                } catch (Throwable ignore) {
+                    // ★ 2026-12-16：写失败 = 连接已断，必须标记死亡 —— 否则 tryReuseConn
+                    //   发 ping 失败也不自知，还会「乐观复用」这条死连接。
+                    alive = false;
+                }
+            }
+        }
+
+        void sendPing() {
+            sendRaw(0x9, new byte[0]);
         }
     }
     // ★ 2026-10-19 重写提交策略（旧 500ms 合并方案会导致重复上屏）：
@@ -182,6 +257,16 @@ public class DoubaoRecognizer implements Recognizer {
     //   的 socket/recorder（否则「再点一次麦克风」会被旧线程当场掐死）。
     private final java.util.concurrent.atomic.AtomicInteger mGen =
             new java.util.concurrent.atomic.AtomicInteger(0);
+    /** 诊断：本场会话握手完成（session started）的时刻，用于算首帧结果延迟。 */
+    private long mSessionStartedAt = 0;
+    /**
+     * ★ 2026-12-15：最后一帧「检测到人声」的时刻（由录音线程按音量电平更新）。
+     * <p>自动收尾必须同时满足「文本稳定」+「真的没在说话」：旧逻辑只看文本多久没变化，
+     * 网络抖动导致 interim 晚到 1.2s 时用户明明还在说，却被判成说完 ⇒ 发出 FinishSession，
+     * 服务端不再推 interim（实时出字停住），但录音还在继续送 ⇒ 用户点结束才一次性吐出全文。
+     * 这正是「说一半不出字、停掉后 1 秒才出现」的根因。
+     */
+    private volatile long mLastVoiceAt = 0;
     /** 最后一次收到新 final 的时间（**收尾时等修正版**用）；0=本会话还没出过结果。 */
     private long mLastFinalAt = 0;
     /** 最后一次收到**任意**结果帧（final 或 interim）的时间（自动收尾计时用）。
@@ -212,7 +297,7 @@ public class DoubaoRecognizer implements Recognizer {
      *  ⚠️ 这个值**只在拿到定稿帧之后才用**（见 run() 里的 stableLimit）。
      *  统一拿 1.2s 当所有情况的阈值会出事：用户中途想一下、文本暂时不变，
      *  就被判成说完了 ⇒ 会话被切断，再开口时前一句只收到半截（2026-10-25 实测）。 */
-    private static final long FINAL_IDLE_MS = 1200;
+    private static final long FINAL_IDLE_MS = 1800;
     /** 没拿到定稿帧时的阈值：可能只是中途停顿，得给足思考的余量。
      *  同时兼作「连一帧都收不到」（服务端卡住/网络半断）时的强制收尾阈值。 */
     private static final long IDLE_NO_FINAL_MS = 3000;
@@ -280,6 +365,8 @@ public class DoubaoRecognizer implements Recognizer {
         //   （mSocket 是实例字段），onEnd 又把语音键状态打回 DONE（正在录也变灰）。
         //   旧线程现在走 finally 的 stale 分支：只关自己的 mySocket，不碰新会话。
         mGen.incrementAndGet();
+        // ★ 2026-12-16：取消 = 用户彻底不说了 ⇒ 关掉本场连接（不留池复用，下回重连更稳）。
+        closeSessionConn();
         cleanup();
         // 用户主动取消：不弹错误提示，界面复位由 Speech.cancel() 负责
     }
@@ -287,6 +374,8 @@ public class DoubaoRecognizer implements Recognizer {
     @Override
     public void destroy() {
         mRunning = false;
+        closeSessionConn();
+        closePooled();   // 组件销毁：连池里待复用的连接也一并关掉
         cleanup();
     }
 
@@ -308,7 +397,7 @@ public class DoubaoRecognizer implements Recognizer {
     // ---------------- 主流程 ----------------
     private void run() {
         final int gen = mGen.get(); // 本场会话代际（restart 后旧线程由此判过期）
-        SSLSocket mySocket = null; // 本场 socket（stale 收尾时关旧场，防 fd 泄漏）
+        VoiceConn myConn = null;   // 本场在用的连接（stale 收尾时关旧场，防 fd 泄漏）
         try {
             // ★ per-session 状态全部重置：旧逻辑只重置了去重字段，mFinishSent /
             //   mTaskStarted/mSessionStarted/mSessionFinished/mTaskFinished/mGotFinal
@@ -325,6 +414,8 @@ public class DoubaoRecognizer implements Recognizer {
             mSessionFinished = false;
             mTaskFinished = false;
             mGotFinal = false;
+            mPartialLogged = false;
+            mLastVoiceAt = 0;
             mLastFinalAt = 0;
             mLastActivityAt = 0;
             mTextChangedAt = 0;
@@ -351,8 +442,13 @@ public class DoubaoRecognizer implements Recognizer {
             Log.i(TAG, "identity did=" + id.deviceId + " iid=" + id.installId);
             connect(id, gen);
             SpeechLog.i("ws connected gen=" + gen);
-            mySocket = mSocket; // 本场 socket（stale 收尾时关旧场，防 fd 泄漏）
+            myConn = mCurrConn; // 本场连接（stale 收尾时关旧场；正常收尾时交回池复用）
             sendEvent("StartTask", null);
+            // ★ 2026-12-16：StartTask 发出后才允许把帧交给 handleMessage。
+            //   复用连接时，这一行之前的帧只可能是上一场残留（正常收尾已等过修正版，
+            //   异常收尾的迟到帧最坏多等一句）⇒ 丢弃，避免串话。新建连接时 recvLoop
+            //   在握手后才起，此前行数无关紧要。
+            mSessionActive = true;
             waitFlag(gen, () -> mTaskStarted, 10000);
             if (stale(gen)) return; // 会话已被取消/重启：别再往下起录音、发事件
             String sessionPayload = buildSessionPayload(id);
@@ -360,6 +456,7 @@ public class DoubaoRecognizer implements Recognizer {
             sendEvent("StartSession", sessionPayload);
             waitFlag(gen, () -> mSessionStarted, 10000);
             if (stale(gen)) return;
+            mSessionStartedAt = System.currentTimeMillis();
             SpeechLog.i("session started gen=" + gen + " taskStarted=" + mTaskStarted);
             // 把「等握手」这段时间攒下的音频按序补发（第一句不会被吞掉）
             flushPendingAudio();
@@ -405,9 +502,14 @@ public class DoubaoRecognizer implements Recognizer {
                     long stableMs = mTextChangedAt > 0 ? now - mTextChangedAt : -1;
                     long idleMs = mLastActivityAt > 0 ? now - mLastActivityAt : -1;
                     long stableLimit = mGotFinal ? Math.min(FINAL_IDLE_MS, noFinalLimit) : noFinalLimit;
-                    if (stableMs > stableLimit || idleMs > noFinalLimit) {
+                    // ★ 2026-12-15：还在说话（最近 250ms 内音量到过人声门限）就绝不自动收尾 ——
+                    //   文本没变可能只是网络/服务端 interim 晚到，不是用户说完了。
+                    boolean speaking = mLastVoiceAt > 0 && now - mLastVoiceAt < 250;
+                    if (!speaking && (stableMs > stableLimit || idleMs > noFinalLimit)) {
                         Log.i(TAG, "finish session: text stable " + stableMs + "ms/limit " + stableLimit
                                 + "ms, no frame " + idleMs + "ms (final=" + mGotFinal + ", stopSecs=" + stopSecs + ")");
+                        SpeechLog.i("auto finish: stable=" + stableMs + " idle=" + idleMs
+                                + " final=" + mGotFinal + " stopSecs=" + stopSecs);
                         break;
                     }
                 }
@@ -431,14 +533,33 @@ public class DoubaoRecognizer implements Recognizer {
             SpeechLog.i("session done gen=" + gen + " curGen=" + mGen.get()
                     + " frames=" + mAudioFrames + " taskStarted=" + mTaskStarted
                     + " sessionStarted=" + mSessionStarted + " cancelled=" + mCancelled);
+            // ★ 2026-12-16：**只有当前代际才能清 mSessionActive**。
+            //   旧会话线程的 finally 可能晚于新会话（新会话在 connect 后已置 true）才跑，
+            //   无条件清会把新会话的业务帧全部挡掉 ⇒ 新会话 waitFlag 超时失败。
+            if (mGen.get() == gen) mSessionActive = false;
             if (mGen.get() != gen) {
                 // 本场已被 restart/cancel 取代：旧线程绝不 cleanup、绝不发 onEnd，
                 // 否则会关掉新会话的 socket/recorder、把状态打回 STATE_DONE。
-                // 但本场自己的 socket 要关掉（cancel 路径下 cleanup 已关过，幂等）；
+                // 但本场自己的连接要关掉（cancel 路径下 closeSessionConn 已关过，幂等）；
                 // 防御「非 cancel 途径的 restart」泄漏 fd + 旧 recvLoop 永远阻塞。
                 Log.i(TAG, "stale session gen=" + gen + " < current=" + mGen.get() + ", skip cleanup/onEnd");
-                closeQuietly(mySocket);
+                closeConn(myConn);
                 return;
+            }
+            // ★ 2026-12-16：正常收尾 ⇒ 连接**不关**，交回池 60s 内复用（消掉下句话的握手）。
+            //   取消（mCancelled）⇒ 彻底关（用户不说了，下回重连更稳）。
+            if (myConn != null) {
+                if (mCancelled) {
+                    closeConn(myConn);
+                } else {
+                    releaseToPool(myConn);
+                }
+            } else if (mSocket != null) {
+                // connect() 没成功返回（握手失败抛异常）⇒ 半连接 socket 没登记进 conn，
+                //   不关会泄漏 fd。cancel 路径下 closeSessionConn 已关过、mSocket 已置空。
+                SpeechLog.i("session done: close half-open socket (handshake failed)");
+                closeQuietly(mSocket);
+                mSocket = null;
             }
             cleanup();
             post(() -> mListener.onEnd());
@@ -454,6 +575,7 @@ public class DoubaoRecognizer implements Recognizer {
         try {
             if (!mFinishSent) {
                 mFinishSent = true;
+                SpeechLog.i("finishSession: send FinishSession (stopped=" + mStopped + ")");
                 sendEvent("FinishSession", null);
             }
             long t0 = System.currentTimeMillis();
@@ -476,12 +598,14 @@ public class DoubaoRecognizer implements Recognizer {
             //   静默等过 FINAL_IDLE_MS(1.2s)，那段时间里该到的帧全到了；这里只剩
             //   「刚好卡在边界」的尾巴，再等 800ms 纯属加延迟（用户实测回灰要 5 秒）。
             //   另外 cancel 路径（用户点发送/取消）不该再白等，加 !mCancelled。
-            if (mPendingFinal != null && !mCancelled) {
+            // ★ 2026-12-15：用户点「停」后不要再白等 400ms 修正版 —— 压到 200ms / 上限 700ms，
+            //   且收到 TaskFinished（服务端已发完所有结果）立刻提交。
+            if (mPendingFinal != null && !mCancelled && !mTaskFinished) {
                 long t2 = System.currentTimeMillis();
-                while (System.currentTimeMillis() - mLastFinalAt < 400
-                        && System.currentTimeMillis() - t2 < 1200
-                        && !mCancelled) {
-                    Thread.sleep(50);
+                while (System.currentTimeMillis() - mLastFinalAt < 200
+                        && System.currentTimeMillis() - t2 < 700
+                        && !mCancelled && !mTaskFinished) {
+                    Thread.sleep(30);
                 }
             }
         } catch (Throwable e) {
@@ -782,6 +906,7 @@ public class DoubaoRecognizer implements Recognizer {
                     // ★ 2026-11-23：改成**每帧**都算（20ms）。之前每 3 帧（60ms）一次，
                     //   配合大窗口显得迟钝；豆包那边是峰值保持 + 立即响应，采样要密。
                     final float lv = computeLevel(frame);
+                    if (lv >= 0.10f) mLastVoiceAt = System.currentTimeMillis();
                     post(() -> mListener.onAudioLevel(lv));
                     sendOpus(frame); // sendOpus 是同步的，不持有 frame 引用 ⇒ 可安全复用
                 }
@@ -1332,6 +1457,18 @@ public class DoubaoRecognizer implements Recognizer {
 
     // ---------------- WebSocket ----------------
     private void connect(Identity id, int gen) throws Exception {
+        // ★ 2026-12-16：先试复用池里的连接 —— 60s 内说完下句话，直接跳过 DNS+TLS+WS 握手。
+        //   这是「连续说话几乎不再重连」的关键（豆包连接池同款收益）。
+        VoiceConn reused = tryReuseConn();
+        if (reused != null) {
+            mCurrConn = reused;
+            mSocket = reused.socket;
+            mOut = reused.out;
+            mRecvThread = reused.recvThread; // 连接级 recvLoop 已常驻，不用重启
+            reused.lastUsedAt = System.currentTimeMillis();
+            SpeechLog.i("connect: reused pooled conn (skip handshake)");
+            return;
+        }
         String q = "device_id=" + id.deviceId + "&aid=" + AID;
         if (id.installId != null && !id.installId.isEmpty()) q += "&iid=" + id.installId;
         SSLSocketFactory f = (SSLSocketFactory) SSLSocketFactory.getDefault();
@@ -1408,9 +1545,16 @@ public class DoubaoRecognizer implements Recognizer {
         if (!statusLine.contains(" 101 "))
             throw new RuntimeException("WebSocket 握手失败: " + statusLine);
         Log.i(TAG, "ws connected: " + resp.split("\r\n")[0]);
+        // ★ 2026-12-16：关 Nagle（对齐豆包 native 栈的默认行为）。
+        //   实时音频是 50 帧/秒的小包，Nagle 开启时会攒包等 ACK 再发，网络一抖
+        //   帧间隔就变不均匀（用户感觉「卡一下」）。对实时流这是明确负担。
+        mSocket.setTcpNoDelay(true);
+        VoiceConn conn = new VoiceConn(mSocket, is, os);
+        mCurrConn = conn;
         mOut = os;
-        mRecvThread = new Thread(() -> recvLoop(gen), "DoubaoASR-Recv");
-        mRecvThread.start();
+        conn.recvThread = new Thread(() -> recvLoop(conn), "DoubaoASR-Recv");
+        mRecvThread = conn.recvThread;   // 仅记录引用；线程生命周期归连接管（见 VoiceConn）
+        conn.recvThread.start();
     }
 
     private byte[] randomBytes(int n) {
@@ -1438,54 +1582,88 @@ public class DoubaoRecognizer implements Recognizer {
         }
     }
 
-    private void recvLoop(int gen) {
+    /**
+     * ★ 2026-12-16：recvLoop 改成<b>连接级常驻</b>（跨语音会话存活）。
+     *
+     * <p>为什么必须常驻：会话结束时<b>不关 socket</b>（连接留池复用），
+     * 但 socket 里可能还有上一场残留的帧 —— 只有持续解析帧的 reader 才能
+     * 干净地把它们丢掉。会话间切场不再重启 reader，就不存在「读到半帧」的窗口。
+     *
+     * <p>顺带承担两件事：
+     * <ul>
+     *   <li><b>保活</b>：连接空闲时 {@link #IDLE_PING_MS} 内收不到帧就发一次 WS ping。</li>
+     *   <li><b>空闲回收</b>：超过 {@link #POOL_IDLE_MS} 没人说话 ⇒ 关连接，
+     *       低频使用时和「每场新建」等价，不额外耗电。</li>
+     * </ul>
+     */
+    private void recvLoop(VoiceConn conn) {
         try {
-            InputStream is = mSocket.getInputStream();
-            // ★ 代际校验：旧会话的 socket 要等旧 run() 线程 finally 才关，这中间新会话可能
-            //   已经开始了。此时旧 socket 里残留的帧若继续被 handleMessage 解析，会把文字
-            //   和生命周期标志（mPendingFinal/mSessionFinished…）写进**新会话**的状态 ⇒
-            //   串话、莫名多出一句上一轮的话。这里一发现代际过期就立刻停。
-            while (mRunning && mGen.get() == gen) {
-                int b0 = is.read();
+            // 空闲检查点 = 读超时。会话中服务端持续回帧，走不到超时分支。
+            conn.socket.setSoTimeout((int) IDLE_PING_MS);
+            while (conn.alive) {
+                int b0;
+                try {
+                    b0 = conn.in.read();
+                } catch (java.net.SocketTimeoutException t) {
+                    long now = System.currentTimeMillis();
+                    if (now - conn.lastUsedAt > POOL_IDLE_MS) {
+                        SpeechLog.i("pool: conn idle " + (now - conn.lastUsedAt) + "ms, recycle");
+                        conn.alive = false;
+                        break;
+                    }
+                    if (mSessionActive) continue; // 会话中没帧属正常（在收音），别乱 ping
+                    conn.sendPing();             // 空闲保活
+                    continue;
+                }
                 if (b0 < 0) break;
-                int b1 = is.read();
+                int b1 = conn.in.read();
                 if (b1 < 0) break;
                 boolean masked = (b1 & 0x80) != 0;
                 int opcode = b0 & 0x0F;
                 int len = b1 & 0x7F;
                 if (len == 126) {
-                    len = (is.read() << 8) | is.read();
+                    len = (conn.in.read() << 8) | conn.in.read();
                 } else if (len == 127) {
                     len = 0;
-                    for (int i = 0; i < 8; i++) len = (len << 8) | is.read();
+                    for (int i = 0; i < 8; i++) len = (len << 8) | conn.in.read();
                 }
                 byte[] mask = null;
                 if (masked) {
                     mask = new byte[4];
                     // ⚠️ read(byte[]) 可能读不满 4 字节（SSL 记录分段到达），必须读全，
                     //    否则掩码错位 ⇒ 整个 payload 解出来是乱码。
-                    if (readFully(is, mask, 0, 4) < 4) break;
+                    if (readFully(conn.in, mask, 0, 4) < 4) break;
                 }
                 byte[] payload = new byte[len];
                 int got = 0;
                 while (got < len) {
-                    int n = is.read(payload, got, len - got);
+                    int n = conn.in.read(payload, got, len - got);
                     if (n < 0) break;
                     got += n;
                 }
                 if (masked) for (int i = 0; i < len; i++) payload[i] ^= mask[i & 3];
                 if (opcode == 0x8) { // close
+                    conn.alive = false;
                     break;
                 } else if (opcode == 0x9) { // ping -> pong
-                    sendFrame(0xA, payload);
+                    conn.sendRaw(0xA, payload);
                 } else if (opcode == 0xA) {
-                    // pong
+                    conn.lastPongAt = System.currentTimeMillis();
                 } else if (opcode == 0x2 || opcode == 0x1) {
-                    handleMessage(payload);
+                    // ★ 串话保护：业务帧只在「会话活跃 + 这条连接正是当前场在用的」时
+                    //   交给 handleMessage。空闲/已收尾期间到的业务帧（上一场残留的
+                    //   result、60s 上限触发的一遍结果）一律丢弃 —— 否则会被写进
+                    //   下一场状态，表现成「莫名多出一句上一轮的话」。
+                    if (mSessionActive && conn == mCurrConn) handleMessage(payload);
                 }
             }
         } catch (Throwable e) {
-            if (mRunning && mGen.get() == gen) Log.e(TAG, "recv error", e);
+            if (conn.alive) Log.e(TAG, "recv error", e);
+        } finally {
+            // ★ 2026-12-16：recvLoop 退出（EOF / 读异常 / 帧中途超时 / close）⇒ 这条连接
+            //   已经没人读帧了，必须标记死亡 —— 否则 alive 仍是 true，会被 tryReuseConn
+            //   当成活连接「乐观复用」，音频发进黑洞、整场会话超时失败。
+            conn.alive = false;
         }
     }
 
@@ -1644,6 +1822,11 @@ public class DoubaoRecognizer implements Recognizer {
             } else if (DEBUG_FRAME_LOG) {
                 Log.i(TAG, "result partial: " + total);
             }
+            if (!mPartialLogged) {
+                mPartialLogged = true;
+                SpeechLog.i("first result: len=" + total.length() + " final=" + anyFinal
+                        + " dt=" + (mSessionStartedAt > 0 ? System.currentTimeMillis() - mSessionStartedAt : -1) + "ms");
+            }
             post(() -> mListener.onPartial(total));
         } catch (Throwable e) {
             Log.w(TAG, "parse result fail: " + payloadJson);
@@ -1675,6 +1858,7 @@ public class DoubaoRecognizer implements Recognizer {
         if (delta.isEmpty()) return;
         final String t = delta;
         Log.i(TAG, "result FINAL(+'" + delta + "' / total '" + p + "')");
+        SpeechLog.i("result FINAL len=" + delta.length() + " total=" + p.length());
         post(() -> mListener.onResult(t));
     }
 
@@ -1814,6 +1998,24 @@ public class DoubaoRecognizer implements Recognizer {
     }
 
     private void sendFrame(int opcode, byte[] payload) throws Exception {
+        byte[] buf = encodeFrame(opcode, payload);
+        synchronized (mSendLock) {
+            if (mOut != null) {
+                mOut.write(buf);
+                mOut.flush();
+                if (DEBUG_FRAME_LOG) {
+                    Log.i(TAG, "send frame opcode=" + opcode + " payloadLen=" + payload.length
+                            + " head=[" + hexHead(payload, 40) + "]");
+                }
+            }
+        }
+    }
+
+    /**
+     * WS 客户端帧编码（FIN + 掩码）。纯函数，不碰网络 —— 会话级发送走 {@link #sendFrame}
+     * （写 mOut），连接级保活走 {@link VoiceConn#sendRaw}（写 conn.out，会话结束后 mOut 已置空）。
+     */
+    private byte[] encodeFrame(int opcode, byte[] payload) {
         int len = payload.length;
         ByteArrayOutputStream o = new ByteArrayOutputStream(len + 14);
         o.write(0x80 | opcode); // FIN + opcode
@@ -1837,16 +2039,94 @@ public class DoubaoRecognizer implements Recognizer {
         o.write(payload, 0, len);
         byte[] buf = o.toByteArray();
         for (int i = 0; i < len; i++) buf[base + i] ^= mask[i & 3];
-        synchronized (mSendLock) {
-            if (mOut != null) {
-                mOut.write(buf);
-                mOut.flush();
-                if (DEBUG_FRAME_LOG) {
-                    Log.i(TAG, "send frame opcode=" + opcode + " payloadLen=" + len
-                            + " head=[" + hexHead(payload, 40) + "]");
-                }
+        return buf;
+    }
+
+    // ---------------- 连接池操作（2026-12-16） ----------------
+
+    /**
+     * 试着拿池里那条连接复用（跳过 DNS+TLS+WS 握手）。
+     *
+     * @return 可复用的连接；没有可复用的（为空/已死/空闲超时/验证不过）⇒ null，调用方走全新握手
+     */
+    private VoiceConn tryReuseConn() {
+        VoiceConn c = mPooled;
+        mPooled = null;   // 先摘出来，避免复验期间被别的线程误用
+        if (c == null) return null;
+        long idle = System.currentTimeMillis() - c.lastUsedAt;
+        if (!c.alive || idle > POOL_IDLE_MS) {
+            SpeechLog.i("pool: discard (alive=" + c.alive + ", idle=" + idle + "ms)");
+            closeConn(c);
+            return null;
+        }
+        // 验证连接真的活着：发 ping 等 pong。别拿「上次成功过」当依据 ——
+        // 手机锁屏/切网后连接早就断了，直接复用会把音频发进黑洞。
+        long before = c.lastPongAt;
+        c.sendPing();
+        long t0 = System.currentTimeMillis();
+        while (c.alive && System.currentTimeMillis() - t0 < REUSE_VERIFY_MS) {
+            if (c.lastPongAt > before) break;
+            try {
+                Thread.sleep(20);
+            } catch (Throwable ignore) {
             }
         }
+        if (c.alive && c.lastPongAt > before) {
+            SpeechLog.i("pool: reuse conn (idle=" + idle + "ms, pong verified)");
+            return c;
+        }
+        if (c.alive && idle < REUSE_OPTIMISTIC_MS) {
+            // 验证超时但连接没死、且刚用完（<10s）⇒ 直接复用。服务端偶尔不回 pong，
+            // 别因此丢掉短间隔内的复用机会（那正是「连续说话」的主场景）。
+            SpeechLog.i("pool: reuse conn optimistically (idle=" + idle + "ms, no pong)");
+            return c;
+        }
+        SpeechLog.i("pool: reuse verify failed, drop (alive=" + c.alive + ", idle=" + idle + "ms)");
+        closeConn(c);
+        return null;
+    }
+
+    /** 关闭连接（幂等）：标记死亡让 recvLoop 退出、关 socket、打断读线程。 */
+    private void closeConn(VoiceConn c) {
+        if (c == null) return;
+        c.alive = false;
+        closeQuietly(c.socket);
+        if (c.recvThread != null) {
+            try {
+                c.recvThread.interrupt();
+            } catch (Throwable ignore) {
+            }
+        }
+    }
+
+    /** 会话正常收尾：连接交回池，下句话（60s 内）直接复用。 */
+    private void releaseToPool(VoiceConn c) {
+        if (c == null) return;
+        if (!c.alive) return;
+        c.lastUsedAt = System.currentTimeMillis();
+        if (mCurrConn == c) mCurrConn = null;   // 本场已交账，别让它继续指向池里的连接
+        VoiceConn prev = mPooled;
+        mPooled = c;
+        closeConn(prev);   // 单槽：新的一条进来，旧的那条关掉（极端情况：并发残留）
+        SpeechLog.i("pool: conn released for reuse (idle window " + (POOL_IDLE_MS / 1000) + "s)");
+    }
+
+    /** 关当前会话在用的连接（可能还没建完 —— 半连接状态也要兜住）。 */
+    private void closeSessionConn() {
+        VoiceConn c = mCurrConn;
+        mCurrConn = null;
+        closeConn(c);
+        if (mSocket != null) {   // 还没登记进 conn 的半连接（握手失败前）
+            closeQuietly(mSocket);
+            mSocket = null;
+        }
+    }
+
+    /** 组件销毁：连池里待复用的连接也关掉。 */
+    private void closePooled() {
+        VoiceConn c = mPooled;
+        mPooled = null;
+        closeConn(c);
     }
 
     // ---------------- Protobuf-like (sami) 编解码 ----------------
@@ -2139,10 +2419,6 @@ public class DoubaoRecognizer implements Recognizer {
         } catch (Throwable ignore) {
         }
         try {
-            if (mRecvThread != null) mRecvThread.interrupt();
-        } catch (Throwable ignore) {
-        }
-        try {
             if (mRecorder != null) {
                 mRecorder.stop();
                 mRecorder.release();
@@ -2150,12 +2426,12 @@ public class DoubaoRecognizer implements Recognizer {
             }
         } catch (Throwable ignore) {
         }
-        try {
-            if (mSocket != null) mSocket.close();
-        } catch (Throwable ignore) {
-        }
-        // mOut 的清空必须与 sendFrame 的写操作共用同一把锁：否则旧线程可能
-        // 刚通过 mOut != null 判空、cleanup 就把 mOut 置空 ⇒ NPE。
+        // ★ 2026-12-16：连接生命周期移交连接池 —— cleanup() 不再关 socket、
+        //   不再 interrupt recvThread（否则池里那条待复用的连接会被误杀）。
+        //   关连接是 run() finally（stale/cancel → closeConn）、cancel()/destroy()
+        //   （closeSessionConn/closePooled）的职责。
+        //   mOut 的清空必须与 sendFrame 的写操作共用同一把锁：否则旧线程可能
+        //   刚通过 mOut != null 判空、cleanup 就把 mOut 置空 ⇒ NPE。
         synchronized (mSendLock) {
             mSocket = null;
             mOut = null;

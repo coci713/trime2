@@ -63,9 +63,19 @@ public class EditorPadView extends View {
         final RectF rect;
         final Path path;
         final boolean inner;
+        // ★ 2026-12-15：键帽渐变的每键缓存（原先每帧每键 new 4 个 LinearGradient）。
+        final CapShaders cap = new CapShaders();
         KeyDef(String cmd, RectF rect, Path path, boolean inner) {
             this.cmd = cmd; this.rect = rect; this.path = path; this.inner = inner;
         }
+    }
+
+    /** 立体键帽的 4 层线性渐变缓存：参数（几何/颜色/按下态）不变就直接复用。 */
+    private static final class CapShaders {
+        float top, bottom;
+        int topC, midC, botC;
+        boolean pressed;
+        LinearGradient body, hi, dark, refl;
     }
 
     private final TrimeService mService;
@@ -108,6 +118,14 @@ public class EditorPadView extends View {
     private float mW, mH, mPadR, mPadCX, mPadCY, mSelectR, mHoleHalf, mHoleCorner, mGap;
     private final List<KeyDef> mKeys = new ArrayList<>();
     private final Map<String, Path> mSectorPaths = new HashMap<>();
+    // ★ 2026-12-15：onDraw 每帧复用，避免逐键 new RectF / new Path。
+    private final RectF mTmpRect = new RectF();
+    private final Path mTmpPath = new Path();
+    private final RectF mSelectRect = new RectF();
+    private final Path mSelectPath = new Path();
+    private final CapShaders mSelectCap = new CapShaders();
+    private Shader mDialShader, mDialHiShader;
+    private float mDialShaderCx, mDialShaderCy, mDialShaderR;
 
     // --- ★ 2026-12-07：CyIME 式「键内炫光」移植（同 KeyView：按下键面炸开粒子 + 渐变光晕）---
     private static final int GLOW_DURATION_MS = 500;
@@ -326,6 +344,13 @@ public class EditorPadView extends View {
             p.op(p, cut, Path.Op.DIFFERENCE);
             mKeys.add(new KeyDef(INNER_CMDS[i], r, p, true));
         }
+        // 中央选择键的几何缓存（原先每帧 new RectF + new Path）。
+        float half = mSelectR * 0.92f;
+        mSelectRect.set(cx - half, cy - half, cx + half, cy + half);
+        mSelectPath.reset();
+        mSelectPath.addRoundRect(mSelectRect, half * 0.32f, half * 0.32f, Path.Direction.CW);
+        mDialShader = null;
+        mDialHiShader = null;
     }
 
     private Path makeSector(float a1, float a2) {
@@ -360,7 +385,7 @@ public class EditorPadView extends View {
     private void drawKeyLens(Canvas canvas, Path path, boolean pressed) {
         if (!mGlassEnabled) return;
         try {
-            RectF b = new RectF();
+            RectF b = mTmpRect;
             path.computeBounds(b, true);
             canvas.save();
             canvas.clipPath(path);   // 内键凹弧处不溢出，只把透镜画在真实键形内
@@ -384,7 +409,8 @@ public class EditorPadView extends View {
     private void drawDialLens(Canvas canvas) {
         if (!mGlassEnabled) return;
         try {
-            RectF r = new RectF(mPadCX - mPadR, mPadCY - mPadR, mPadCX + mPadR, mPadCY + mPadR);
+            RectF r = mTmpRect;
+            r.set(mPadCX - mPadR, mPadCY - mPadR, mPadCX + mPadR, mPadCY + mPadR);
             LiquidGlassFrameLayout.drawLens(this, canvas, r, mGlassStyle, 0f, .5f, .5f);
         } catch (Throwable ignored) {
         }
@@ -597,7 +623,7 @@ public class EditorPadView extends View {
             if (dir.equals(mGlowCmd)) {
                 Path sec = mSectorPaths.get(dir);
                 if (sec != null) {
-                    RectF sr = new RectF();
+                    RectF sr = mTmpRect;
                     sec.computeBounds(sr, true);
                     drawGlow(canvas, sec, sr);
                 }
@@ -627,7 +653,7 @@ public class EditorPadView extends View {
             } else if (KEY_STYLE == STYLE_SPHERE) {
                 drawSphereKey(canvas, k.path, k.rect, fill, pressed, STYLE_SPHERE);
             } else {
-                drawCapKey(canvas, k.path, k.rect, fill, pressed);
+                drawCapKey(canvas, k.path, k.rect, fill, pressed, k.cap);
             }
             // ★ 2026-12-07 键内炫光：盖在键帽上、文字之下（同主键盘 KeyView 顺序）
             if (k.cmd.equals(mGlowCmd)) drawGlow(canvas, k.path, k.rect);
@@ -652,14 +678,21 @@ public class EditorPadView extends View {
         int hi = lighten(base, hiAmt);
         int edge = darken(base, lb > 0.55f ? 0.58f : 0.52f); // 亮色靠边缘压暗出球感
 
-        mFill.setShader(new RadialGradient(mPadCX, mPadCY - mPadR * 0.22f, mPadR,
-                new int[]{hi, base, edge}, new float[]{0f, 0.52f, 1f}, Shader.TileMode.CLAMP));
+        // ★ 2026-12-15：圆盘渐变按几何缓存，只在尺寸变化后重建。
+        if (mDialShader == null || mDialShaderCx != mPadCX || mDialShaderCy != mPadCY
+                || mDialShaderR != mPadR) {
+            mDialShaderCx = mPadCX; mDialShaderCy = mPadCY; mDialShaderR = mPadR;
+            mDialShader = new RadialGradient(mPadCX, mPadCY - mPadR * 0.22f, mPadR,
+                    new int[]{hi, base, edge}, new float[]{0f, 0.52f, 1f}, Shader.TileMode.CLAMP);
+            mDialHiShader = new LinearGradient(0, mPadCY - mPadR, 0, mPadCY,
+                    mTopHi, Color.argb(0, 255, 255, 255), Shader.TileMode.CLAMP);
+        }
+        mFill.setShader(mDialShader);
         canvas.drawCircle(mPadCX, mPadCY, mPadR, mFill);
         mFill.setShader(null);
 
         // 顶部柔光：球的上缘受点光，别太亮
-        mFill.setShader(new LinearGradient(0, mPadCY - mPadR, 0, mPadCY,
-                mTopHi, Color.argb(0, 255, 255, 255), Shader.TileMode.CLAMP));
+        mFill.setShader(mDialHiShader);
         canvas.drawCircle(mPadCX, mPadCY, mPadR, mFill);
         mFill.setShader(null);
     }
@@ -695,8 +728,8 @@ public class EditorPadView extends View {
 
     private void drawSelectKey(Canvas canvas) {
         float half = mSelectR * 0.92f;
-        RectF r = new RectF(mPadCX - half, mPadCY - half, mPadCX + half, mPadCY + half);
-        Path sq = roundRectPath(r, half * 0.32f);
+        RectF r = mSelectRect;
+        Path sq = mSelectPath;
         boolean selPressed = CENTER.equals(mDownCmd);
         int fill;
         if (mSelecting) fill = mSectorGlow;
@@ -708,7 +741,7 @@ public class EditorPadView extends View {
         } else if (KEY_STYLE == STYLE_SPHERE) {
             drawSphereKey(canvas, sq, r, fill, mSelecting || selPressed, STYLE_SPHERE);
         } else {
-            drawCapKey(canvas, sq, r, fill, mSelecting || selPressed);
+            drawCapKey(canvas, sq, r, fill, mSelecting || selPressed, mSelectCap);
         }
         // 中央「Tt/选择」键同样有炫光
         if (CENTER.equals(mGlowCmd)) drawGlow(canvas, sq, r);
@@ -739,7 +772,7 @@ public class EditorPadView extends View {
     }
 
     private void drawGlassKey(Canvas canvas, Path path, boolean pressed, int fillOverride, boolean tinted) {
-        RectF b = new RectF();
+        RectF b = mTmpRect;
         path.computeBounds(b, true);
         int fill = fillOverride != -1 ? fillOverride : (pressed ? mGlassFillPressed : mGlassFill);
         canvas.save();
@@ -848,7 +881,7 @@ public class EditorPadView extends View {
      * 再贴一条上缘内高光、一条下缘内暗边。**不用径向渐变**（那是球 / 玻璃发光），
      * **不加投影厚边**（上一版被否）。
      */
-    private void drawCapKey(Canvas canvas, Path path, RectF b, int fill, boolean pressed) {
+    private void drawCapKey(Canvas canvas, Path path, RectF b, int fill, boolean pressed, CapShaders cache) {
         // 半透明玻璃键帽：保留 fill 的 alpha（玻璃键底色），让底下的透镜透上来，
         // 但给上下限——保证键帽可读、删除/回车这类特殊键不至于全透。
         int baseA = Color.alpha(fill);
@@ -859,30 +892,43 @@ public class EditorPadView extends View {
         int midC = pressed ? darken(base, 0.94f) : base;
         int botC = darken(base, pressed ? 0.80f : 0.80f);
 
+        // ★ 2026-12-15：渐变按「几何 + 颜色 + 按下态」缓存，稳态绘制零 Shader 分配。
+        if (cache == null) cache = mSelectCap;
+        if (cache.body == null || cache.top != b.top || cache.bottom != b.bottom
+                || cache.topC != topC || cache.midC != midC || cache.botC != botC
+                || cache.pressed != pressed) {
+            cache.top = b.top; cache.bottom = b.bottom;
+            cache.topC = topC; cache.midC = midC; cache.botC = botC; cache.pressed = pressed;
+            cache.body = new LinearGradient(0, b.top, 0, b.bottom,
+                    new int[]{topC, midC, botC}, new float[]{0f, 0.42f, 1f}, Shader.TileMode.CLAMP);
+            cache.hi = new LinearGradient(0, b.top, 0, b.top + b.height() * 0.20f,
+                    Color.argb(pressed ? 30 : 130, 255, 255, 255),
+                    Color.argb(0, 255, 255, 255), Shader.TileMode.CLAMP);
+            cache.dark = new LinearGradient(0, b.bottom - b.height() * 0.28f, 0, b.bottom,
+                    Color.argb(0, 0, 0, 0),
+                    Color.argb(pressed ? 34 : 80, 0, 0, 0), Shader.TileMode.CLAMP);
+            cache.refl = new LinearGradient(0, b.bottom - b.height() * 0.055f, 0, b.bottom,
+                    Color.argb(0, 255, 255, 255),
+                    Color.argb(pressed ? 18 : 52, 255, 255, 255), Shader.TileMode.CLAMP);
+        }
+
         canvas.save();
         canvas.clipPath(path);
         mFill.setStyle(Paint.Style.FILL);
         // ① 顶面：上亮 → 中 → 下暗（线性，键帽弧面）
-        mFill.setShader(new LinearGradient(0, b.top, 0, b.bottom,
-                new int[]{topC, midC, botC}, new float[]{0f, 0.42f, 1f}, Shader.TileMode.CLAMP));
+        mFill.setShader(cache.body);
         canvas.drawRect(b.left, b.top, b.right, b.bottom, mFill);
         mFill.setShader(null);
         // ② 上缘内高光：贴着上边的一条
-        mFill.setShader(new LinearGradient(0, b.top, 0, b.top + b.height() * 0.20f,
-                Color.argb(pressed ? 30 : 130, 255, 255, 255),
-                Color.argb(0, 255, 255, 255), Shader.TileMode.CLAMP));
+        mFill.setShader(cache.hi);
         canvas.drawRect(b.left, b.top, b.right, b.bottom, mFill);
         mFill.setShader(null);
         // ③ 下缘内暗边（大范围压暗，键帽背光）
-        mFill.setShader(new LinearGradient(0, b.bottom - b.height() * 0.28f, 0, b.bottom,
-                Color.argb(0, 0, 0, 0),
-                Color.argb(pressed ? 34 : 80, 0, 0, 0), Shader.TileMode.CLAMP));
+        mFill.setShader(cache.dark);
         canvas.drawRect(b.left, b.top, b.right, b.bottom, mFill);
         mFill.setShader(null);
         // ④ 最底一条反射光：键帽下缘倒角被反上来的一点亮，压在暗边之上
-        mFill.setShader(new LinearGradient(0, b.bottom - b.height() * 0.055f, 0, b.bottom,
-                Color.argb(0, 255, 255, 255),
-                Color.argb(pressed ? 18 : 52, 255, 255, 255), Shader.TileMode.CLAMP));
+        mFill.setShader(cache.refl);
         canvas.drawRect(b.left, b.top, b.right, b.bottom, mFill);
         mFill.setShader(null);
         canvas.restore();
@@ -1019,7 +1065,8 @@ public class EditorPadView extends View {
 
     private void curvedArrow(Canvas c, float ix, float iy, float hs, boolean redo) {
         float s = redo ? -1f : 1f;
-        Path p = new Path();
+        Path p = mTmpPath;
+        p.reset();
         p.moveTo(ix + s * hs * 0.55f, iy + hs * 0.45f);
         p.cubicTo(ix + s * hs * 0.55f, iy - hs * 0.55f,
                   ix - s * hs * 0.55f, iy - hs * 0.55f,
@@ -1043,7 +1090,8 @@ public class EditorPadView extends View {
     }
 
     private void backspace(Canvas c, float ix, float iy, float hs) {
-        Path p = new Path();
+        Path p = mTmpPath;
+        p.reset();
         p.moveTo(ix - hs * 0.7f, iy);
         p.lineTo(ix - hs * 0.2f, iy - hs * 0.5f);
         p.lineTo(ix + hs * 0.65f, iy - hs * 0.5f);
@@ -1072,18 +1120,25 @@ public class EditorPadView extends View {
 
     private void copyIcon(Canvas c, float ix, float iy, float hs) {
         float r = hs * 0.16f;
-        c.drawRoundRect(new RectF(ix - hs * 0.6f, iy - hs * 0.55f, ix + hs * 0.2f, iy + hs * 0.25f), r, r, mIcon);
-        c.drawRoundRect(new RectF(ix - hs * 0.15f, iy - hs * 0.2f, ix + hs * 0.6f, iy + hs * 0.6f), r, r, mIcon);
+        RectF rr = mTmpRect;
+        rr.set(ix - hs * 0.6f, iy - hs * 0.55f, ix + hs * 0.2f, iy + hs * 0.25f);
+        c.drawRoundRect(rr, r, r, mIcon);
+        rr.set(ix - hs * 0.15f, iy - hs * 0.2f, ix + hs * 0.6f, iy + hs * 0.6f);
+        c.drawRoundRect(rr, r, r, mIcon);
     }
 
     private void clipboard(Canvas c, float ix, float iy, float hs) {
         float r = hs * 0.16f;
-        c.drawRoundRect(new RectF(ix - hs * 0.45f, iy - hs * 0.42f, ix + hs * 0.45f, iy + hs * 0.62f), r, r, mIcon);
-        c.drawRoundRect(new RectF(ix - hs * 0.2f, iy - hs * 0.62f, ix + hs * 0.2f, iy - hs * 0.32f), r, r, mIcon);
+        RectF rr = mTmpRect;
+        rr.set(ix - hs * 0.45f, iy - hs * 0.42f, ix + hs * 0.45f, iy + hs * 0.62f);
+        c.drawRoundRect(rr, r, r, mIcon);
+        rr.set(ix - hs * 0.2f, iy - hs * 0.62f, ix + hs * 0.2f, iy - hs * 0.32f);
+        c.drawRoundRect(rr, r, r, mIcon);
     }
 
     private void returnArrow(Canvas c, float ix, float iy, float hs) {
-        Path p = new Path();
+        Path p = mTmpPath;
+        p.reset();
         p.moveTo(ix + hs * 0.6f, iy - hs * 0.45f);
         p.lineTo(ix + hs * 0.6f, iy + hs * 0.15f);
         p.lineTo(ix - hs * 0.45f, iy + hs * 0.15f);
@@ -1099,7 +1154,8 @@ public class EditorPadView extends View {
         mIcon.setStrokeCap(Paint.Cap.ROUND);
         mIcon.setStrokeJoin(Paint.Join.ROUND);
         mIcon.setPathEffect(null);
-        Path p = new Path();
+        Path p = mTmpPath;
+        p.reset();
         switch (dir) {
             case "up":
                 p.moveTo(cx - s, cy + s * 0.6f); p.lineTo(cx, cy - s * 0.6f); p.lineTo(cx + s, cy + s * 0.6f);

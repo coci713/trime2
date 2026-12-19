@@ -189,6 +189,7 @@ public class TrimeService extends InputMethodService {
     private ArrayList<String> mClipboardImages;
     /** 图片历史条数上限（超出淘汰最老的，并删掉对应文件）。 */
     private static final int IMAGE_HISTORY_MAX = 20;
+
     private ClipboardManager manager;
     private ClipboardManager.OnPrimaryClipChangedListener mOnPrimaryClipChangedListener;
     private int mClipboardSize = 300;
@@ -350,6 +351,11 @@ public class TrimeService extends InputMethodService {
     public void onDestroy() {
         // ★ 2026-11-02：打字统计的合并写盘可能还挂着，销毁前兜底落盘，防丢最后几字
         TypingStats.flushIfLoaded();
+        // ★ 2026-12-15：剪贴板落盘已改为合并异步，销毁前同步写完，防丢最后一次复制。
+        try {
+            ClipboardStore.get(this).flushSync();
+        } catch (Throwable ignored) {
+        }
         // ★ 2026-12-01 实体键盘：注销设备监听，避免销毁后回调到失效的 Service。
         if (mInputManager != null) mInputManager.unregisterInputDeviceListener(mKeyboardDevices);
         unregisterClipEvents();
@@ -2440,6 +2446,18 @@ public class TrimeService extends InputMethodService {
         }
         mCurrSelEnd = newSelEnd;
         mCurrSelStart = newSelStart;
+        // ★★ 2026-12-15：豆包「detect drift」同款 —— 语音 composing 活跃时，
+        //   用户/App 把光标挪离我们写的区域 ⇒ 点光标 = 定稿上屏 + 结束语音（立即恢复音量）。
+        //   {@link #markVoiceWrite()} 置位的下一帧算「我们的写入」，其余 = 用户/App 动光标。
+        //   窗口兜底：写一次 composing 可能引出多帧回调，落在窗口内的一并算我们的。
+        if (voiceComposingActive() && mSpeech != null && mSpeech.isBusy()) {
+            boolean ours = mVoiceExpectNextSelection;
+            mVoiceExpectNextSelection = false;
+            long dt = android.os.SystemClock.uptimeMillis() - mVoiceLastWriteAt;
+            if (!ours && dt > VOICE_DRIFT_WINDOW_MS) {
+                notifyVoiceCursorMoved();
+            }
+        }
         previousIdx = 0;
         nextIdx = 0;
     }
@@ -2644,6 +2662,9 @@ public class TrimeService extends InputMethodService {
      * @return true 表示已由本方法处理（含边界吞掉），false 表示回退原生键事件
      */
     public boolean editorMoveCursor(int delta) {
+        // ★ 2026-12-15：编辑盘一动手（改字）就先把语音 composing 定稿保留，
+        //   免得「点修改」时字还挂在下划线里被 App 整段替换掉。
+        finishVoiceOnUserInput();
         return moveCursorBy(delta);
     }
 
@@ -2653,6 +2674,7 @@ public class TrimeService extends InputMethodService {
      * 实测「点了没反应」。setSelection 由编辑器自己 clamp，必生效。
      */
     public void editorMoveToStart() {
+        finishVoiceOnUserInput();
         setSelectionTo(0);
     }
 
@@ -2660,6 +2682,7 @@ public class TrimeService extends InputMethodService {
      * ★ 2026-11-05：编辑盘「段尾」—— 直接跳光标到文本最后（{@code setSelection(len)}）。
      */
     public void editorMoveToEnd() {
+        finishVoiceOnUserInput();
         setSelectionTo(-1);
     }
 
@@ -2685,6 +2708,8 @@ public class TrimeService extends InputMethodService {
      * 组合键（如 Ctrl+C）用 {@code mask} 传 {@code KeyEvent.META_CTRL_ON} 等。
      */
     public void editorSendKey(int keyCode, int mask) {
+        // ★ 2026-12-15：编辑盘任何按键（删除/回车/撤销/粘贴…）都先定稿语音 composing
+        finishVoiceOnUserInput();
         sendDownUpKeyEvents(keyCode, mask);
     }
 
@@ -2695,6 +2720,8 @@ public class TrimeService extends InputMethodService {
      * （理由同 {@link #editorMoveToStart()}）。清空后一并复位编辑盘选区锚点。
      */
     public void editorClearAll() {
+        // ★ 2026-12-15：语音 composing 先定稿再清空（幂等；用户主动清空语义不变）
+        finishVoiceOnUserInput();
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return;
         boolean batched = false;
@@ -2813,6 +2840,57 @@ public class TrimeService extends InputMethodService {
      * 详见 {@link #isVoiceComposingIntact()}。
      */
     private String mVoiceComposing = "";
+    /**
+     * ★ 2026-12-15：是否至少一次在输入框里读回过我们自己写的语音 composing。
+     * <p>有些 App 的 InputConnection 不把 composing 文本算进 getTextBeforeCursor（或刷新滞后），
+     * 若从没读到过就一律判「被清空」，会把整场语音误杀（说话不出字、最终结果被 cancel 丢掉）。
+     */
+    private boolean mVoiceComposingSeen = false;
+
+    /**
+     * ★ 2026-12-15：我们自己刚写过一次语音 composing（下一次 {@code onUpdateSelection} 是我们的）。
+     * {@link #onUpdateSelection} 用它区分「我们写导致的光标变化」和「用户/App 自己动的光标」。
+     */
+    private volatile boolean mVoiceExpectNextSelection = false;
+
+    /** 上次我们写语音 composing 的时刻（uptimeMillis），配合短窗口兜底判「这次变化是我们的」。 */
+    private volatile long mVoiceLastWriteAt = 0;
+
+    /** 本会话是否已发过 requestCursorUpdates（只在第一次写 composing 时发）。 */
+    private volatile boolean mVoiceCursorRequested = false;
+
+    /**
+     * ★ 2026-12-15：光标漂移检测的「短窗口兜底」时长（毫秒）。
+     * 写一次 composing 有时会引出 2~3 帧 onUpdateSelection（set + finish 各一次），
+     * 第一帧由 {@code mVoiceExpectNextSelection} 吃掉，落在该窗口内的后续帧也算我们的。
+     */
+    private static final long VOICE_DRIFT_WINDOW_MS = 400;
+
+    /** ★ 2026-12-15：语音 composing 是否活跃（事件驱动接管判据）。 */
+    private boolean voiceComposingActive() {
+        return mVoiceComposing != null && !mVoiceComposing.isEmpty();
+    }
+
+    /** 记一笔「我们刚写了」，下一次 onUpdateSelection 不再当成用户动光标。 */
+    private void markVoiceWrite() {
+        mVoiceLastWriteAt = android.os.SystemClock.uptimeMillis();
+        mVoiceExpectNextSelection = true;
+    }
+
+    /**
+     * ★ 2026-12-15：用户把光标移动/选区改到了别处 ⇒ 语音那段字交给他（定稿 + 停上屏）。
+     *
+     * <p>这是豆包「detect drift」的同款判据：豆包（classes2.dex，ImeProcessAsrInputBy-CR）
+     * 发现光标位置与它预期的 composing 区域对不上时，就重算区域并把字交给用户。
+     *
+     * <p>我们原来的回读判据（{@link #voiceComposingState()}）做不到这件事 —— 把光标前后
+     * 文本拼起来整句还在，就判 INTACT，于是用户移到句中改字后，下一帧 partial 又把
+     * composing 区整体重写一遍，光标被拽回句尾。
+     */
+    public void notifyVoiceCursorMoved() {
+        Speech s = mSpeech;
+        if (s != null) s.takeOverByCursorMove();
+    }
 
     /**
      * ★★ 2026-10-29：语音那段字还带下划线挂在输入框里时，用户敲了键盘 —— 先把它定稿。
@@ -2857,6 +2935,9 @@ public class TrimeService extends InputMethodService {
         if (ic == null) return;
         mVoiceComposing = text == null ? "" : text.toString();
         ic.setComposingText(text == null ? "" : text, 1);
+        // ★ 2026-12-15：记一笔「这是我们的写入」，下一帧 onUpdateSelection 才算我们的。
+        //   否则写 composing 引起的回调会被当成用户动光标，把正在识别的语音误判成接管。
+        markVoiceWrite();
     }
 
     /** 语音定稿：把输入框里的 composing 转成正式文本（去掉下划线）。 */
@@ -2877,18 +2958,24 @@ public class TrimeService extends InputMethodService {
         SpeechLog.i("finishVoiceComposing: COMMIT " + mVoiceComposing.length() + " chars");
         InputConnection ic = getCurrentInputConnection();
         mVoiceComposing = "";
-        if (ic != null) ic.finishComposingText();
+        mVoiceComposingSeen = false;
+        if (ic != null) {
+            ic.finishComposingText();
+            markVoiceWrite();   // 定稿本身也是一次写入，别让回调误判成用户动光标
+        }
     }
 
     /** 语音取消：把输入框里的 composing 整个删掉（连同已显示的字）。 */
     public void clearVoiceComposing() {
         InputConnection ic = getCurrentInputConnection();
         mVoiceComposing = "";
+        mVoiceComposingSeen = false;
         if (ic == null) return;
         // setComposingText("") 在标准实现里会清空 composing 区；个别输入框不会，
         // 再补一次 finishComposingText 收尾（此时 composing 已空，等于无操作）。
         ic.setComposingText("", 1);
         ic.finishComposingText();
+        markVoiceWrite();
     }
 
     /**
@@ -2898,6 +2985,12 @@ public class TrimeService extends InputMethodService {
      */
     public void resetVoiceComposing() {
         mVoiceComposing = "";
+        mVoiceComposingSeen = false;
+        // ★ 2026-12-16：漂移检测标志一并复位 —— 上一场收尾时 markVoiceWrite() 留下的
+        //   mVoiceExpectNextSelection=true 若不清，新会话第一次用户动光标会被当成「我们的写入」
+        //   而漏判一次（点光标没结束语音）。
+        mVoiceExpectNextSelection = false;
+        mVoiceLastWriteAt = 0;
     }
 
     /**
@@ -2936,23 +3029,48 @@ public class TrimeService extends InputMethodService {
         if (expect.isEmpty()) return VOICE_COMPOSING_INTACT; // 还没写过东西，无从判断
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return VOICE_COMPOSING_INTACT;
-        CharSequence before;
+        CharSequence before, after;
+        int span = Math.max(expect.length() + 64, 256);
         try {
-            before = ic.getTextBeforeCursor(Math.min(expect.length(), 200), 0);
+            before = ic.getTextBeforeCursor(span, 0);
+            after = ic.getTextAfterCursor(span, 0);
         } catch (Throwable e) {
-            return VOICE_COMPOSING_INTACT; // 个别输入框不支持读光标前文本
+            return VOICE_COMPOSING_INTACT; // 个别输入框不支持读光标前后文本
         }
-        if (before == null) return VOICE_COMPOSING_INTACT;
-        String got = before.toString();
-        // 快速判等：尾部 12 个字一致就算没被动过
+        if (before == null && after == null) return VOICE_COMPOSING_INTACT;
+        // ★★ 2026-12-15：**光标前后拼成整段再比对**。原先只看 getTextBeforeCursor 的尾部：
+        //   用户只要把光标点到句中 / 选区（点「修改」改字的第一步），光标前文本就不再以整句
+        //   结尾 ⇒ 被误判成 GONE ⇒ 走 abort(false) 只清记录不定稿 ⇒ composing span 留在
+        //   输入框里 ⇒ 下一次输入把整段 composing 替换掉，已上屏的整句全消失。
+        String got = (before == null ? "" : before.toString())
+                + (after == null ? "" : after.toString());
+        // 快速判等：整段里还包含我们的 composing（或尾部 12 字）就算没被动过
         int probe = Math.min(12, expect.length());
-        if (got.endsWith(expect.substring(expect.length() - probe))) return VOICE_COMPOSING_INTACT;
+        String tail = expect.substring(expect.length() - probe);
+        if (got.contains(expect) || got.contains(tail)) {
+            mVoiceComposingSeen = true;
+            return VOICE_COMPOSING_INTACT;
+        }
+        // ★ 2026-12-15：一次都没读回过自己的 composing ⇒ 这个输入框的 getTextBeforeCursor
+        //   可能压根不包含 composing 区（或刷新滞后）。不能判成「被清空」—— 否则
+        //   Speech 的巡查 300ms 后就 abort 整场语音、cancel 掉识别器（最终结果直接丢），
+        //   用户看到的就是「说话不出字、停掉后才蹦出来」。按「读不到」处理，等同 intact。
+        if (!mVoiceComposingSeen) {
+            return VOICE_COMPOSING_INTACT;
+        }
+        // 前缀够长就算「用户改了几个字」：短文本留 2 个字，长文本至少留一半
+        int need = Math.max(2, Math.min(8, expect.length() / 2));
         int n = Math.min(got.length(), expect.length());
         int i = 0;
         while (i < n && got.charAt(i) == expect.charAt(i)) i++;
-        // 前缀够长就算「用户改了几个字」：短文本留 2 个字，长文本至少留一半
-        int need = Math.max(2, Math.min(8, expect.length() / 2));
-        return i >= need ? VOICE_COMPOSING_PARTIAL : VOICE_COMPOSING_GONE;
+        if (i >= need) return VOICE_COMPOSING_PARTIAL;
+        // 光标/编辑可能只动了头尾其中一段：整段里还留着头片段或尾片段也算「改了几个字」
+        String headSeg = expect.substring(0, Math.min(need, expect.length()));
+        if (got.contains(headSeg) || (expect.length() >= need
+                && got.contains(expect.substring(expect.length() - need)))) {
+            return VOICE_COMPOSING_PARTIAL;
+        }
+        return VOICE_COMPOSING_GONE;
     }
 
     /**
@@ -3194,16 +3312,20 @@ public class TrimeService extends InputMethodService {
 
     /** 编辑盘「选择」模式开关；关掉时清掉锚点。 */
     public void editorSetSelectMode(boolean on) {
+        // ★ 2026-12-15：进入选区模式同样算「用户要改字」⇒ 先把语音 composing 定稿
+        if (on) finishVoiceOnUserInput();
         if (!on) mEditorSelAnchor = -1;
     }
 
     /** 编辑盘左右键：{@code delta} = -1 左移一格 / +1 右移一格；{@code sel} = 是否扩选。 */
     public boolean editorMoveCursor(int delta, boolean sel) {
+        finishVoiceOnUserInput();
         return moveCursorStep(delta, sel);
     }
 
     /** 编辑盘上下键：{@code dir} = -1 上一行 / +1 下一行；{@code sel} = 是否扩选。 */
     public boolean editorMoveLine(int dir, boolean sel) {
+        finishVoiceOnUserInput();
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return false;
         ExtractedText et;
@@ -3718,6 +3840,7 @@ public class TrimeService extends InputMethodService {
                                             }
                                         }
                                         showClipboardFileSuggestion(uri, mime, name);
+                                        lastProcessTime = currentTime;
                                     }
                                 }
                             }
@@ -3833,6 +3956,8 @@ public class TrimeService extends InputMethodService {
             mClipboard.clear();
             ClipboardStore.get(this).save(ClipboardStore.KIND_TEXT, mClipboard);
         }
+        // ★ 2026-12-15：清空后正在显示的文字药丸要收起，否则还挂着一条已删掉的内容。
+        dismissClipboardSuggestion();
     }
 
     /** ★★ 2026-10-31：只清空图片剪贴板历史（内存列表 + 磁盘文件），文字不动。
@@ -3855,6 +3980,7 @@ public class TrimeService extends InputMethodService {
             ClipboardStore.get(this).save(ClipboardStore.KIND_TEXT, mClipboard);
         }
         clearClipboardImages();
+        dismissClipboardSuggestion();
         Log.i(TAG, "clearAllClipboard: 文字 + 图片已全部清空");
     }
 

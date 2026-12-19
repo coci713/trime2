@@ -275,6 +275,8 @@ public class LiquidGlassFrameLayout extends FrameLayout {
     private static final class DynamicBackdropObserver implements ViewTreeObserver.OnPreDrawListener {
         private final WeakReference<View> root;
         int users;
+        // ★ 2026-12-15：复用快照列表，避免每帧 new ArrayList。
+        private final ArrayList<View> snapshot = new ArrayList<>();
         DynamicBackdropObserver(View view) { root = new WeakReference<>(view); }
 
         @Override public boolean onPreDraw() {
@@ -284,7 +286,9 @@ public class LiquidGlassFrameLayout extends FrameLayout {
             boolean changed = false;
             long now = android.os.SystemClock.elapsedRealtimeNanos();
             // 先更新所有共享纹理，再统一刷新按键与预览；同一帧不逐键采样。
-            for (View panel : new ArrayList<>(BACKDROPS.keySet())) {
+            snapshot.clear();
+            snapshot.addAll(BACKDROPS.keySet());
+            for (View panel : snapshot) {
                 if (panel == null || !panel.isAttachedToWindow() || !panel.isShown()
                         || panel.getRootView() != window) continue;
                 Backdrop old = BACKDROPS.get(panel);
@@ -333,6 +337,24 @@ public class LiquidGlassFrameLayout extends FrameLayout {
      * 折射 / 染色 / 打光 / 内阴影绘制进 shape 区域。坐标即 host 坐标。
      * 任何一步失败都返回 {@code false}，调用方应回退普通画法 —— 绝不能抛异常把宿主带崩。
      */
+    // ★ 2026-12-15：编辑盘每键每帧都会调 drawLens；原先每次都 new GlassRenderer()，
+    //   而它的字段里 new RuntimeShader(AGSL) 每次都要重新编译着色器 —— 液态玻璃配色下编辑盘掉帧的元凶。
+    //   渲染器内部只有 Paint/Matrix/Shader 缓存且只在主线程绘制，静态复用即可。
+    private static Object sLensRenderer33;
+    private static CompatGlassRenderer sLensCompat;
+    private static final Matrix LENS_IDENTITY = new Matrix();
+
+    @TargetApi(33)
+    private static GlassRenderer lensRenderer33() {
+        if (sLensRenderer33 == null) sLensRenderer33 = new GlassRenderer();
+        return (GlassRenderer) sLensRenderer33;
+    }
+
+    private static CompatGlassRenderer lensCompat() {
+        if (sLensCompat == null) sLensCompat = new CompatGlassRenderer();
+        return sLensCompat;
+    }
+
     public static boolean drawLens(View host, Canvas canvas, RectF shape, Style style,
                                    float pressure, float touchXRatio, float touchYRatio) {
         if (host == null || canvas == null || shape == null || style == null
@@ -356,16 +378,15 @@ public class LiquidGlassFrameLayout extends FrameLayout {
             float softness = clamp(style.getFloat("glass_softness", .65f), 0, 1);
             float grain = clamp(style.getFloat("glass_grain", .04f), 0, .15f);
             // 透镜坐标即 host 坐标：纹理 1:1 映射，恒等矩阵即可。
-            Matrix inverse = new Matrix();
+            Matrix inverse = LENS_IDENTITY;
             float tx = touchXRatio * host.getWidth();
             float ty = touchYRatio * host.getHeight();
             if (Build.VERSION.SDK_INT >= 33 && canvas.isHardwareAccelerated()) {
-                GlassRenderer r = new GlassRenderer();
-                r.draw(canvas, bg, inverse, shape, radius, refraction, tint, pressure, 0f,
-                        tx, ty, bevel, thickness, ior, highlight, shadow, power, pressDepth, softness, grain);
+                lensRenderer33().draw(canvas, bg, inverse, shape, radius, refraction, tint,
+                        pressure, 0f, tx, ty, bevel, thickness, ior, highlight, shadow, power,
+                        pressDepth, softness, grain);
             } else {
-                CompatGlassRenderer r = new CompatGlassRenderer();
-                r.draw(canvas, bg, inverse, shape, radius, refraction, tint, pressure,
+                lensCompat().draw(canvas, bg, inverse, shape, radius, refraction, tint, pressure,
                         tx, ty, bevel, thickness, ior, highlight, shadow, pressDepth, softness, grain);
             }
             return true;

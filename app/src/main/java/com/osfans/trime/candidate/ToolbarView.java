@@ -130,8 +130,8 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
             dismissClipboardSuggestion();
         }
     };
-    /** 同文 AppPrefs.CLIPBOARD_SUGGESTION_TIMEOUT 默认 20 秒。 */
-    private static final long CLIP_TIMEOUT_MS = 20000L;
+    /** ★ 2026-12-16：药丸自动消失时长，用户定 3 秒（原 20 秒太久，复制后没点就占着工具栏）。 */
+    private static final long CLIP_TIMEOUT_MS = 3000L;
     /** 同文 ClipboardSuggestionUi 里 `it.text.take(42)`。 */
     private static final int CLIP_PREVIEW_LEN = 42;
 
@@ -617,7 +617,8 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
             public void onClick(View v) {
                 // ★ 2026-12-10：记住用户主动关掉的内容，
                 //   同步服务短时间内用同一条 setPrimaryClip 反复弹时直接跳过（修「删不掉」）。
-                mDismissedContent = mClipContent;
+                mDismissedContent = mClipContent != null ? mClipContent
+                        : (mClipText != null ? mClipText.getText().toString() : null);
                 mDismissedAt = SystemClock.uptimeMillis();
                 dismissClipboardSuggestion();
             }
@@ -969,7 +970,12 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
      */
     public void showClipboardFileSuggestion(android.net.Uri uri, String mime, String name) {
         if (mClipBar == null || mClipText == null || uri == null) return;
+        // ★ 2026-12-15：与文字药丸保持一致 —— 录音遮罩期间不弹，免得解除遮罩后冒出来。
+        if (mContentHidden) return;
         String label = "[图片] " + (name == null || name.isEmpty() ? "clipboard" : name);
+        // ★ 2026-12-15：与文字药丸一致，点过 ✕ 的同一张图在抑制窗内不再自动弹出。
+        if (label.equals(mDismissedContent)
+                && SystemClock.uptimeMillis() - mDismissedAt < CLIP_DISMISS_SUPPRESS_MS) return;
         mClipUri = uri;
         mClipMime = mime;
         mClipContent = null; // 明确这不是文本，别走 commitText 分支
@@ -1021,14 +1027,11 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         if (mClipShowing && mClipText != null && mClipContent != null) {
             mClipText.setText(clipPreview(mClipContent));
         }
-        // ★ 只换中间那一块：最左（⊞/Windows）与最右（收起键盘）两个键常驻
-        //   —— 与同文 AlwaysUi 完全一致。
-        // ★ 2026-10-20 修 bug：原来这里只认 mClipShowing，词组提示显示时
-        //   一旦走到 applyClipState()（显示/收起剪贴板建议）就把候选栏强行改回 VISIBLE，
-        //   和词组提示条抢同一格 ⇒ 提示条被压成 0 宽/看不见。现在两者都算「中间格被占用」。
-        mListView.setVisibility((mClipShowing || mDictHintShowing) ? GONE : VISIBLE);
-        // ★ 2026-12-10：录音遮罩期间药丸强制隐藏，绝不从波形旁边冒出来。
-        mClipBar.setVisibility((mClipShowing && !mContentHidden) ? VISIBLE : GONE);
+        // ★ 2026-12-15：可见性统一交给 applyDictHintState() 仲裁（验证码 > 词组 > 剪贴板）。
+        //   原来这里自己算「只看 mClipShowing/mDictHintShowing」，漏了 mCodeShowing：
+        //   验证码条显示期间药丸超时收起，这里会把候选栏设回 VISIBLE，验证码条和候选栏
+        //   各占一半宽；反之复制文字也会让剪贴板条和验证码条同时亮出来。
+        //   顺带也处理了「录音遮罩期间强制隐藏」。
         // ★ 2026-12-07：每次显示前把药丸上限重置成「按屏幕宽算出的安全值」。
         //   防止上一次因布局时序异常被压扁后，那个过小的 maxWidth 残留下来（见 layout 监听里的说明）。
         if (mClipShowing) {
@@ -1037,11 +1040,7 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                 ((MaxWidthLinearLayout) p).setMaxWidth(computeClipPillMaxWidth(getContext()));
             }
         }
-        // ★ 词组提醒与剪贴板建议互斥：dict 显示中时剪贴板条继续让位
-        //   （mClipShowing 保留，词组 4s 消失/被点掉后自动恢复，数据不丢）。
-        if (mDictHintShowing && mDictHintBar != null && mClipBar != null) {
-            mClipBar.setVisibility(GONE);
-        }
+        applyDictHintState();
     }
 
     /**
@@ -1350,6 +1349,11 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                 e.getKey().setVisibility(e.getValue());
             }
             mHiddenChildren.clear();
+            // ★ 2026-12-15：快照是隐藏那一刻的可见性，录音期间状态可能已经变了
+            //   （例如剪贴板药丸 20s 超时到了、mClipShowing 已变 false、内容已清空）。
+            //   直接回写旧快照会把药丸重新设回 VISIBLE 且不再超时 ⇒ 残留一个点不动的空药丸。
+            //   恢复后按当前状态重新仲裁一次可见性。
+            applyDictHintState();
         }
     }
 
