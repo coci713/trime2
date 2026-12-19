@@ -54,6 +54,7 @@ import com.osfans.trime.enums.WindowsPositionType;
 import com.osfans.trime.theme.KeyStyle;
 import com.osfans.trime.theme.Style;
 import com.osfans.trime.theme.ThemeManager;
+import com.osfans.trime.ui.RoundedLayout;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -63,7 +64,7 @@ import java.util.Map;
  * 編碼區，顯示已輸入的按鍵編碼，可使用方向鍵或觸屏移動光標位置
  */
 @SuppressLint("AppCompatCustomView")
-public class Composition extends TextView {
+public class Composition extends RoundedLayout.Text {
     private int key_text_size, text_size, label_text_size, candidate_text_size, comment_text_size;
     private int key_text_color, text_color, label_color, candidate_text_color, comment_text_color;
     private int hilited_text_color, hilited_candidate_text_color, hilited_comment_text_color;
@@ -94,6 +95,7 @@ public class Composition extends TextView {
     private Integer hilited_label_color;
     private boolean mSingle;
     private boolean end_top;
+    private KeyStyle mCommentStyle;
     private RimeProto.Context mRimeContext;
     private WindowsPositionType winPos=WindowsPositionType.FIXED;
 
@@ -526,7 +528,7 @@ public class Composition extends TextView {
         KeyStyle mCandidateStyle = theme.getKeyStyle("candidate");
         KeyStyle mCandidatePressedStyle = mCandidateStyle.getKeyStyle("pressed", mCandidateStyle);
 
-        KeyStyle mCommentStyle = mCandidateStyle.getKeyStyle("comment", mCandidateStyle);
+        mCommentStyle = mCandidateStyle.getKeyStyle("comment", mCandidateStyle);
         KeyStyle mCommentPressedStyle = mCommentStyle.getKeyStyle("pressed", mCommentStyle);
 
         KeyStyle hintKeyStyle = style.getKeyStyle("key", ThemeManager.getStyle().getKeyStyle()).getHintKeyStyle();
@@ -765,7 +767,7 @@ public class Composition extends TextView {
                         span);
                 ss.setSpan(new AbsoluteSizeSpan(candidate_text_size), start, end, span);
                 String comment = o.getComment();
-                if (!Config.is_hide_comment() && !TextUtils.isEmpty(comment_format) && !TextUtils.isEmpty(comment)) {
+                if (Config.isStyleStateEnabled(mCommentStyle.getBoolean("show", true), Config.is_hide_comment()) && !TextUtils.isEmpty(comment_format) && !TextUtils.isEmpty(comment)) {
                     comment = String.format(comment_format, comment);
                     start = ss.length();
                     if(comment.contains("<html>")){
@@ -870,7 +872,7 @@ public class Composition extends TextView {
                         span);
                 ss.setSpan(new AbsoluteSizeSpan(candidate_text_size), start, end, span);
                 String comment = o.getComment();
-                if (!Config.is_hide_comment() && !TextUtils.isEmpty(comment_format) && !TextUtils.isEmpty(comment)) {
+                if (Config.isStyleStateEnabled(mCommentStyle.getBoolean("show", true), Config.is_hide_comment()) && !TextUtils.isEmpty(comment_format) && !TextUtils.isEmpty(comment)) {
                     comment = String.format(comment_format, comment);
                     start = ss.length();
                     if(comment.contains("<html>")){

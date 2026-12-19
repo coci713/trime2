@@ -289,7 +289,7 @@ public class KeyStyle extends Style {
             mHasCachedVibrationEnabled = true;
             mVibrationEnabled = get("vibration_enabled").toboolean();
         }
-        return mVibrationEnabled;
+        return Config.isVibrationEnabled(mVibrationEnabled);
     }
 
     public int getSoundEffect() {
@@ -309,7 +309,7 @@ public class KeyStyle extends Style {
             mHasCachedSoundEnabled = true;
             mSoundEnabled = get("sound_enabled").toboolean();
         }
-        return mSoundEnabled;
+        return Config.isSoundEnabled(mSoundEnabled);
     }
 
     // ★ 2026-10-15：「虚拟键盘」设置页的全局覆盖。keyLongPressTimeout/keyRepeatInterval 默认 -1

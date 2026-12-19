@@ -21,6 +21,7 @@ import android.graphics.RadialGradient;
 import android.graphics.Rect;
 import android.graphics.Shader;
 import android.graphics.drawable.AnimationDrawable;
+import android.graphics.drawable.Animatable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
@@ -28,6 +29,7 @@ import android.graphics.drawable.TransitionDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.VibrationEffect;
+import android.text.Spanned;
 import android.text.TextUtils;
 import android.util.Log;
 import android.util.TypedValue;
@@ -122,6 +124,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
      */
     private boolean mLockTextColor;
     private TextView keyPreview;
+    private KeyPreviewLayer previewLayer;
     private Animator.AnimatorListener mAnimatorListener;
 
     // --- ★ 2026-11-04：CyIME 式「键内炫光」（KeyGlow 同款：按下键面炸开粒子 + 渐变光晕）---
@@ -159,6 +162,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     //private TextView mHintRight;
     private TextView[] mHints = new TextView[8];
     private boolean _hide_key_hint;
+    private final float mMinPx = ThemeManager.dp2px(12);
     // --- 新增遮罩相关变量 ---
     private View mMaskView;
     private KeyStyle mMaskStyle;
@@ -478,6 +482,12 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     // --- 4. 生命周期与重写方法 (Overrides) ---
 
     @Override
+    public void playSoundEffect(int soundConstant) {
+        // View.performClick() also requests a system click, independently of style feedback.
+        if (!Config.isSoundDisabled()) super.playSoundEffect(soundConstant);
+    }
+
+    @Override
     public void onClick(View v) {
         if (mLongClicked) {
             mLongClicked = false;
@@ -649,7 +659,12 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         if (pressed) {
             // 2. 将此 KeyView 自身在父容器中的 Z 轴提升（防止自身及子 View/遮罩被后刷新的 View 遮挡）
             float z = mMaskStyle.getTranslationZ();
-            setTranslationZ(z >= 0 ? pressedZ + z : -pressedZ + z);
+            // Keep the key and its popup preview above neighboring keys. The
+            // mask's Z value is relative to the key contents; applying a
+            // negative value to this outer view also lowers keyPreview, which
+            // makes the preview render behind neighboring keys.
+            setTranslationZ(pressedZ + Math.max(0f, z));
+            mMaskView.setTranslationZ(z);
             mMaskView.setVisibility(VISIBLE);
             // 按下特效：透明度淡入，配合微小的缩放效果
             mMaskView.setAlpha(0f);
@@ -662,10 +677,11 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
                     .alpha(1.0f)
                     .scaleX(mMaskStyle.getScaleX())
                     .scaleY(mMaskStyle.getScaleY())
-                    .setDuration(100)
+                    .setDuration(mMaskStyle.getAnimationDuration("press_animation_duration",
+                            mKeyStyle.getAnimationDuration("press_animation_duration", 100)))
                     .setInterpolator(FAST_OUT_SLOW_IN)
                     .start();
-            // 如果遮罩背景是可播放的动画 (如 Frame Animation)
+            // GIF playback restarts for every press; static masks keep their existing behavior.
             Drawable bg = mMaskView.getBackground();
             if (mRippleView != null) {
                 // 水波涟漪：从触点炸开（无触摸事件时退回按键中心）
@@ -680,12 +696,15 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             } else if (bg instanceof com.androlua.LuaBitmapDrawable) {
                 // GIF/视频遮罩：每次按下都从第一帧重播（按下即"炸开"，不跟全局时钟跳相位）
                 ((com.androlua.LuaBitmapDrawable) bg).restartAnimation();
+            } else if (bg instanceof Animatable) {
+                ((Animatable) bg).start();
             }
         } else {
             // 抬起特效：淡出并隐藏
             mMaskView.animate()
                     .alpha(0f)
-                    .setDuration(150)
+                    .setDuration(mMaskStyle.getAnimationDuration("release_animation_duration",
+                            mKeyStyle.getAnimationDuration("release_animation_duration", 150)))
                     .withEndAction(new Runnable() {
                         @Override
                         public void run() {
@@ -693,8 +712,8 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
                             mMaskView.setVisibility(GONE);
                             // 停止帧动画
                             Drawable bg = mMaskView.getBackground();
-                            if (bg instanceof AnimationDrawable) {
-                                ((AnimationDrawable) bg).stop();
+                            if (bg instanceof Animatable) {
+                                ((Animatable) bg).stop();
                             }
                         }
                     })
@@ -936,6 +955,8 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     }
 
     private void applyStateAnimation(boolean isPressed) {
+        int duration = mKeyStyle.getAnimationDuration(
+                isPressed ? "press_animation_duration" : "release_animation_duration", 50);
 
         // ★ 2026-11-05：toolbar 按钮（mInKeyboard=false）只保留背景过渡/文字色反馈，不做缩放动效
         if (mInKeyboard) {
@@ -964,7 +985,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
                         .translationZ(translationZ)
                         .translationY(translationY)
                         .translationX(translationX)
-                        .setDuration(isPressed ? 55 : 50)
+                        .setDuration(duration)
                         .setInterpolator(FAST_OUT_SLOW_IN)
                         .start();
             }
@@ -974,9 +995,9 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         // 2. 背景过渡动画
         if (transition != null) {
             if (isPressed) {
-                transition.startTransition(50);
+                transition.startTransition(duration);
             } else {
-                transition.reverseTransition(50);
+                transition.reverseTransition(duration);
             }
         } else {
             Drawable bg = keyRoot.getBackground();
@@ -1029,18 +1050,29 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             return;
         if (mKey == null)
             return;
-        if (keyPreview == null)
-            return;
         if (!isPressed) {
-            keyPreview.animate().cancel();
-            keyPreview.setVisibility(GONE);
+            hidePreview();
             return;
         }
+        ensurePreview();
+        if (keyPreview == null) return;
+        KeyStyle previewStyle = mKeyStyle.getKeyStyle("preview", mKeyStyle);
         if (text != null) {
-            keyPreview.setText(text);
+            keyPreview.setText(text instanceof Spanned ? text : previewStyle.getSpan(text.toString()));
         } else {
-            keyPreview.setVisibility(GONE);
+            hidePreview();
             return;
+        }
+        KeyPreviewLayer layer = KeyPreviewLayer.find(this);
+        if (previewLayer != layer && previewLayer != null) previewLayer.remove(this);
+        previewLayer = layer;
+        if (layer != null) {
+            layer.show(this, keyPreview, previewStyle.getWidth(ViewGroup.LayoutParams.MATCH_PARENT),
+                    previewStyle.getHeight(ViewGroup.LayoutParams.MATCH_PARENT));
+        } else if (keyPreview.getParent() == null) {
+            // Standalone/custom keyboard previews can still use their local parent.
+            addView(keyPreview, new LayoutParams(previewStyle.getWidth(ViewGroup.LayoutParams.MATCH_PARENT),
+                    previewStyle.getHeight(ViewGroup.LayoutParams.MATCH_PARENT), Gravity.CENTER));
         }
         /*if (mAnimatorListener == null) {
             mAnimatorListener = new Animator.AnimatorListener() {
@@ -1075,18 +1107,23 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             keyPreview.setTranslationZ(1);
             keyPreview.setVisibility(VISIBLE);
         }
-        KeyStyle previewStyle = mKeyStyle.getKeyStyle("preview", mKeyStyle);
         keyPreview.animate()
                 .scaleX(previewStyle.getScaleX())
                 .scaleY(previewStyle.getScaleY())
                 .translationZ(1)
                 .translationY(-previewStyle.getHeight(getHeight()) * previewStyle.getScaleY() * 1.01f)
                 .translationX(0)
-                .setDuration(100)
+                .setDuration(previewStyle.getAnimationDuration("animation_duration", 100))
                 .alpha(1.f)
                 .setInterpolator(FAST_OUT_SLOW_IN)
                 //.setListener(mAnimatorListener)
                 .start();
+    }
+
+    private void hidePreview() {
+        if (keyPreview == null) return;
+        keyPreview.animate().cancel(); keyPreview.setVisibility(INVISIBLE);
+        if (previewLayer != null) previewLayer.hide(this);
     }
 
     private void updateTextColor(TextView view, boolean isPressed, KeyStyle style) {
@@ -1098,6 +1135,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        invalidateKey();
         // 确保 View 重新进入窗口时状态正确
         if (keyRoot != null) {
             keyRoot.setScaleX(1.0f);
@@ -1110,10 +1148,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             mPressed = false;
             setPressed(true);
         }
-        if (keyPreview != null) {
-            keyPreview.animate().cancel();
-            keyPreview.setVisibility(GONE);
-        }
+        hidePreview();
         if (mInKeyboard)
             return;
         ViewParent parent = getParent();
@@ -1135,18 +1170,19 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         if (mMaskView != null) {
             mMaskView.animate().cancel();
             Drawable bg = mMaskView.getBackground();
-            if (bg instanceof android.graphics.drawable.AnimationDrawable) {
-                ((android.graphics.drawable.AnimationDrawable) bg).stop();
+            if (bg instanceof Animatable) {
+                ((Animatable) bg).stop();
             }
+            mMaskView.setVisibility(GONE);
+            mMaskView.setAlpha(0f);
         }
         // 1. 停止并取消所有正在运行的属性动画，释放引用
         if (keyRoot != null) {
             keyRoot.animate().cancel();
         }
-        if (keyPreview != null) {
-            keyPreview.animate().cancel();
-            keyPreview.setVisibility(GONE);
-        }
+        hidePreview();
+        if (previewLayer != null) { previewLayer.remove(this); previewLayer = null; }
+        popupKeyboard = null;
         // 2. 彻底移除所有 Callback，防止销毁后执行 Runnable 导致的内存泄漏
         removeCallbacks(mLongClickRunnable);
         removeCallbacks(mRepeatableRunnable);
@@ -1162,6 +1198,14 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             setOnClickListener(null);
         if (mPressed)
             setPressed(false);
+        // setPressed(false) can start the release transition; do not leave it on a detached view.
+        if (mMaskView != null) {
+            mMaskView.animate().cancel();
+            Drawable bg = mMaskView.getBackground();
+            if (bg instanceof Animatable) ((Animatable) bg).stop();
+            mMaskView.setVisibility(GONE);
+            setTranslationZ(0);
+        }
         // 视图销毁时释放内存
         if (maskBitmap != null) {
             maskBitmap.recycle();
@@ -1270,12 +1314,13 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
 
     public void setLongClickText(String text) {
         if (mLongClick == null) {
+            if (TextUtils.isEmpty(text)) return;
             // 初始化 LongClick TextView
-            if (!mKeyStyle.hasKey("long_click"))
+            if (!Config.isForceRimeStateManagement() && !mKeyStyle.hasKey("long_click"))
                 return;
             KeyStyle mLongClickStyle = mKeyStyle.getLongClickKeyStyle();
             mHintStyles[HINT_LONG] = mLongClickStyle;
-            if (!mLongClickStyle.isShow())
+            if (!Config.isForceRimeStateManagement() && !mLongClickStyle.isShow())
                 return;
             mLongClick = new TightTextView(getContext());
             mLongClick.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -1284,7 +1329,6 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
 
             mLongClick.setIncludeFontPadding(true);
             mLongClick.setSingleLine(true);
-            mLongClick.setVisibility(View.VISIBLE);
             mLongClick.setTextSize(TypedValue.COMPLEX_UNIT_DIP, mLongClickStyle.getTextSize(8));
             //if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             //    mLongClick.setLineHeight((int) mLongClickStyle.getTextSize(12));
@@ -1303,28 +1347,26 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             //mLongClick.setFirstBaselineToTopHeight(actualHeight);
         }
 
-        mLongClick.setVisibility(text != null ? VISIBLE : GONE);
         mLongClick.setText(mKeyStyle.getLongClickKeyStyle().getSpan(text));
+        updateHintVisibility();
         //mLongClick.postInvalidate();
     }
 
     public void setHintText(String text) {
         if (mHint == null) {
+            if (TextUtils.isEmpty(text)) return;
             // 初始化 Hint TextView
-            if (!mKeyStyle.hasKey("hint"))
+            if (!Config.isForceRimeStateManagement() && !mKeyStyle.hasKey("hint"))
                 return;
             KeyStyle mHintStyle = mKeyStyle.getHintKeyStyle();
             mHintStyles[HINT] = mHintStyle;
-            if (!mHintStyle.isShow())
-                return;
-            if (!mHintStyle.isShow())
+            if (!Config.isForceRimeStateManagement() && !mHintStyle.isShow())
                 return;
             mHint = new TightTextView(getContext());
             mHint.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
             mHints[HINT] = mHint;
             mHint.setIncludeFontPadding(true);
             mHint.setSingleLine(true);
-            mHint.setVisibility(View.VISIBLE);
             mHint.setTextSize(TypedValue.COMPLEX_UNIT_DIP, mHintStyle.getTextSize(8));
             mHint.setTextColor(mHintStyle.getTextColor());
             mHint.setTypeface(mHintStyle.getFont());
@@ -1334,8 +1376,8 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             mHint.setGravity(mHintStyle.getGravity(Gravity.BOTTOM | Gravity.CENTER));
         }
 
-        mHint.setVisibility(text != null ? VISIBLE : GONE);
         mHint.setText(mKeyStyle.getHintKeyStyle().getSpan(text));
+        updateHintVisibility();
         //mHint.postInvalidate();
     }
 
@@ -1374,20 +1416,31 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
                 setSelected(ModifierState.isShifted());
             }
         }
-        if (Config.is_hide_key_hint() == _hide_key_hint)
-            return;
-        _hide_key_hint = Config.is_hide_key_hint();
-        if (Config.is_hide_key_hint()) {
-            for (TextView hint : mHints) {
-                if (hint != null)
-                    hint.setVisibility(GONE);
+        updateHintVisibility();
+    }
+
+    private void updateHintVisibility() {
+        for (int i = 0; i < mHints.length; i++) {
+            TextView hint = mHints[i];
+            if (hint == null) continue;
+            boolean configured;
+            if (i == HINT_LONG) configured = mKeyStyle.hasKey("long_click");
+            else {
+                KeyStyle hintStyle = mKeyStyle.getHintKeyStyle();
+                String direction = i == SWIPE_UP ? "up" : i == SWIPE_DOWN ? "down"
+                        : i == SWIPE_LEFT ? "left" : i == SWIPE_RIGHT ? "right" : null;
+                configured = mKeyStyle.hasKey("hint") && (direction == null || hintStyle.hasKey(direction));
             }
-        } else {
-            for (TextView hint : mHints) {
-                if (hint != null)
-                    hint.setVisibility(VISIBLE);
-            }
+            boolean show = Config.isStyleStateEnabled(configured && mHintStyles[i].isShow(), Config.is_hide_key_hint());
+            updateHintVisibility(hint, show);
         }
+    }
+
+    private void updateHintVisibility(TextView hint, boolean show) {
+        if (hint == null) return;
+        // Updating text can happen again without the option changing (e.g. reopening a cached keyboard).
+        int visibility = !show || TextUtils.isEmpty(hint.getText()) ? GONE : VISIBLE;
+        if (hint.getVisibility() != visibility) hint.setVisibility(visibility);
     }
 
     public boolean isComposingKey() {
@@ -1513,23 +1566,31 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         Style padding = mKeyStyle.getStyle("padding");
         keyRoot.setPadding(padding.getSize("left", 0), padding.getSize("top", 0), padding.getSize("right", 0), padding.getSize("bottom", 0));
         addView(keyRoot, params);
-        if (mKeyStyle.hasKey("preview")) {
+        // Preview views are created on first use and hosted outside the clipped panel.
+        initMask();
+    }
+
+    private void ensurePreview() {
+        if (keyPreview == null && mKeyStyle.hasKey("preview")) {
             KeyStyle previewStyle = mKeyStyle.getKeyStyle("preview", mKeyStyle);
             // 可选玻璃材质：仍然使用原有 TextView 的位置、尺寸及动画。
             if (previewStyle.get("glass_preview").optboolean(false)) {
                 keyPreview = new LiquidGlassFrameLayout.GlassPreview(getContext(), previewStyle);
                 // 属性动画通常复用显示列表，折射必须随实际位移/缩放重新采样。
-                keyPreview.animate().setUpdateListener(animation -> keyPreview.invalidate());
             } else {
                 keyPreview = new TextView(getContext());
             }
             keyPreview.setIncludeFontPadding(true);
+            keyPreview.animate().setUpdateListener(animation -> {
+                if (keyPreview instanceof LiquidGlassFrameLayout.GlassPreview) keyPreview.invalidate();
+                if (previewLayer != null) previewLayer.invalidate();
+            });
 
             // 关键修复 2：如果背景是自定义绘制的，强制设置轮廓提供者以产生阴影
             keyPreview.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
             keyPreview.setClipToOutline(false); // 允许阴影溢出边界绘制
             keyPreview.setBackground(previewStyle.getBackground());
-            keyPreview.setVisibility(GONE);
+            keyPreview.setVisibility(INVISIBLE);
             keyPreview.setGravity(Gravity.CENTER);
             keyPreview.setElevation(previewStyle.getElevation());
             keyPreview.setTextSize(TypedValue.COMPLEX_UNIT_DIP, previewStyle.getTextSize());
@@ -1541,8 +1602,10 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
                     keyPreview.setOutlineSpotShadowColor(dShadowColor);
                 }
             }
-            addView(keyPreview, new LayoutParams(previewStyle.getWidth(ViewGroup.LayoutParams.MATCH_PARENT), previewStyle.getHeight(ViewGroup.LayoutParams.MATCH_PARENT), Gravity.CENTER));
         }
+    }
+
+    private void initMask() {
         // ====== 新增：初始化按下遮罩 View ======
         mMaskStyle = mPressedStyle.getKeyStyle("mask"); // 支持在配色/主题样式中单独配置 mask 属性
         if (mMaskStyle != null && mMaskStyle.isShow()) {
@@ -1565,7 +1628,12 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             mMaskView.setClipToOutline(false); // 允许阴影溢出边界绘制
 
             // 1. 设置遮罩背景：可以是 ColorDrawable, GradientDrawable, LuaBitmapDrawable (GIF/视频), 或 AnimationDrawable
-            Drawable maskBg = mMaskStyle.getBackground(0);
+            Drawable maskBg = null;
+            String maskImage = mMaskStyle.get("background").type() == org.luaj.LuaValue.TSTRING
+                    ? mMaskStyle.getString("background") : "";
+            if (maskImage.toLowerCase(java.util.Locale.ROOT).endsWith(".gif"))
+                maskBg = GifMaskDrawable.load(Config.findStyleMedia(maskImage, "images"));
+            if (maskBg == null) maskBg = mMaskStyle.getBackground(0);
             if (maskBg != null) {
                 mMaskView.setBackground(maskBg);
             } else {
@@ -1597,76 +1665,38 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         if (!TextUtils.isEmpty(click)) setClickText(click);
 
         String longClick = mKey.getLongClickLabel();
-        if (!TextUtils.isEmpty(longClick)) setLongClickText(longClick);
+        setLongClickText(longClick);
 
         String hint = mKey.getHint();
-        if (!TextUtils.isEmpty(hint)) setHintText(hint);
+        setHintText(hint);
         setContentDescription(mKey.getDescription());
-        KeyStyle mHintKeyStyle = mKeyStyle.getHintKeyStyle();
+        updateSwipeHint(SWIPE_UP, "up", Gravity.TOP);
+        updateSwipeHint(SWIPE_DOWN, "down", Gravity.BOTTOM);
+        updateSwipeHint(SWIPE_LEFT, "left", Gravity.LEFT);
+        updateSwipeHint(SWIPE_RIGHT, "right", Gravity.RIGHT);
+        updateHintVisibility();
+    }
 
-        String ev = mKey.getHint(SWIPE_UP);
-        if (ev != null) {
-            if (mHintKeyStyle.hasKey("up")) {
-                KeyStyle ht = mHintKeyStyle.getKeyStyle("up", mHintKeyStyle);
-                mHintStyles[SWIPE_UP] = ht;
-                if (mHints[SWIPE_UP] != null)
-                    mHints[SWIPE_UP].setText(ht.getSpan(ev));
-                else
-                    mHints[SWIPE_UP] = addHint(ev, Gravity.TOP, ht);
-            } else {
-                mHintStyles[SWIPE_UP] = mHintKeyStyle;
-            }
-        }
-        ev = mKey.getHint(SWIPE_DOWN);
-        if (ev != null) {
-            if (mHintKeyStyle.hasKey("down")) {
-                KeyStyle ht = mHintKeyStyle.getKeyStyle("down", mHintKeyStyle);
-                mHintStyles[SWIPE_DOWN] = ht;
-                if (mHints[SWIPE_DOWN] != null)
-                    mHints[SWIPE_DOWN].setText(ht.getSpan(ev));
-                else
-                    mHints[SWIPE_DOWN] = addHint(ev, Gravity.BOTTOM, ht);
-            } else {
-                mHintStyles[SWIPE_DOWN] = mHintKeyStyle;
-            }
-        }
-        ev = mKey.getHint(SWIPE_LEFT);
-        if (ev != null) {
-            if (mHintKeyStyle.hasKey("left")) {
-                KeyStyle ht = mHintKeyStyle.getKeyStyle("left", mHintKeyStyle);
-                mHintStyles[SWIPE_LEFT] = ht;
-                if (mHints[SWIPE_LEFT] != null)
-                    mHints[SWIPE_LEFT].setText(ht.getSpan(ev));
-                else
-                    mHints[SWIPE_LEFT] = addHint(ev, Gravity.LEFT, ht);
-            } else {
-                mHintStyles[SWIPE_LEFT] = mHintKeyStyle;
-            }
-        }
-        ev = mKey.getHint(SWIPE_RIGHT);
-        if (ev != null) {
-            if (mHintKeyStyle.hasKey("right")) {
-                KeyStyle ht = mHintKeyStyle.getKeyStyle("right", mHintKeyStyle);
-                mHintStyles[SWIPE_RIGHT] = ht;
-                if (mHints[SWIPE_RIGHT] != null)
-                    mHints[SWIPE_RIGHT].setText(ht.getSpan(ev));
-                else
-                    mHints[SWIPE_RIGHT] = addHint(ev, Gravity.RIGHT, ht);
-            } else {
-                mHintStyles[SWIPE_RIGHT] = mHintKeyStyle;
-            }
+    private void updateSwipeHint(int direction, String name, int gravity) {
+        KeyStyle hintStyle = mKeyStyle.getHintKeyStyle();
+        KeyStyle style = hintStyle.getKeyStyle(name, hintStyle);
+        mHintStyles[direction] = style;
+        String label = mKey.getHint(direction);
+        if (mHints[direction] != null) mHints[direction].setText(style.getSpan(label));
+        else if (!TextUtils.isEmpty(label) && (Config.isForceRimeStateManagement() || hintStyle.hasKey(name))) {
+            mHints[direction] = addHint(label, gravity, style);
         }
     }
 
     private TextView addHint(String label, int g, KeyStyle mHintStyle) {
-        if (!mHintStyle.isShow())
+        if (!Config.isForceRimeStateManagement() && !mHintStyle.isShow())
             return null;
         TextView hint = (g == Gravity.TOP || g == Gravity.BOTTOM) ? new TightTextView(getContext()) : new TextView(getContext());
         hint.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         hint.setIncludeFontPadding(true);
         hint.setText(mHintStyle.getSpan(label));
         hint.setSingleLine(true);
-        hint.setVisibility(View.VISIBLE);
+        updateHintVisibility(hint, Config.isStyleStateEnabled(mHintStyle.isShow(), Config.is_hide_key_hint()));
         hint.setTextSize(TypedValue.COMPLEX_UNIT_DIP, mHintStyle.getTextSize(8));
         hint.setTextColor(mHintStyle.getTextColor());
         hint.setTypeface(mHintStyle.getFont());

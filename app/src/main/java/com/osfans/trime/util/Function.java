@@ -43,9 +43,11 @@ import com.androlua.LuaApplication;
 import com.osfans.trime.AiClient;
 import com.osfans.trime.BuildConfig;
 import com.osfans.trime.Config;
+import com.osfans.trime.PrefLauncher;
 import com.osfans.trime.TrimeService;
 import com.osfans.trime.VivoGpt;
 import com.osfans.trime.core.DataManager;
+import com.osfans.trime.core.Rime;
 import com.osfans.trime.dialog.DeployDialog;
 import com.osfans.trime.theme.ThemeManager;
 
@@ -563,8 +565,13 @@ public class Function {
             case "deploy":
                 new DeployDialog(context).show(context.getToken());
                 break;
+            case "sync":
+                com.osfans.trime.dialog.UserDataSyncDialog.show(context);
+                break;
             case "broadcast":
-                if (option.equals("com.osfans.trime.action.DEPLOY"))
+                if(option.equals("com.osfans.trime.action.SYNC_USER_DATA")){
+                    com.osfans.trime.dialog.UserDataSyncDialog.show(context);
+                } else if (option.equals("com.osfans.trime.action.DEPLOY"))
                     new DeployDialog(context).show(context.getToken());
                 else
                     context.sendBroadcast(new Intent(option)); //廣播
@@ -593,8 +600,10 @@ public class Function {
     public static void showPrefDialog(Context context) {
         if (context == null) return;
         try {
-            Intent it = new Intent(context, com.osfans.trime.PrefLauncher.class);
-            it.addFlags(FLAG_ACTIVITY_NEW_TASK);
+            Intent it = new Intent(context, com.osfans.trime.PrefLauncher.class)
+                    .setAction(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_LAUNCHER)
+                    .addFlags(FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             context.startActivity(it);
         } catch (Exception e) {
             Log.w("Function", "showPrefDialog failed: " + e);

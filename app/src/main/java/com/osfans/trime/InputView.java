@@ -47,15 +47,37 @@ public class InputView extends FrameLayout implements ResourceFinder {
     private View mKeyboardView;
     private Globals globals;
     private View oldView;
+    private boolean mNormalAsciiMode;
+    // ★★ 2026-10-25 本地定制：缓存与上下文跟踪改成 static。
+    //   切换配色时 RootInputView.setStyle() 会重建整棵视图树 ⇒ InputView 换新实例，
+    //   实例级缓存会全丢 ⇒ 每个键盘都要重跑 lua + 重造 40 个 KeyView（切配色卡顿的主因）。
+    //   静态化后重建时命中缓存，只调 refreshStyle() 原地换肤。
+    private static String mKeyboardContext;
+    private static String mCurrentKeyboardVersion;
+    private boolean mInputFieldKeyboard;
+    private static String mDefaultKeyboardId;
+    private static final Map<String, String> mViewVersions = new HashMap<>();
 
     public InputView(@NonNull Context context) {
+        this(context, currentSchema(context));
+    }
+
+    public InputView(@NonNull Context context, String request) {
+        this(context, request, null);
+    }
+
+    public InputView(@NonNull Context context, String request, Boolean normalAsciiMode) {
         super(context);
         setClipChildren(false);
         setClipToPadding(false);
-        String id = Rime.getRimeStatus().getSchemaId();
-        if (TextUtils.isEmpty(id))
-            id = Function.getPref(context).getString("select_schema_id", "");
-        setKeyboard(id);
+        mNormalAsciiMode = normalAsciiMode == null ? Rime.getRimeOption("ascii_mode") : normalAsciiMode;
+        setKeyboard(request);
+    }
+
+    private static String currentSchema(Context context) {
+        String id = Rime.getCurrentRimeSchema();
+        return com.osfans.trime.theme.SchemaKeyboardConfig.validId(id) ? id
+                : Function.getPref(context).getString("select_schema_id", "");
     }
 
     @Override
@@ -67,100 +89,54 @@ public class InputView extends FrameLayout implements ResourceFinder {
         }
     }
 
-    /**
-     * ★★ 2026-10-22：把「键盘总高」的变化同步给上层容器。
-     *
-     * <p>InputView 自己的高度是 RootInputView 建视图时按 {@link ThemeManager#getKeyboardHeight()}
-     * 写死的（LayoutParams.height），切换到一个声明了不同总高的键盘（如 4 行的 26 键 = 200dp
-     * vs 5 行的 40 键 = 250dp）后必须重设，否则键区会被拉回原高、或者下方留出一条空白。
-     */
-    private void syncRootKeyboardHeight() {
-        TrimeService svc = TrimeService.getInstance();
-        if (svc == null) return;
-        RootInputView root = svc.getRootInputView();
-        if (root == null) return;   // RootInputView 构造期间（自己还没赋值）直接跳过
-        root.applyKeyboardHeight();
-    }
-
-    /**
-     * 反查：{@code mViewCache} 里跟这个 View 实例对应的**真实**键盘 id。
-     *
-     * <p>{@code ".default"} / {@code ".last"} 这类别名在 mViewCache 里指向的是同一个 View
-     * 实例，但「键盘声明的总高」是按真实 id（"kb26" / "number" …）登记的。
-     * 所以拿别名去查高度会落空 —— 这里按值反查一次，把别名还原成真实 id。
-     */
-    private String realKeyboardId(String alias, KeyboardView view) {
-        if (view == null) return alias;
-        for (java.util.Map.Entry<String, KeyboardView> e : mViewCache.entrySet()) {
-            String k = e.getKey();
-            if (k == null || k.startsWith(".")) continue;   // 跳过别名本身
-            if (e.getValue() == view) return k;
-        }
-        return alias;
-    }
-
     private void setKeyboardView(KeyboardView keyboardView) {
-        if (keyboardView.equals(mKeyboardView))
-            return;
-        if (keyboardView.isLock()) {
+        if (mKeyboardView instanceof KeyboardView && !((KeyboardView) mKeyboardView).isAsciiModeLocked())
+            mNormalAsciiMode = Rime.getRimeOption("ascii_mode");
+        if (keyboardView.isLock() && !mInputFieldKeyboard) {
             mViewCache.put(".default", keyboardView);
+            for (Map.Entry<String, KeyboardView> entry : mViewCache.entrySet()) {
+                if (entry.getValue() == keyboardView && com.osfans.trime.theme.SchemaKeyboardConfig.validId(entry.getKey())) {
+                    mDefaultKeyboardId = entry.getKey(); break;
+                }
+            }
         }
-        oldView = mKeyboardView;
-        mKeyboardView = keyboardView;
-        ViewParent parent = keyboardView.getParent();
-        if (parent != null && parent instanceof ViewGroup) {
-            ((ViewGroup) parent).removeView(keyboardView);
-        }
-        // ★ 2026-10-11 本地定制：重置运行时 ascii 状态，让 isAsciiMode() 只反映键盘自己声明的 ascii_mode。
-        //   否则 rime 的 OptionMessage 回调（TrimeService:884）会把 mAsciiMode 污染到其它键盘 View 上
-        //   （View 被缓存复用后尤其明显）⇒ 切回主键盘时会带着上一个键盘的英文状态。
-        keyboardView.setAsciiMode(false);
+        keyboardView.setAsciiMode(mNormalAsciiMode);
         Rime.setRimeOption("ascii_mode", keyboardView.isAsciiMode());
         setShifted(false);
         ModifierState.setShifted(false);
         ModifierState.setShiftLock(false);
+        displayKeyboardView(keyboardView);
+    }
+
+    private void setKeyboardView(View keyboardView) {
+        if (keyboardView instanceof KeyboardView) { setKeyboardView((KeyboardView) keyboardView); return; }
+        displayKeyboardView(keyboardView);
+    }
+
+    private void displayKeyboardView(View keyboardView) {
+        if (keyboardView == mKeyboardView) return;
+        oldView = mKeyboardView;
+        final View outgoing = oldView;
+        mKeyboardView = keyboardView;
+        keyboardView.animate().cancel(); keyboardView.setAlpha(1f);
+        ViewParent parent = keyboardView.getParent();
+        if (parent != null && parent instanceof ViewGroup) {
+            ((ViewGroup) parent).removeView(keyboardView);
+        }
         addView(keyboardView, 0, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         // ★★ 单手模式：新构造 / 缓存复用的键盘都按服务里的当前状态重排一次
         TrimeService svc = TrimeService.getInstance();
         if (svc != null) setOneHand(svc.getOneHand());
         animateKeyboardIn(keyboardView);
-        if (oldView != null) {
+        if (outgoing != null) {
             // 旧键盘淡出
-            oldView.animate()
+            outgoing.animate()
                     .alpha(0f)
                     .setDuration(100)
                     .withLayer() // 动画期间使用硬件层加速
                     .withEndAction(() -> {
-                        removeView(oldView);
-                        oldView.setAlpha(1.0f); // 恢复状态以备下次复用
-                    })
-                    .start();
-        }
-        // ★★ 2026-10-22：键盘自己声明了不同总高（如 26 键 200dp）时，同步上层容器高度
-        syncRootKeyboardHeight();
-    }
-
-    private void setKeyboardView(View keyboardView) {
-        oldView = mKeyboardView;
-        mKeyboardView = keyboardView;
-        ViewParent parent = keyboardView.getParent();
-        if (parent != null && parent instanceof ViewGroup) {
-            ((ViewGroup) parent).removeView(keyboardView);
-        }
-        addView(keyboardView, 0, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        // ★★ 单手模式：同上（Lua 注入的 View 也会走到这里）
-        TrimeService svc = TrimeService.getInstance();
-        if (svc != null) setOneHand(svc.getOneHand());
-        animateKeyboardIn(keyboardView);
-        if (oldView != null) {
-            // 旧键盘淡出
-            oldView.animate()
-                    .alpha(0f)
-                    .setDuration(100)
-                    .withLayer() // 动画期间使用硬件层加速
-                    .withEndAction(() -> {
-                        removeView(oldView);
-                        oldView.setAlpha(1.0f); // 恢复状态以备下次复用
+                        if (outgoing != mKeyboardView) removeView(outgoing);
+                        outgoing.setAlpha(1.0f);
                     })
                     .start();
         }
@@ -169,8 +145,8 @@ public class InputView extends FrameLayout implements ResourceFinder {
     }
 
     /**
-     * ★ 2026-10-22 撤销「键盘切换上浮」动效（连同设置项一起删）：
-     * 只保留把复用视图状态复位的必要动作，不再做 alpha/translationY 过渡。
+     * ★ 2026-10-22 撤销「键盘切换上浮」动效：只保留把复用视图状态复位的必要动作，
+     * 不再做 alpha/translationY 过渡。
      */
     private void animateKeyboardIn(View view) {
         if (view == null) return;
@@ -179,39 +155,45 @@ public class InputView extends FrameLayout implements ResourceFinder {
         view.setTranslationY(0f);
     }
 
+    /**
+     * ★★ 2026-10-22：把「键盘总高」的变化同步给上层容器。
+     * InputView 自己的高度是 RootInputView 建视图时按 ThemeManager.getKeyboardHeight()
+     * 写死的，切换到声明了不同总高的键盘后必须重设。
+     */
+    private void syncRootKeyboardHeight() {
+        TrimeService svc = TrimeService.getInstance();
+        if (svc == null) return;
+        RootInputView root = svc.getRootInputView();
+        if (root == null) return;
+        root.applyKeyboardHeight();
+    }
+
+    /** 反查缓存里与 view 对应的真实键盘 id（".default"/".last" 别名 → "kb26" 等）。 */
+    private String realKeyboardId(String alias, KeyboardView view) {
+        if (view == null) return alias;
+        for (Map.Entry<String, KeyboardView> e : mViewCache.entrySet()) {
+            String k = e.getKey();
+            if (k == null || k.startsWith(".")) continue;
+            if (e.getValue() == view) return k;
+        }
+        return alias;
+    }
+
     private String mCurrentSchemaId;
 
-    /**
-     * ★ 2026-11-01 本地定制：当前键盘的 id（就是 {@code select = "editor"} 里的那个原始 id）。
-     * <p>给 {@code TrimeService.toggleKeyboard()} 用 —— 再点一次同一个键盘键要能回默认键盘。
-     */
+    /** ★ 2026-11-01 本地定制：当前键盘的 id（给 TrimeService.toggleKeyboard 用）。 */
     public String getCurrentKeyboardId() {
         return mCurrentSchemaId;
     }
 
-    // 2. 视图缓存：SchemaId -> KeyboardView 实例
-    // ★★ 2026-10-25 本地定制：**改成 static**。
-    //   原来它是实例字段，而切换配色时 RootInputView.setStyle() 会把整棵视图树
-    //   removeAllViews + initView 重建 ⇒ InputView 换新实例 ⇒ 缓存全丢 ⇒ 每个键盘都要
-    //   重新跑一遍 lua（JsePlatform.standardGlobals + default.lua + 40 个 KeyView）。
-    //   这就是「切配色明显卡一下」的主因。
-    //   静态化后重建时能命中缓存，只调 refreshStyle() 原地换肤，省掉 lua 解析和
-    //   KeyView 创建（大头）。
+    // 2. 视图缓存：SchemaId -> KeyboardView 实例（本地定制：static，见字段区注释）
     private static final Map<String, KeyboardView> mViewCache = new HashMap<>();
     private static final Map<String, SymbolsKeyboardView> mSymbolsViewCache = new HashMap<>();
+    private static final Map<String, View> mCustomViewCache = new HashMap<>();
 
     /**
-     * ★★ 2026-10-25 本地定制：切换配色后，把所有**缓存中的键盘视图**原地换肤。
-     *
-     * <p>必须在 {@link ThemeManager#setStyle(String)} 之后、RootInputView 重建之前调用：
-     * 重建时 InputView 会命中静态缓存直接 attach，颜色此时已是新的，整个切配色过程
-     * 就不再需要重跑 lua / 重造 KeyView。
-     *
-     * <p>两种情况会**丢弃缓存重建**（宁可慢一次也不显示错）：
-     * <ul>
-     *   <li>新样式的键盘总高与缓存视图构建时不同（keyboard.height 改了）——键会被拉歪；</li>
-     *   <li>符号面板 —— 它的样式字段是 final（构造时固化），无法原地换肤。</li>
-     * </ul>
+     * ★★ 2026-10-25 本地定制：切换配色后，把所有缓存中的键盘视图原地换肤。
+     * 必须在 ThemeManager.setStyle() 之后、RootInputView 重建之前调用。
      */
     public static void refreshCachedStyles() {
         final int kbHeight = ThemeManager.getKeyboardHeight();
@@ -229,7 +211,6 @@ public class InputView extends FrameLayout implements ResourceFinder {
             android.util.Log.w("TAG", "refreshCachedStyles: keyboard height changed, dropping view cache");
             return;
         }
-        // 同一实例在缓存里可能有多个键（".default" 别名），按实例去重
         java.util.IdentityHashMap<KeyboardView, Boolean> seen = new java.util.IdentityHashMap<>();
         KeyView.sResolveCost = 0;
         KeyView.sPressedCost = 0;
@@ -252,57 +233,57 @@ public class InputView extends FrameLayout implements ResourceFinder {
                 + ", pressed " + lastPressedCost + ", rebuild " + lastRebuildCost + "]");
     }
 
-    /** 上一次 {@link #refreshCachedStyles()} 的耗时拆解（诊断用，由 TrimeService 落盘）。 */
+    /** 上一次 refreshCachedStyles() 的耗时拆解（诊断用）。 */
     public static long lastRefreshCost = 0;
     public static long lastResolveCost = 0;
     public static long lastPressedCost = 0;
     public static long lastRebuildCost = 0;
 
-    /** 清空所有键盘缓存（Service 销毁时调用，避免静态 Map 拖住 View/Context）。 */
+    /** 清空所有键盘缓存（Service 销毁 / 换主题时调用，避免静态 Map 拖住 View/Context）。 */
     public static void clearCache() {
         mViewCache.clear();
         mSymbolsViewCache.clear();
+        mCustomViewCache.clear();
+        mViewVersions.clear();
+        mKeyboardContext = null;
+        mCurrentKeyboardVersion = null;
+        mDefaultKeyboardId = null;
     }
 
-    /**
-     * ★ 2026-11-02：横屏旋转后「符号/表情面板列数、间距错乱（表情从 5 列变更多）、
-     * 重启输入法才正常」的根因 —— SymbolsKeyboardView 缓存在**静态** mSymbolsViewCache，
-     * 旋转时没有失效，仍按竖屏宽度算出的列数复用。
-     * <p>旋转时清掉它，随后 setTheme → setStyle → prewarmSymbolsView 会按新宽度重建。
-     * <p>只清符号面板缓存、不动 mViewCache：主键盘/数字键盘在旋转时会正常重排
-     * （用户也确认「有些又不会变化」），无需牺牲它们的缓存。
-     */
+    /** 旋转后清掉符号面板缓存（列数按旧宽度算的，复用会错乱）。 */
     public static void clearSymbolsViewCache() {
         mSymbolsViewCache.clear();
     }
 
     public void setKeyboard(String id) {
-        Log.w("TAG", "setKeyboard:s " + id);
+        if (id == null) return;
+        mInputFieldKeyboard = ".input.number".equals(id) || ".input.ascii".equals(id);
+        String context = Config.getTheme() + "\n" + Config.getKeyboardState() + "\n" + currentSchema(getContext());
+        if (!context.equals(mKeyboardContext)) {
+            mKeyboardContext = context; mCurrentSchemaId = null; mDefaultKeyboardId = null; oldView = null;
+            mViewCache.clear(); mSymbolsViewCache.clear(); mCustomViewCache.clear(); mViewVersions.clear();
+        }
         if (".last".equals(id)) {
-            if (oldView != null)
+            if (oldView != null) {
                 setKeyboardView(oldView);
+                mCurrentSchemaId = null;
+            }
             return;
         }
-        if (id == null || id.equals(mCurrentSchemaId)) return;
-        mCurrentSchemaId = id;
         id = getKeyboardId(id);
+        String version = keyboardVersion(id);
+        if (id.equals(mCurrentSchemaId) && version.equals(mCurrentKeyboardVersion)) return;
+        mCurrentSchemaId = id; mCurrentKeyboardVersion = version;
+        if (!".default".equals(id) && !version.equals(mViewVersions.get(id))) { mViewCache.remove(id); mSymbolsViewCache.remove(id); mCustomViewCache.remove(id); }
         Log.w("TAG", "setKeyboard:e " + id);
-        // ★★ 2026-10-22：先登记"当前是哪个键盘"，ThemeManager.getKeyboardHeight() 才能
-        //   查到该键盘自己声明的总高（keyboards/*.lua 里的 setKeyboardHeightDp）。
-        //   必须在 loadfilex 之前 —— kb26.lua 结尾那段会在 chunk 执行期间就 new
-        //   RowKeyboardView，构造函数里立刻要读 getKeyboardHeight()。
-        //   ⚠️ getKeyboardId 可能把 id 解析成别名 ".default"（数字键盘的「返回」键就是
-        //      select = ".default"），而高度是按**真实键盘 id** 登记的 —— 别名查不到会
-        //      退回样式高度，表现为「从数字键盘回来时键盘没缩回去、底部空一截」。
-        //      所以这里反查 mViewCache，把别名换成它实际指向的那个 id。
+        // ★★ 2026-10-22：先登记"当前是哪个键盘"，ThemeManager.getKeyboardHeight() 才能查到
+        //   该键盘自己声明的总高（keyboards/*.lua 里的 setKeyboardHeightDp）。
+        //   ⚠️ 必须在 loadfilex 之前 —— kb26.lua 结尾那段会在 chunk 执行期间就 new
+        //      RowKeyboardView，构造函数里立刻要读 getKeyboardHeight()。
         KeyboardView cachedView = mViewCache.get(id);
-        ThemeManager.setActiveKeyboard(
-                cachedView != null ? realKeyboardId(id, cachedView) : id);
-        // ★ 2026-11-01 横屏分体：横竖屏切换会改变 shouldSplitKeyboard() 的判定。
-        //   静态缓存不会因旋转而失效，若直接复用旧视图，分体状态仍是构建时的旧值
-        //   （比如竖屏建的视图 mSplit=false，转到横屏也不会挖中缝）→ 用户看到「没效果」。
-        //   所以这里先比对：缓存视图的分体状态与当前需求不一致，就把它（含所有别名键）
-        //   从缓存里摘除，令下方走「重建」分支，用新分体状态重新布局。
+        // ★ 2026-11-01 横屏分体：横竖屏切换会改变 shouldSplitKeyboard() 判定。
+        //   静态缓存不会因旋转失效，若复用旧视图，分体状态仍是构建时的旧值 → 看不到效果。
+        //   分体状态与当前需求不一致时，把该视图（含所有别名键）从缓存摘除，走重建分支。
         boolean wantSplit = TrimeService.shouldSplitKeyboard();
         if (cachedView != null && cachedView.isSplit() != wantSplit) {
             final KeyboardView drop = cachedView;
@@ -311,37 +292,43 @@ public class InputView extends FrameLayout implements ResourceFinder {
             android.util.Log.w("TAG", "setKeyboard: split state changed (want="
                     + wantSplit + "), dropping cached view for " + id);
         }
+        ThemeManager.setActiveKeyboard(
+                cachedView != null ? realKeyboardId(id, cachedView) : id);
         // 获取或创建 KeyboardView
+        View customView = mCustomViewCache.get(id);
+        if (customView != null) {
+            setKeyboardView(customView);
+            return;
+        }
         KeyboardView targetView = mViewCache.get(id);
         if (targetView == null) {
             // 初始化 Lua 环境
             Globals globals = JsePlatform.standardGlobals();
             globals.finder = this;
-            String path = id + ".lua";
-            File base = new File(path);
-            if (!base.isFile()) base = new File(findFile(path));
-            LuaValue func = globals.loadfilex(base.isFile() ? base.getAbsolutePath() : path);
+            String path = keyboardResourceName(id);
+            File base = keyboardFile(id);
             try {
+                LuaValue func = globals.loadfilex(base.isFile() ? base.getAbsolutePath() : path);
                 if (func.isfunction()) {
                     LuaValue ret = func.call();
                     try { LuaPatchManager.applyFile(globals, globals, base); }
                     catch (Exception e) { ThemeManager.sendMsg("键盘补丁: " + e); }
                     if (ret.isuserdata(View.class)) {
-                        // ★ 2026-10-11 本地定制：lua 顶层 return View 的键盘（如 default.lua 结尾那段
-                        //   「空格滑光标」注入）以前直接调 setKeyboardView(View) 重载 —— 该重载**不会**
-                        //   同步 ascii_mode，于是从数字键盘（number.lua 声明 ascii_mode = true）返回主键盘后，
-                        //   rime 仍停在英文，必须长按空格才回中文（用户 2026-10-11 报的 bug）。
-                        //   这里改走 KeyboardView 重载（会同步 ascii_mode），并补写 mViewCache ——
-                        //   原分支提前 return，".default" 一直缺失 ⇒ 每次切回都要重新解析 lua。
+                        // ★ 2026-10-11 本地定制：lua 顶层 return 的 View 若是 KeyboardView（如 default.lua
+                        //   结尾「空格滑光标」注入），必须走 KeyboardView 重载以同步 ascii_mode，
+                        //   并写入 mViewCache —— 原分支直接 return，".default" 缺失 ⇒ 每次切回都重跑 lua。
                         View v = ret.touserdata(View.class);
                         if (v instanceof KeyboardView) {
                             KeyboardView kv = (KeyboardView) v;
                             mViewCache.put(id, kv);
-                            if (kv.isLock())
-                                mViewCache.put(".default", kv);
+                            if (kv.isLock()) mViewCache.put(".default", kv);
+                            mViewVersions.put(id, version);
                             setKeyboardView(kv);
                         } else {
-                            setKeyboardView(v);
+                            customView = v;
+                            mCustomViewCache.put(id, customView);
+                            mViewVersions.put(id, version);
+                            setKeyboardView(customView);
                         }
                         return;
                     }
@@ -365,25 +352,25 @@ public class InputView extends FrameLayout implements ResourceFinder {
                     symbolsView = new SymbolsKeyboardView(getContext(), globals);
                     mSymbolsViewCache.put(id, symbolsView);
                 }
-                TrimeService.getInstance().showCustomView(symbolsView);
+                mViewVersions.put(id, version);
+                if (TrimeService.getInstance() != null) TrimeService.getInstance().showCustomView(symbolsView);
                 mCurrentSchemaId = null;
                 return;
             } else {
-                func = globals.loadfilex("themes/default/keyboards/qwerty36.lua");
+                globals = JsePlatform.standardGlobals(); globals.finder = this;
+                LuaValue func = globals.loadfilex("themes/default/keyboards/qwerty36.lua");
                 if (func.isfunction())
                     func.call();
                 targetView = new RowKeyboardView(getContext(), globals);
             }
             mViewCache.put(id, targetView);
+            mViewVersions.put(id, version);
         }
         setKeyboardView(targetView);
     }
 
-    // ★★ 2026-10-10 本地定制：参考同文 LiquidWindow（ResidentWindow，IME 启动期就建好）。
-    //   中文2 没有 ResidentWindow 机制，但可以在 IME 启动后的空闲线程把符号面板提前塞进
-    //   mSymbolsViewCache，让第一次用户点击「更多/☻」时走 cache-hit 路径，跳过 Lua 解析 +
-    //   TabLayout/ViewPager2 构建 + 首屏 99 表情键的 RecyclerView 测量这三轮耗时。
-    //   调用方：TrimeService.onCreate() 在 Rime.startup() 后 post 到主线程执行。
+    // ★★ 2026-10-10 本地定制：IME 启动后空闲时把符号面板提前塞进 mSymbolsViewCache，
+    //   让第一次点「更多/☻」走 cache-hit，跳过 Lua 解析 + 页面构建 + 首屏测量。
     public void prewarmSymbolsView() {
         try {
             String id = "symbols";
@@ -395,12 +382,8 @@ public class InputView extends FrameLayout implements ResourceFinder {
             if (!globals.get("key_maps").istable()) return;
             SymbolsKeyboardView sv = new SymbolsKeyboardView(getContext(), globals);
             mSymbolsViewCache.put(id, sv);
+            mViewVersions.put(id, keyboardVersion(id));
             long t1 = System.currentTimeMillis();
-            // ★★ 2026-10-25 本地定制：光 new 出来还不够 —— ViewPager2 里的 RecyclerView
-            //   只在**真正 layout 时**才创建页面 ViewHolder（那几十个符号键的 KeyView）。
-            //   以前只 new 不 layout，第一次点符号键时仍要现建整页 ⇒ 用户感知到"卡一下"。
-            //   这里趁后台空闲先按屏幕宽 × 键盘高 measure/layout 一次，把首屏（含
-            //   offscreenPageLimit=1 的相邻页）的 ViewHolder 提前建好。
             prewarmLayout(sv);
             android.util.Log.w("TAG", "prewarmSymbolsView: built in " + (t1 - t0)
                     + "ms, laid out in " + (System.currentTimeMillis() - t1) + "ms");
@@ -430,48 +413,47 @@ public class InputView extends FrameLayout implements ResourceFinder {
     }
 
     private String getKeyboardId(String id) {
-        if (id.isEmpty()) {
-            String k = Config.getKeyboard(".default");
-            if (!TextUtils.isEmpty(k)) {
-                if (mViewCache.containsKey(id))
-                    return id;
-                if (new File(findFile(id + ".lua")).exists())
-                    return id;
+        String schemaId = currentSchema(getContext());
+        boolean fieldKeyboard = ".input.number".equals(id) || ".input.ascii".equals(id);
+        if (fieldKeyboard) id = id.substring(7);
+        id = normalizeKeyboardId(id);
+        if (!fieldKeyboard && (id.isEmpty() || ".default".equals(id) || id.equals(schemaId))) {
+            if (".default".equals(id) && mDefaultKeyboardId != null && Config.getKeyboard(schemaId).isEmpty()) {
+                try {
+                    if (com.osfans.trime.theme.SchemaKeyboardConfig.read(new File(Config.getThemeDir(Config.getTheme())))
+                            .resolve(schemaId, Config.getKeyboardState()) == null) return mDefaultKeyboardId;
+                } catch (java.io.IOException ignored) {}
             }
-            id = Rime.getRimeStatus().getSchemaId();
-            if (TextUtils.isEmpty(id))
-                id = Function.getPref(getContext()).getString("select_schema_id", "");
+            return ThemeManager.getKeyboard(schemaId);
         }
-        Log.w("TAG", "setKeyboard:2 " + id);
-        if (mViewCache.containsKey(id))
-            return id;
-        if (new File(findFile(id + ".lua")).exists())
-            return id;
+        // Resolve the local file before validating the identifier. This keeps
+        // custom Lua View keyboards working when they use a path-like ID.
+        if (keyboardFile(id).isFile()) return id;
+        if (!com.osfans.trime.theme.SchemaKeyboardConfig.validId(id)) return ThemeManager.getKeyboard(schemaId);
+        try (InputStream ignored = getContext().getAssets().open("themes/default/keyboards/" + keyboardResourceName(id))) { return id; }
+        catch (java.io.IOException ignored) { return ThemeManager.getKeyboard(schemaId); }
+    }
 
-        id = ThemeManager.getKeyboard(id);
-        Log.w("TAG", "setKeyboard:4 " + id);
-        if (mViewCache.containsKey(id))
-            return id;
-        if (new File(findFile(id + ".lua")).exists())
-            return id;
+    private String keyboardVersion(String id) {
+        if (".default".equals(id)) return ".default";
+        File file = keyboardFile(id), patch = LuaPatchManager.file(file);
+        return file.isFile() + ":" + file.lastModified() + ":" + file.length() + ":" + patch.lastModified() + ":" + patch.length();
+    }
 
-        id = Rime.getRimeStatus().getSchemaId();
-        if (TextUtils.isEmpty(id))
-            id = Function.getPref(getContext()).getString("select_schema_id", "");
-        Log.w("TAG", "setKeyboard:5 " + id);
-        if (mViewCache.containsKey(id))
-            return id;
-        if (new File(findFile(id + ".lua")).exists())
-            return id;
+    private static String normalizeKeyboardId(String id) {
+        if (id == null) return "";
+        return id.endsWith(".lua") ? id.substring(0, id.length() - 4) : id;
+    }
 
-        id = ThemeManager.getKeyboard(id);
-        Log.w("TAG", "setKeyboard:6 " + id);
-        if (mViewCache.containsKey(id))
-            return id;
-        if (new File(findFile(id + ".lua")).exists())
-            return id;
+    private static String keyboardResourceName(String id) {
+        return id != null && id.endsWith(".lua") ? id : id + ".lua";
+    }
 
-        return "qwerty36";
+    private File keyboardFile(String id) {
+        String name = keyboardResourceName(id);
+        File direct = new File(name);
+        if (direct.isFile()) return direct;
+        return new File(findFile(name));
     }
 
     @Override
@@ -545,8 +527,15 @@ public class InputView extends FrameLayout implements ResourceFinder {
     }
 
     public void setAsciiMode(boolean asciiMode) {
-        if (mKeyboardView instanceof KeyboardView)
+        if (mKeyboardView instanceof KeyboardView) {
+            if (!((KeyboardView) mKeyboardView).isAsciiModeLocked()) mNormalAsciiMode = asciiMode;
             ((KeyboardView) mKeyboardView).setAsciiMode(asciiMode);
+        }
+    }
+
+    public boolean getNormalAsciiMode() {
+        return mKeyboardView instanceof KeyboardView && !((KeyboardView) mKeyboardView).isAsciiModeLocked()
+                ? Rime.getRimeOption("ascii_mode") : mNormalAsciiMode;
     }
 
     public View getKeyboardView() {
@@ -555,11 +544,7 @@ public class InputView extends FrameLayout implements ResourceFinder {
 
     /**
      * ★★ 单手模式（程序侧特性，主题无关）：把当前键盘重排到屏幕一侧。
-     *
-     * <p>由 {@link TrimeService#setOneHand} 在切换时调用；每次装键盘
-     * （{@link #setKeyboardView}）后也会按服务里的当前状态补一次，
-     * 保证缓存复用 / 新构造的视图状态一致。只有 RowKeyboardView 支持
-     * （Q40 / 小鹤的主键盘都是它），其它类型（符号面板等）忽略。
+     * 由 TrimeService.setOneHand 在切换时调用；每次装键盘后也会按服务里的当前状态补一次。
      */
     public void setOneHand(String mode) {
         if (mKeyboardView instanceof RowKeyboardView) {

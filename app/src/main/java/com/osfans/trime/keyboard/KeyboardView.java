@@ -65,6 +65,8 @@ public class KeyboardView extends FrameLayout {
         return mAsciiMode || mAsciiModeLock;
     }
 
+    public boolean isAsciiModeLocked() { return mAsciiModeLock; }
+
     public void setAsciiMode(boolean b) {
         mAsciiMode = b;
     }
@@ -191,13 +193,19 @@ public class KeyboardView extends FrameLayout {
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
                 // 3. 抬起逻辑
-                if (lastKey != null) {
-                    if (action == MotionEvent.ACTION_UP) {
-                        // 手动触发点击回调
-                        lastKey.performClick();
+                // 点击可能同步切换键盘或移除弹层，onDetachedFromWindow 会清空
+                // lastKey。先结束本次追踪，回调后仍释放本次实际按下的按键。
+                View releasedKey = lastKey;
+                lastKey = null;
+                if (releasedKey != null) {
+                    try {
+                        if (action == MotionEvent.ACTION_UP) {
+                            // 手动触发点击回调，保持原来的点击、释放顺序。
+                            releasedKey.performClick();
+                        }
+                    } finally {
+                        releasedKey.setPressed(false);
                     }
-                    lastKey.setPressed(false);
-                    lastKey = null;
                 }
                 break;
         }

@@ -22,7 +22,6 @@ import android.util.Log;
 import android.util.TypedValue;
 
 import com.androlua.LuaApplication;
-import com.androlua.LuaUtil;
 import com.osfans.trime.AiClient;
 import com.osfans.trime.BuildConfig;
 import com.osfans.trime.Config;
@@ -31,7 +30,7 @@ import com.osfans.trime.KeyEffects;
 import com.osfans.trime.KeyboardPrefs;
 import com.osfans.trime.TrimeService;
 import com.osfans.trime.core.Rime;
-import com.osfans.trime.core.RimeSchema;
+import com.osfans.trime.core.DataManager;
 import com.osfans.trime.enums.InlineModeType;
 import com.osfans.trime.editor.LuaPatchManager;
 import com.osfans.trime.util.Function;
@@ -45,8 +44,6 @@ import org.luaj.lib.jse.JsePlatform;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 public class ThemeManager {
 
@@ -56,6 +53,10 @@ public class ThemeManager {
     private static Globals mGlobals;
     private static LuaTable mColor;
     private static Style mStyle;
+    private static String mThemeName;
+    private static String mLoadedThemeName;
+    private static String mDefaultStyleName = "light";
+    private static String mLoadedStyleName;
     private static Vibrator vibrator;
     private static SoundPool mSoundPool;
     private static InlineModeType mInlineModeType = null;
@@ -141,31 +142,31 @@ public class ThemeManager {
 
     public static void setTheme(String name) {
         styleEpoch++;   // ★ 2026-12-06：配色已变信号（浮层轮询比对用）。setTheme 内部会再调 setStyle，双保险。
-        mStyle = null;
-        clearSound();
         clearKeyboardHeights();   // ★ 换主题 ⇒ 键盘文件全换，旧的"键盘级总高"声明作废
         Config.setTheme(name);
-        mGlobals = JsePlatform.standardGlobals();
-        mGlobals.finder = mResourceFinder;
+        loadTheme(name);
+    }
+
+    /** Reloading inherited settings must never turn them into explicit overrides. */
+    public static void loadTheme(String name) {
+        mStyle = null;
+        mThemeName = name;
+        mDefaultStyleName = "light";
+        clearSound();
         try {
-            File base = new File(Config.getThemeDir(name), "main.lua");
-            if (!base.isFile()) base = new File("main.lua");
-            LuaValue func = mGlobals.loadfilex(base.isFile() ? base.getAbsolutePath() : "main.lua");
-            if (func.isfunction()) {
-                func.call();
-                try { LuaPatchManager.applyFile(mGlobals, mGlobals, base); }
-                catch (Exception e) { sendMsg("主题补丁: " + e); }
-            } else {
-                sendMsg("setTheme " + func.tojstring());
-                func = mGlobals.loadfilex("themes/default/main.lua");
-                if (func.isfunction())
-                    func.call();
-            }
+            mGlobals = loadThemeGlobals(name);
         } catch (Exception e) {
-            sendMsg("setTheme " + e.toString());
+            sendMsg("主题加载失败，已回退默认主题：" + e);
+            try { mGlobals = loadBundledTheme(); mLoadedThemeName = "default"; }
+            catch (Exception fallbackError) {
+                Log.e("theme", "无法加载默认主题", fallbackError);
+                mGlobals = newThemeGlobals();
+                mLoadedThemeName = "default";
+            }
         }
-        String styleName = Function.loadString(LuaApplication.getInstance(), Config.getStyleKey(name), mGlobals.get("style").optjstring("light"));
-        setStyle(styleName);
+        mDefaultStyleName = mGlobals.get("style").optjstring("light");
+        String styleName = Config.getStyle(name, Config.getKeyboardState(), mDefaultStyleName);
+        loadStyle(styleName);
         Key.presetKeys = getPresetKeys();
         loadAiClient();
         loadAsrClient();
@@ -187,50 +188,134 @@ public class ThemeManager {
     /** ★ 2026-12-06：配色版本号。setTheme/setStyle 各递增一次，供 DefOverlay 轮询比对以检测配色已变。 */
     public static volatile long styleEpoch = 0;
 
+    public static String getDefaultStyle(String theme) {
+        return theme.equals(mThemeName) ? mDefaultStyleName : "light";
+    }
+
+    /** The style whose Lua table is currently active, after missing-file fallback. */
+    public static String getLoadedStyleName() {
+        return mLoadedStyleName;
+    }
+
+    /** The theme whose main.lua supplied the active root configuration. */
+    public static String getLoadedThemeName() {
+        return mLoadedThemeName;
+    }
+
+    private static Globals newThemeGlobals() {
+        Globals globals = JsePlatform.standardGlobals();
+        globals.finder = mResourceFinder;
+        return globals;
+    }
+
+    private static Globals loadBundledTheme() throws Exception {
+        Globals globals = newThemeGlobals();
+        LuaValue chunk = globals.loadfilex("themes/default/main.lua");
+        if (!chunk.isfunction()) throw new IllegalStateException("内置默认主题不可读取：" + chunk);
+        chunk.call();
+        mLoadedThemeName = "default";
+        return globals;
+    }
+
+    private static Globals loadThemeGlobals(String name) throws Exception {
+        File base = new File(Config.getThemeDir(name), "main.lua");
+        if (!base.isFile()) {
+            if (!"default".equals(name)) sendMsg("主题文件缺失，已回退默认主题：" + name);
+            return loadBundledTheme();
+        }
+        Globals globals = newThemeGlobals();
+        LuaValue chunk = globals.loadfilex(base.getAbsolutePath());
+        if (!chunk.isfunction()) throw new IllegalStateException("主题 Lua 文件不可读取：" + chunk);
+        chunk.call();
+        try {
+            LuaPatchManager.applyFileWithUpdate(globals, globals, base,
+                    token -> notifyPatchUpdated(base,"主题",token));
+        } catch (Exception patchError) {
+            // Discard a partially applied patch and reload only the base theme.
+            sendMsg("主题补丁已忽略：" + patchError);
+            globals = newThemeGlobals();
+            chunk = globals.loadfilex(base.getAbsolutePath());
+            if (!chunk.isfunction()) throw new IllegalStateException("主题 Lua 文件不可读取：" + chunk);
+            chunk.call();
+        }
+        mLoadedThemeName = name;
+        return globals;
+    }
+
     public static void setStyle(String name) {
+        styleEpoch++;
+        Config.setStyle(name);
+        loadStyle(name);
+    }
+
+    public static void loadStyle(String name) {
         long tLua = System.currentTimeMillis();
         styleEpoch++;
         mStyle = null;
         mInlineModeType = null;
         clearSound();
-        Config.setStyle(name);
-        mColor = new LuaTable(mGlobals);
-        LuaTable mt = new LuaTable(mGlobals);
-        mt.set("__index", mGlobals);
-        mColor.setmetatable(mt);
-        String path = "styles/" + name + "/main.lua";
-        try {
-            File base = new File(Config.getStyleDir(name), "main.lua");
-            if (!base.isFile()) base = new File(path);
-            LuaValue func = mGlobals.loadfilex(base.isFile() ? base.getAbsolutePath() : path, mColor);
-            if (func.isfunction()) {
-                func.call();
-                try { LuaPatchManager.applyFile(mGlobals, mColor, base); }
-                catch (LuaPatchManager.BaseChangedException e) {
-                    // applyFile 内部已自动重绑指纹，正常不会再抛；此处仅防御遗留调用路径。
-                    Log.w("theme", "配色补丁已失效(样式文件已更新)，跳过应用: " + base);
-                } catch (Exception e) {
-                    sendMsg("配色补丁: " + e);
-                }
+        String requested = TextUtils.isEmpty(name) ? mDefaultStyleName : name;
+        String[] candidates = {requested, mDefaultStyleName, "light"};
+        for (int i = 0; i < candidates.length; i++) {
+            String candidate = candidates[i];
+            if (TextUtils.isEmpty(candidate)) continue;
+            boolean duplicate = false;
+            for (int j = 0; j < i; j++) if (candidate.equals(candidates[j])) duplicate = true;
+            if (duplicate) continue;
+            try {
+                mColor = loadStyleTable(candidate);
+                mLoadedStyleName = candidate;
                 lastStyleLuaCost = System.currentTimeMillis() - tLua;
                 applyStyleEffects();
                 return;
-            } else {
-                sendMsg("setStyle " + func.tojstring());
+            } catch (Exception e) {
+                sendMsg("样式「" + candidate + "」加载失败：" + e.getMessage());
             }
-        } catch (Exception e) {
-            sendMsg("setStyle " + e);
         }
-        try {
-            LuaValue func = mGlobals.loadfilex("themes/default/styles/light/main.lua", mColor);
-            if (func.isfunction()) {
-                func.call();
+        mLoadedStyleName = "light";
+        mColor = newStyleTable();
+        Log.e("theme", "无法加载任何样式；使用空样式默认值");
+    }
+
+    private static LuaTable newStyleTable() {
+        LuaTable color = new LuaTable(mGlobals);
+        LuaTable meta = new LuaTable(mGlobals);
+        meta.set("__index", mGlobals);
+        color.setmetatable(meta);
+        return color;
+    }
+
+    private static LuaTable loadStyleTable(String name) throws Exception {
+        String theme = TextUtils.isEmpty(mLoadedThemeName) ? Config.getTheme() : mLoadedThemeName;
+        File base = new File(Config.getThemeDir(theme), "styles/" + name + "/main.lua");
+        boolean localFile = base.isFile();
+        String path = localFile ? base.getAbsolutePath() : "themes/default/styles/" + name + "/main.lua";
+        LuaTable color = newStyleTable();
+        LuaValue chunk = mGlobals.loadfilex(path, color);
+        if (!chunk.isfunction()) throw new IllegalStateException("样式 Lua 文件不可读取：" + chunk);
+        chunk.call();
+        if (localFile) {
+            try {
+                LuaPatchManager.applyFileWithUpdate(mGlobals, color, base,
+                        token -> notifyPatchUpdated(base,"样式",token));
+            } catch (Exception patchError) {
+                // Style patches execute arbitrary Lua edits. Re-evaluate the
+                // base into a clean table so a failed patch cannot leak its
+                // earlier assignments into the active appearance.
+                sendMsg("样式补丁已忽略：" + patchError);
+                color = newStyleTable();
+                chunk = mGlobals.loadfilex(base.getAbsolutePath(), color);
+                if (!chunk.isfunction()) throw new IllegalStateException("样式 Lua 文件不可读取：" + chunk);
+                chunk.call();
             }
-        } catch (Exception e) {
-            Log.e("theme", "setStyle: " + e);
         }
-        lastStyleLuaCost = System.currentTimeMillis() - tLua;
-        applyStyleEffects();
+        return color;
+    }
+
+    private static void notifyPatchUpdated(File base,String kind,String token){
+        if(TrimeService.getInstance()==null)return;
+        com.osfans.trime.editor.LuaPatchNotices.notifyOnce(base,token,
+                () -> sendMsg(LuaPatchManager.updateMessage(kind)));
     }
 
     /**
@@ -259,21 +344,26 @@ public class ThemeManager {
     }
 
     public static int getHeight() {
-        if (Rime.getRimeOption("_hide_candidate"))
+        if (isCandidateHidden())
             return getStyle().getSize("height", mCandidateHeight + mKeyboardHeight) - getStyle().getStyle("keyboard").getSize("height", mKeyboardHeight) - getStyle().getStyle("candidate").getSize("height", mCandidateHeight) + getKeyboardHeight();
         return getStyle().getSize("height", mCandidateHeight + mKeyboardHeight) - getStyle().getStyle("keyboard").getSize("height", mKeyboardHeight) - getStyle().getStyle("candidate").getSize("height", mCandidateHeight) + getKeyboardHeight() + getCandidateHeight();
     }
 
     public static int getContentHeight() {
-        if (Rime.getRimeOption("_hide_candidate"))
+        if (isCandidateHidden())
             return getKeyboardHeight();
         return getCandidateHeight() + getKeyboardHeight();
     }
 
     public static int getRawContentHeight() {
-        if (Rime.getRimeOption("_hide_candidate"))
+        if (isCandidateHidden())
             return getStyle().getStyle("keyboard").getSize("height", mKeyboardHeight);
         return getStyle().getStyle("keyboard").getSize("height", mKeyboardHeight) + getStyle().getStyle("candidate").getSize("height", mCandidateHeight);
+    }
+
+    public static boolean isCandidateHidden() {
+        return !Config.isStyleStateEnabled(getStyle().getStyle("candidate").getBoolean("show", true),
+                Rime.getRimeOption("_hide_candidate"));
     }
 
     public static int getCandidateHeight() {
@@ -362,11 +452,12 @@ public class ThemeManager {
         return mInlineModeType;
     }
 
-    private static final DisplayMetrics mDisplayMetrics = Resources.getSystem().getDisplayMetrics();
-
     public static int dp2px(float f) {
+        TrimeService service = TrimeService.getInstance();
+        DisplayMetrics metrics = service == null ? LuaApplication.getInstance().getResources().getDisplayMetrics()
+                : service.getResources().getDisplayMetrics();
         return (int) (TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_SP, f, mDisplayMetrics));
+                TypedValue.COMPLEX_UNIT_SP, f, metrics));
     }
 
 
@@ -403,45 +494,18 @@ public class ThemeManager {
     }
 
     public static String getKeyboard(String id) {
-        String k = Config.getKeyboard();
-        Log.w("theme", "getKeyboard:Config " + id + ";" + k);
-        if (!TextUtils.isEmpty(k))
-            return k;
-        LuaValue fun = mGlobals.get("get_keyboard");
-        if (fun.isfunction()) {
-            try {
-                String alphabet = "abcdefghijklmnopqrstuvwxyz";
-                try {
-                    RimeSchema schema = new RimeSchema(id);
-                    alphabet = schema.getAlphabet();
-                } catch (Exception e) {
-                    File f = new File(Config.getUserDataDir(), id + ".schema.yaml");
-                    if (f.exists()) {
-                        String input = new String(LuaUtil.readAll(f.getAbsolutePath()));
-                        String regex = "alphabet:\\s*(.*)";
-                        Pattern pattern = Pattern.compile(regex);
-                        Matcher matcher = pattern.matcher(input);
-                        if (matcher.find()) {
-                            // matcher.group(1) 提取第一个括号内的内容
-                            String result = matcher.group(1);
-                            if (!TextUtils.isEmpty(result)) {
-                                alphabet = result;
-                                Log.w("theme", "getKeyboard:alphabet " + alphabet);
-                            }
-                        }
-                    }
+        String theme = Config.getTheme();
+        return KeyboardResolver.resolve(new File(Config.getThemeDir(theme)), id, Config.getKeyboardState(),
+                Config.getKeyboardPreference(theme, id, Config.getKeyboardState()),
+                mGlobals == null ? LuaValue.NIL : mGlobals.get("get_keyboard"), getKeyboardAlphabet(id)).id;
+    }
 
-                }
-                LuaValue ret = fun.call(LuaValue.valueOf(id), LuaValue.valueOf(alphabet));
-                Log.w("theme", "getKeyboard:ret " + ret);
-                if (ret.isstring())
-                    id = ret.tojstring();
-            } catch (Exception e) {
-                if (BuildConfig.DEBUG)
-                    e.printStackTrace();
-            }
+    public static String getKeyboardAlphabet(String schema) {
+        TrimeService service = TrimeService.getInstance();
+        synchronized (Rime.class) {
+            boolean ready = service != null && service.getRime() != null && service.getRime().isReady();
+            return KeyboardResolver.alphabet(schema, new File(Config.getUserDataDir()), DataManager.getSharedDataDir(), ready);
         }
-        return id;
     }
 
     private static int mDefaultSoundId = 0;

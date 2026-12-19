@@ -1,9 +1,9 @@
 -- 厚透镜液体玻璃：保留原有键盘布局及输入方案，仅调整视觉样式。
-name = "液体玻璃 · 动态光影 30FPS"
+name = "动态光影 30FPS · 液体玻璃"
 author = "Trime"
 version = "4.0"
 description = "30FPS GIF 动态折射测试，经典透镜参数不变。"
-background = 0xFFEFF7EB
+background = 0xFFB2CBC6 -- 底部导航栏使用动画各帧下沿的稳定青灰综合色
 keyboard = { height = 240, background = "motion_keyboard.gif",
     glass_dynamic = true, glass_dynamic_fps = 30, glass_render_scale = 0.75 }
 
@@ -104,7 +104,36 @@ toolbar.key = barKey()
 toolbar.schema_switches = false
 -- 保留上一版工具事件配置，不改变 Rime 输入模式。
 toolbar.keys = { { label = "菜单", send = "F4" }, "Mode_switch", "Keyboard_clipboard" }
-preedit = { text_size = 18, text_color = 0xFF304639, background = 0xFFEFF7EB }
+-- 预编辑文字与悬浮窗口共用不透明底色，避免受当前应用底色影响。
+preedit = {
+    text_size = 18, text_color = 0xFF304639, background = 0xFFEFF7EB,
+    corner_radius = 8, inline = "none"
+}
+composition = {
+    show = true, text_size = preedit.text_size, text_color = preedit.text_color,
+    background = preedit.background,
+    position = "fixed", movable = "false",
+    min_length = 8, max_length = 10, max_entries = -1, cloud_max_entries = 0,
+    sticky_lines = 0, all_phrases = false, use_cursor = true,
+    min_width = 40, min_height = 0, max_width = 230, max_height = 400,
+    padding = { left = 5, top = 5, right = 5, bottom = 5 },
+    line_spacing = 0, line_spacing_multiplier = 1.2, spacing = 1,
+    border = 0, corner_radius = 8,
+    pressed = { text_color = 0xFF304639, background = 0xFFD0DBCF },
+    key = {
+        text_color = preedit.text_color, text_size = 18, background = 0x00000000,
+        hint = { text_color = 0xFF65786B, text_size = 12 },
+        pressed = { text_color = 0xFF304639, background = 0xFFD0DBCF,
+            hint = { text_color = 0xFF304639, text_size = 12 } }
+    },
+    window = {
+        { start = "", move = "✎ ", ["end"] = "" },
+        { start = "", composition = "%s", ["end"] = "", letter_spacing = 0 },
+        { start = "\n", label = "%s.", candidate = "%s", comment = " %s",
+            ["end"] = "", sep = " " }
+    }
+}
+
 height = keyboard.height + candidate.height
 
 -- 扩展面板：更多符号、剪贴板/短语和展开候选统一继承本主题。
@@ -166,3 +195,32 @@ candidate.expanded.comment = table.clone(candidate.comment)
 -- 共享模式：候选栏、工具栏、键盘及扩展面板由同一底图连续绘制。
 shared_background = true
 shared_background_image = "shared_background.gif"
+
+-- 方案开关与自定义按钮共用 menu.key，位置可在菜单按钮管理中调整。
+menu = {
+    background = keyboard.background or background,
+    column_count = 4,
+    spacing = 4,
+    padding = 6,
+    item_height = 48,
+    icon_size = 24,
+    show_labels = true,
+    expand_schema_switches = true,
+    key = {
+        background = key.background,
+        text_color = key.text_color,
+        text_size = 12,
+        corner_radius = 6,
+        pressed = { background = key.pressed.background, text_color = key.pressed.text_color },
+    },
+    keys = {
+        { label = "剪贴板", send = "Eisu_toggle", select = "clipboard" },
+        { label = "常用语", send = "Eisu_toggle", select = "phrase" },
+        { label = "符号", send = "Eisu_toggle", select = "symbols" },
+        { label = "单手", send = "Mode_switch", toggle = "small_mode" },
+        { label = "悬浮", send = "Mode_switch", toggle = "float_mode" },
+        { label = "脚本", send = "SETTINGS", option = "scripts" },
+        { label = "工具", send = "SETTINGS", option = "tools" },
+        { label = "设置", send = "SETTINGS" },
+    },
+}

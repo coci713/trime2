@@ -79,6 +79,12 @@ import com.osfans.trime.theme.ThemeSchedule;
 import com.osfans.trime.util.Function;
 import com.osfans.trime.util.HttpUtil;
 import com.osfans.trime.util.SpeechLog;
+import com.osfans.trime.util.Cloud;
+import com.osfans.trime.cloud.CloudInputController;
+import com.osfans.trime.cloud.CloudInputSnapshot;
+import com.osfans.trime.cloud.CloudCandidateFilter;
+import com.osfans.trime.cloud.AiCloudInput;
+import com.osfans.trime.cloud.AiCloudRequest;
 
 import org.luaj.Globals;
 import org.luaj.LuaTable;
@@ -106,6 +112,7 @@ public class TrimeService extends InputMethodService {
     // 成员变量 - 逻辑处理与状态
     private Rime mRime;
     private final Handler mHandler = new Handler();
+    private final java.util.concurrent.ExecutorService mKeyboardSettings = java.util.concurrent.Executors.newSingleThreadExecutor();
     private final Rime.Consumer<RimeMessage<?>> mMessageHandler = this::handleRimeMessage;
     private AlertDialog mOptionsDialog;
     private CharSequence lastCommittedText;
@@ -228,8 +235,18 @@ public class TrimeService extends InputMethodService {
     private SwitchBoard mSwitchBoard;
     private int orientation;
     private int uiMode;
+    private Configuration mLastConfiguration;
     private String mLastInputClass;
     private Globals globals;
+    private Cloud mCloudClient;
+    private CloudInputController mCloudInput;
+    private CloudInputSnapshot mCloudSnapshot;
+    private AiCloudInput mAiCloudClient;
+    private CloudInputController mAiCloudInput;
+    private CloudInputSnapshot mAiCloudSnapshot;
+    private String mAiCloudBackend = "";
+    private List<String> mAiCloudWords = java.util.Collections.emptyList();
+    private final Runnable mRefreshCloud = this::refreshCloudInput;
     private Speech mSpeech;
     private boolean mShowComposingText;
     private int mCurrSelEnd;
@@ -256,6 +273,8 @@ public class TrimeService extends InputMethodService {
         //   必须在 ThemeManager.setTheme() **之前** 把「现在该用哪套」写进偏好，
         //   否则主题会先按上次的配色加载，然后才被换掉 —— 肉眼可见闪一下。
         ThemeSchedule.applyPrefsOnly();
+        mLastConfiguration=new Configuration(getResources().getConfiguration());
+        orientation=mLastConfiguration.orientation;uiMode=mLastConfiguration.uiMode;
         ThemeManager.setTheme(Config.getTheme());
         scheduleThemeSwitch();
         mRootInputView = new RootInputView(this);
@@ -285,6 +304,17 @@ public class TrimeService extends InputMethodService {
         });
         mRime.startup();
         Rime.registerRimeMessageHandler(mMessageHandler);
+        mCloudClient = new Cloud();
+        CloudInputController.Scheduler cloudScheduler = new CloudInputController.Scheduler() {
+            @Override public CloudInputController.Cancel later(Runnable work, long delay) {
+                mHandler.postDelayed(work, delay); return () -> mHandler.removeCallbacks(work);
+            }
+            @Override public long now() { return SystemClock.elapsedRealtime(); }
+        };
+        mCloudInput = new CloudInputController(cloudScheduler, mCloudClient::request, this::displayCloudCandidates);
+        mAiCloudClient = new AiCloudInput();
+        mAiCloudInput = new CloudInputController(cloudScheduler, mAiCloudClient::request, this::displayAiCloudCandidates,
+                text -> text == null ? "" : text, 800);
         registerClipEvents();
         // ★★ 2026-10-22 剪贴板同步（SyncClipboard 协议，见 ClipSyncManager）。
         //   只在键盘显示期间轮询：onWindowShown 起、onWindowHidden 停（省电，
@@ -352,6 +382,19 @@ public class TrimeService extends InputMethodService {
         // ★ 2026-11-02：打字统计的合并写盘可能还挂着，销毁前兜底落盘，防丢最后几字
         TypingStats.flushIfLoaded();
         // ★ 2026-12-15：剪贴板落盘已改为合并异步，销毁前同步写完，防丢最后一次复制。
+        // 先阻止新回调，再清理两套 Handler；已取出的回调也会检查实例归属。
+        mDestroyed = true;
+        if (mCloudInput != null) mCloudInput.dispose();
+        if (mCloudClient != null) mCloudClient.close();
+        if (mAiCloudInput != null) mAiCloudInput.dispose();
+        if (mAiCloudClient != null) mAiCloudClient.close();
+        if (mInputManager != null) mInputManager.unregisterInputDeviceListener(mKeyboardDevices);
+        Rime.unregisterRimeMessageHandler(mMessageHandler);
+        if (mRootInputView != null) mRootInputView.dispose();
+        mHandler.removeCallbacksAndMessages(null);
+        mKeyboardSettings.shutdownNow();
+        unregisterClipEvents();
+        if (sInstance == this) sInstance = null;
         try {
             ClipboardStore.get(this).flushSync();
         } catch (Throwable ignored) {
@@ -425,6 +468,8 @@ public class TrimeService extends InputMethodService {
     public void onFinishInput() {
         // ★ 2026-12-07：结束输入会话时清理硬件按键配对状态。
         mInputSessionActive = false;
+        if (mRime != null) mRime.setCloudHistoryPrivate(true);
+        clearCloudInput();
         mHardwareInput = false;
         mHardwareBarDismissed = false;
         mHardwareReleaseKeys.clear();
@@ -448,6 +493,8 @@ public class TrimeService extends InputMethodService {
     @Override
     public void onWindowHidden() {
         // ★ 2026-12-01 实体键盘：系统可能先隐藏软键盘窗口，再显示实体键盘候选容器。
+        clearCloudInput();
+        if(mRootInputView!=null)mRootInputView.hideMenu();
         mHardwareInput = false;
         boolean hadHardwareCandidates = mHardwareCandidatesShown;
         mHardwareCandidatesShown = false;
@@ -649,7 +696,12 @@ public class TrimeService extends InputMethodService {
     private void attachInputRoot(FrameLayout host, boolean candidatesOnly) {
         if (host == null || mRootInputView == null) return;
         mRootInputView.setCandidatesOnly(candidatesOnly);
-        if (mRootInputView.getParent() == host) return;
+        if (mRootInputView.getParent() == host) {
+            ViewGroup.LayoutParams lp=mRootInputView.getLayoutParams();
+            int height=candidatesOnly?getHeight():ViewGroup.LayoutParams.MATCH_PARENT;
+            if(lp.width!=ViewGroup.LayoutParams.MATCH_PARENT||lp.height!=height){lp.width=ViewGroup.LayoutParams.MATCH_PARENT;lp.height=height;mRootInputView.setLayoutParams(lp);}
+            return;
+        }
         ViewParent old = mRootInputView.getParent();
         if (old instanceof ViewGroup) ((ViewGroup) old).removeView(mRootInputView);
         host.addView(mRootInputView, new FrameLayout.LayoutParams(
@@ -836,20 +888,33 @@ public class TrimeService extends InputMethodService {
 
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
-        super.onConfigurationChanged(newConfig);
-        if (orientation != newConfig.orientation) {
+        mPhysicalKeyboardKnown = false;
+        Configuration previous=mLastConfiguration;
+        boolean sizeChanged=previous==null||previous.screenWidthDp!=newConfig.screenWidthDp
+                ||previous.screenHeightDp!=newConfig.screenHeightDp||previous.densityDpi!=newConfig.densityDpi
+                ||Float.compare(previous.fontScale,newConfig.fontScale)!=0;
+        boolean orientationChanged = orientation != newConfig.orientation;
+        boolean appearanceChanged = orientationChanged || uiMode != newConfig.uiMode;
+        mLastConfiguration=new Configuration(newConfig);
+        orientation = newConfig.orientation;
+        uiMode = newConfig.uiMode;
+        if (orientationChanged) {
             // Clear composing text and candidates for orientation change.
             escape();
-            orientation = newConfig.orientation;
             // ★ 2026-11-02：清符号/表情面板缓存 —— 修复横屏后「列数/间距错乱、重启才正常」
             //   （SymbolsKeyboardView 在静态缓存里，旋转时不失效就会沿用竖屏宽度算的列数）
             InputView.clearSymbolsViewCache();
-            mRootInputView.setTheme(Config.getTheme());
         }
-        if (uiMode != newConfig.uiMode) {
-            uiMode = newConfig.uiMode;
-            ThemeManager.setTheme(Config.getTheme());
-            mRootInputView.setTheme(Config.getTheme());
+        // The framework can synchronously call onStartInput/onStartInputView
+        // from super. Those callbacks must already see the new theme, inline
+        // preedit mode and keyboard, rather than the previous orientation's.
+        if (appearanceChanged||sizeChanged) reloadTheme();
+        if(mRootInputView!=null)mRootInputView.resetCursorAnchor();
+        super.onConfigurationChanged(newConfig);
+        updateInputHostSize(mSoftInputHost);
+        if(mRootInputView!=null){
+            if(mRootInputView.getParent()==mHardwareCandidatesHost)attachInputRoot(mHardwareCandidatesHost,true);
+            mRootInputView.requestLayout();mRootInputView.requestApplyInsets();
         }
         ThemeManager.callFunction("onConfigurationChanged", newConfig);
     }
@@ -894,11 +959,20 @@ public class TrimeService extends InputMethodService {
         super.setInputView(view);
         FrameLayout mInputFrame = getWindow().findViewById(android.R.id.inputArea);
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) view.getLayoutParams();
-        lp.height = getResources().getDisplayMetrics().heightPixels;
-        lp.width = getResources().getDisplayMetrics().widthPixels;
+        lp.height = getHeight();
+        lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
         lp.gravity = Gravity.BOTTOM;
         view.setLayoutParams(lp);
         mInputFrame.updateViewLayout(view, lp);
+    }
+
+    private void updateInputHostSize(View host){
+        if(host==null||host.getLayoutParams()==null)return;
+        ViewGroup.LayoutParams lp=host.getLayoutParams();
+        int height=getHeight();
+        if(lp.width!=ViewGroup.LayoutParams.MATCH_PARENT||lp.height!=height){
+            lp.width=ViewGroup.LayoutParams.MATCH_PARENT;lp.height=height;host.setLayoutParams(lp);
+        }
     }
 
     @Override
@@ -945,6 +1019,7 @@ public class TrimeService extends InputMethodService {
             }
         }
         outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION;
+        addTouchableView(outInsets, mRootInputView.getOnlineCandidates());
     }
 
     /**
@@ -984,6 +1059,7 @@ public class TrimeService extends InputMethodService {
             addTouchableView(outInsets, bar);
             addTouchableView(outInsets, mRootInputView.getPreedit());
             addTouchableView(outInsets, mRootInputView.getCloud());
+            addTouchableView(outInsets, mRootInputView.getOnlineCandidates());
         }
         if (decor.getWidth() > 0)
             outInsets.touchableRegion.op(new Rect(0, 0, decor.getWidth(), height), android.graphics.Region.Op.INTERSECT);
@@ -1055,11 +1131,23 @@ public class TrimeService extends InputMethodService {
 
     @Override
     public void onStartInput(EditorInfo attribute, boolean restarting) {
+        if(!restarting&&mRootInputView!=null)mRootInputView.hideMenu();
+        mPhysicalKeyboardKnown = false;
         // Function.printStackTrace("onStartInput");
         //if (BuildConfig.DEBUG)
             android.util.Log.w(TAG, "onStartInput: " + attribute + ":" + restarting);
         super.onStartInput(attribute, restarting);
         // ★ 2026-12-01 实体键盘：进入输入会话，允许硬件按键处理与候选栏显示。
+        if (!isActive()) return;
+        clearCloudInput();
+        if (!restarting) {
+            mHardwareBarDismissed = false;
+            mHardwareInput = false;
+            mHardwareReleaseKeys.clear();
+            mConsumedHardwareKeys.clear();
+            mRootInputView.clearHardwarePreedit();
+            mRootInputView.resetCursorAnchor();
+        }
         mInputSessionActive = true;
         mHardwareBarDismissed = false;
         mPhysicalKeyboardKnown = false;
@@ -1165,7 +1253,8 @@ public class TrimeService extends InputMethodService {
         //mKeyboardSwitch.init(getMaxWidth()); //橫豎屏切換時重置鍵盤
         //if (BuildConfig.DEBUG)
         android.util.Log.w(TAG, "onStartInput: " + keyboard);
-        if (!TextUtils.isEmpty(keyboard)/* && !keyboard.equals(mLastInputClass)*/)
+        keyboard = getInitialKeyboard();
+        if (!TextUtils.isEmpty(keyboard))
             setKeyboard(keyboard);
         else
             updateRimeOption();
@@ -1179,6 +1268,8 @@ public class TrimeService extends InputMethodService {
         //   两处都调才覆盖得全；重复调用是幂等的（poll 有 (date,code) 去重）。
         updateSmsCodeState(attribute);
         ThemeManager.callFunction("onStartInput", attribute, restarting);
+        if (mRime != null) mRime.setCloudHistoryPrivate(!cloudEditorAllowed());
+        scheduleHardwareCandidates();
     }
 
     public void sendEvent(String s) {
@@ -1292,6 +1383,11 @@ public class TrimeService extends InputMethodService {
     }
 
     public void onEvent(Event event) {
+        // Virtual theme menu entries bypass Rime's configurable switcher hotkeys.
+        if(event.getCode()==KeyEvent.KEYCODE_MENU||event.getCode()==KeyEvent.KEYCODE_F4
+                ||event.getCode()==KeyEvent.KEYCODE_GRAVE&&event.getMask()==KeyEvent.META_CTRL_ON){
+            showMenu();return;
+        }
         // ★★ 2026-11-21：软键盘**唯一**的按键入口就是这里（KeyView → mTrime.onEvent）。
         //   之前把打字统计挂在 onKey() 上是错的 —— 那个方法只有剪贴板面板和符号面板会调，
         //   普通字母键一个都不经过它，所以「按键次数」长期偏小、码长也数不准。
@@ -1322,6 +1418,18 @@ public class TrimeService extends InputMethodService {
             int code = event.getCode();
             switch (code) {
                 case KeyEvent.KEYCODE_SWITCH_CHARSET:
+                    if (Config.CLOUD_INPUT_OPTION.equals(event.getToggle())) {
+                        setCloudInputEnabled(!Config.isCloudInput());
+                        break;
+                    }
+                    if (Config.AI_CLOUD_INPUT_OPTION.equals(event.getToggle())) {
+                        setAiCloudInputEnabled(!Config.isAiCloudInput());
+                        break;
+                    }
+                    if (Config.CLOUD_HISTORY_OPTION.equals(event.getToggle())) {
+                        setCloudHistoryEnabled(!Config.isCloudHistory());
+                        break;
+                    }
                     commitText();
                     // ★ 2026-11-04：float_mode 是程序侧运行时模式。Rime 不注册这个 option（default.yaml、
                     //   各方案 switches 里都没有）⇒ toggleRuntimeOption 不会回调 OptionMessage ⇒ 原来 Mode_float
@@ -1356,6 +1464,7 @@ public class TrimeService extends InputMethodService {
                     String cmd = event.getCommand();
                     String opt = event.getOption();
                     panelLog("KEYCODE_FUNCTION cmd=" + cmd + " opt=" + opt + " tag=" + getCustomViewTag());
+                    if("menu".equals(cmd)){showMenu();return;}
                     if (cmd.equals("filter")) {
                         if (opt.equals("char"))
                             CandidatesManager.toggleFilterChar();
@@ -1413,6 +1522,9 @@ public class TrimeService extends InputMethodService {
                     break;
                 case KeyEvent.KEYCODE_SETTINGS:
                     switch (event.getOption()) {
+                        case "cloud":
+                            com.osfans.trime.cloud.CloudInputActivity.open(this);
+                            break;
                         case "theme":
                             if (!TextUtils.isEmpty(event.getSelect()))
                                 setTheme(event.getSelect());
@@ -1441,8 +1553,7 @@ public class TrimeService extends InputMethodService {
                             break;
                         case "keyboard":
                             if (!TextUtils.isEmpty(event.getSelect())) {
-                                Config.setKeyboard(event.getSelect());
-                                setTheme(Config.getTheme());
+                                saveDefaultKeyboard(event.getSelect());
                             } else {
                                 showKeyboardDialog();
                             }
@@ -2113,6 +2224,9 @@ public class TrimeService extends InputMethodService {
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         // ★ 2026-12-01 实体键盘：先观察设备，再按配对机制送进 Rime。
+        if(isActive()&&keyCode==KeyEvent.KEYCODE_MENU){if(event.getRepeatCount()==0)showMenu();mConsumedHardwareKeys.add(hardwareKeyId(event));return true;}
+        if(isActive()&&mRootInputView!=null&&(keyCode==KeyEvent.KEYCODE_BACK||keyCode==KeyEvent.KEYCODE_ESCAPE)
+                &&mRootInputView.menuBack()){mConsumedHardwareKeys.add(hardwareKeyId(event));return true;}
         if (isActive()) observeHardwareKeyboard(event);
         if (!canHandleHardwareKey(keyCode)) {
             // 保留本地原有的 DPAD_CENTER 兜底（在未进入输入会话时也能选字/回车）。
@@ -2229,6 +2343,8 @@ public class TrimeService extends InputMethodService {
         //   ② message.getData() 里是候选数组 / Context 对象，toString() 要拼一长串；
         //   ③ 它跑在 Rime 线程，而**主线程正在 RimeDispatcher.submit().get() 上同步等它**
         //      ⇒ 日志开销 100% 计进按键延迟。实测这是「按下去出字慢」的可观组成部分。
+        if (!isActive()) return;
+        scheduleCloudInput();
         if (BuildConfig.DEBUG)
             Log.w("rime", "handleRimeMessage:1 " + message.getClass() + ":" + message.getData());
         if (message instanceof RimeMessage.CommitTextMessage) {
@@ -2275,25 +2391,31 @@ public class TrimeService extends InputMethodService {
         } else if (message instanceof RimeMessage.CandidateMenuMessage) {
             updateCandidate();
         } else if (message instanceof RimeMessage.OptionMessage) {
-            RimeMessage.OptionMessage msg = (RimeMessage.OptionMessage) message;
-            if ("ascii_mode".equals(msg.getData().getOption())) {
-                mRootInputView.setAsciiMode(msg.getData().isValue());
-                updateRimeOption();
-            } else if ("small_mode".equals(msg.getData().getOption())) {
-                // 同步本地缓存：之后 isSmallMode() 不再打 JNI（见 Config.refreshRimeOptions 注释）
-                Config.setCachedOption("small_mode", msg.getData().isValue());
-                mRootInputView.setSmallMode(msg.getData().isValue());
-            } else if ("float_mode".equals(msg.getData().getOption())) {
-                Config.setCachedOption("float_mode", msg.getData().isValue());
-                mRootInputView.setFloatMode(msg.getData().isValue());
-            } else if ("zidian".equals(msg.getData().getOption())) {
-                // ★ 2026-11-21：释义开关。开/关都影响候选栏是否画 comment（释义改由浮层显示），
-                //   必须重 bind 一次，否则字间距不会立刻恢复/收紧。
-                Config.setZidianMode(msg.getData().isValue());
-                updateCandidate();
-            } else {
-                updateRimeOption();
-            }
+            if (!mRime.isReady()) return;
+            RimeMessage.OptionMessage.Data data = ((RimeMessage.OptionMessage) message).getData();
+            // Native 通知可能来自工作线程。UI 只异步处理，不能在回调里等待 Rime。
+            mHandler.post(() -> {
+                if (!isActive() || !mRime.isReady()) return;
+                mRootInputView.refreshMenu();
+                if ("ascii_mode".equals(data.getOption())) {
+                    mRootInputView.setAsciiMode(Rime.getRimeOption("ascii_mode"));
+                    updateRimeOption();
+                } else if ("small_mode".equals(data.getOption())) {
+                    // 同步本地缓存：之后 isSmallMode() 不再打 JNI（见 Config.refreshRimeOptions 注释）
+                    Config.setCachedOption("small_mode", data.isValue());
+                    mRootInputView.setSmallMode(data.isValue());
+                } else if ("float_mode".equals(data.getOption())) {
+                    Config.setCachedOption("float_mode", data.isValue());
+                    mRootInputView.setFloatMode(data.isValue());
+                } else if ("zidian".equals(data.getOption())) {
+                    // ★ 2026-11-21：释义开关。开/关都影响候选栏是否画 comment（释义改由浮层显示），
+                    //   必须重 bind 一次，否则字间距不会立刻恢复/收紧。
+                    Config.setZidianMode(data.isValue());
+                    updateCandidate();
+                } else {
+                    updateRimeOption();
+                }
+            });
         } else if (message instanceof RimeMessage.StatusMessage) {
             RimeProto.Status status = ((RimeMessage.StatusMessage) message).getData();
             updateStatus(status);
@@ -2492,6 +2614,32 @@ public class TrimeService extends InputMethodService {
         // +1s 余量：正好卡在边界毫秒上容易因为时钟抖动判成「还是旧时段」
         mHandler.postDelayed(mThemeScheduleTick, delay + 1000L);
         logTiming("theme schedule: next switch in " + (delay / 1000) + "s");
+    }
+
+    public void reloadTheme() {
+        reloadTheme(false);
+    }
+
+    public void reloadTheme(boolean clearComposition) {
+        if (!isActive() || mRootInputView == null) return;
+        if (clearComposition && Rime.isComposing()) {
+            onKey(KeyEvent.KEYCODE_ESCAPE, 0);
+            mRime.clearComposition();
+        }
+        String theme = Config.getTheme();
+        ThemeManager.loadTheme(theme);
+        mRootInputView.setTheme(theme);
+    }
+
+    public void reloadStyle() {
+        if (!isActive() || mRootInputView == null) return;
+        if (Rime.isComposing()) {
+            onKey(KeyEvent.KEYCODE_ESCAPE, 0);
+            mRime.clearComposition();
+        }
+        String style = Config.getStyle();
+        ThemeManager.loadStyle(style);
+        mRootInputView.setStyle(style);
     }
 
     public void setTheme(String theme) {
@@ -3131,6 +3279,30 @@ public class TrimeService extends InputMethodService {
         }
     }
 
+    public String getInitialKeyboard() {
+        String schema = Rime.getCurrentRimeSchema();
+        if (!com.osfans.trime.theme.SchemaKeyboardConfig.validId(schema))
+            schema = Function.loadString(this, "select_schema_id", "");
+        return com.osfans.trime.keyboard.InputKeyboardPolicy.request(getCurrentInputEditorInfo(), schema);
+    }
+
+    private void saveDefaultKeyboard(String keyboard) {
+        final String schema = Rime.getCurrentRimeSchema(), theme = Config.getTheme();
+        final KeyboardState state = Config.getKeyboardState();
+        mKeyboardSettings.execute(() -> {
+            try {
+                File directory = new File(Config.getThemeDir(theme));
+                if (!com.osfans.trime.theme.SchemaKeyboardConfig.validId(schema)
+                        || !com.osfans.trime.theme.KeyboardCatalog.isLockable(directory, keyboard))
+                    throw new java.io.IOException("该键盘不能设为本主题的默认键盘");
+                com.osfans.trime.theme.SchemaKeyboardConfig.Document document = com.osfans.trime.theme.SchemaKeyboardConfig.read(directory);
+                com.osfans.trime.theme.SchemaKeyboardConfig.writeMappings(directory, document, document.with(schema, state, keyboard));
+                Config.clearKeyboard(theme, schema, state);
+                mHandler.post(() -> { if (isActive() && theme.equals(Config.getTheme())) reloadTheme(true); });
+            } catch (Exception e) { mHandler.post(() -> { if (isActive()) sendMsg("默认键盘保存失败：" + e.getMessage()); }); }
+        });
+    }
+
     public void setKeyboard(View id) {
         mRootInputView.showCustomView(id);
     }
@@ -3194,6 +3366,10 @@ public class TrimeService extends InputMethodService {
         // 3. 延迟一小段时间执行（节流）
         // 10ms-16ms 是一个合理的区间，可以合并极短时间内的多次请求
         mHandler.postDelayed(mRimeOptionRunnable, 10);
+    }
+
+    void refreshRimeStateManagement() {
+        updateRimeOption();
     }
 
     // 9. 按键与编辑操作辅助 (Key & Edit Helpers)
@@ -3463,7 +3639,7 @@ public class TrimeService extends InputMethodService {
 
     private boolean handleOption(int keyCode) {
         if (keyCode == KeyEvent.KEYCODE_MENU) {
-            new OptionsDialog(this).show(getToken());
+            showMenu();
             return true;
         }
         return false;
@@ -3480,6 +3656,7 @@ public class TrimeService extends InputMethodService {
 
     private boolean handleBack(int keyCode) {
         if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            if(mRootInputView.menuBack())return true;
             Function.printStackTrace("back");
             requestHideSelf(0);
             return true;
@@ -3566,6 +3743,8 @@ public class TrimeService extends InputMethodService {
         new OptionsDialog(this).show(getToken());
     }
 
+    public void showMenu(){if(isActive()&&mRootInputView!=null)mRootInputView.showMenu(false);}
+
     public void showColorDialog() {
         new StyleDialog(this).show(getToken());
     }
@@ -3606,6 +3785,13 @@ public class TrimeService extends InputMethodService {
             //if (Rime.getRimeOption("small_mode"))
             return Math.max(Math.min(Config.getSmallModeWidth(), (getMaxWidth())), (int) (getMaxWidth() * 0.2));
         return getMaxWidth();
+    }
+
+    public int getWidth(int availableWidth) {
+        int width=Math.max(1,availableWidth);
+        if (Config.isSmallMode() || Config.isFloatMode())
+            return Math.max(Math.min(Config.getSmallModeWidth(width),width),Math.max(1,(int)(width*0.2)));
+        return width;
     }
 
     public int[] getLocationInWindow(View view) {
@@ -4317,6 +4503,128 @@ public class TrimeService extends InputMethodService {
 
     public void addCloud(String index, String comment) {
 
+    }
+
+    public void setCloudInputEnabled(boolean enabled) {
+        if (!isActive()) return;
+        Config.setCloudInput(enabled);
+        mCloudSnapshot = null;
+        if (mCloudInput != null) mCloudInput.reset();
+        mRootInputView.refreshMenu();
+        mRootInputView.invalidateComposingKeys();
+        if (enabled) {
+            Toast.makeText(this, "云输入已开启：拼音会发送至 Google 输入工具查询", Toast.LENGTH_LONG).show();
+            scheduleCloudInput();
+        }
+    }
+    public void setAiCloudInputEnabled(boolean enabled) {
+        if (!isActive()) return;
+        Config.setAiCloudInput(enabled);
+        mAiCloudSnapshot = null;
+        if (mAiCloudInput != null) mAiCloudInput.reset();
+        mRootInputView.refreshMenu();
+        mRootInputView.invalidateComposingKeys();
+        if (enabled) {
+            String source = ThemeManager.getAiClient() == null ? "蓝心小V" : "已配置的AI";
+            Toast.makeText(this, "AI云输入已开启：当前编码和候选将发送至" + source + "查询", Toast.LENGTH_LONG).show();
+            scheduleCloudInput();
+        }
+    }
+    public void setCloudHistoryEnabled(boolean enabled) {
+        Config.setCloudHistory(enabled);
+        if (!isActive()) return;
+        if (mRime != null) mRime.refreshCloudHistoryOptions();
+        mRootInputView.refreshMenu();
+        mRootInputView.invalidateComposingKeys();
+    }
+    private void scheduleCloudInput() {
+        if (!Config.isCloudInput() && !Config.isAiCloudInput()) return;
+        mHandler.removeCallbacks(mRefreshCloud);
+        mHandler.postDelayed(mRefreshCloud, 20);
+    }
+    private void clearCloudInput() {
+        mHandler.removeCallbacks(mRefreshCloud);
+        mCloudSnapshot = null;
+        if (mCloudInput != null) mCloudInput.reset();
+        mAiCloudSnapshot = null;
+        mAiCloudWords = java.util.Collections.emptyList();
+        if (mAiCloudInput != null) mAiCloudInput.reset();
+    }
+    private boolean cloudEditorAllowed() {
+        EditorInfo info = getCurrentInputEditorInfo();
+        if (info == null || !mInputSessionActive || !canCompose) return false;
+        int variation = info.inputType & InputType.TYPE_MASK_VARIATION;
+        return (info.inputType & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT
+                && variation != InputType.TYPE_TEXT_VARIATION_PASSWORD
+                && variation != InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                && variation != InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                && (info.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) == 0;
+    }
+    private void refreshCloudInput() {
+        if (!isActive() || mCloudInput == null) return;
+        if ((!Config.isCloudInput() && !Config.isAiCloudInput()) || !cloudEditorAllowed() || mRime == null || !mRime.isReady()
+                || mRootInputView.getWindowVisibility() != View.VISIBLE || !mRootInputView.isShown()) {
+            clearCloudInput(); return;
+        }
+        CloudInputSnapshot snapshot = mRime.cloudInputSnapshot(Config.isAiCloudInput());
+        if (snapshot == null) { clearCloudInput(); return; }
+        if (Config.isCloudInput()) {
+            mCloudSnapshot = snapshot;
+            mCloudInput.update(snapshot.key, snapshot.preedit, snapshot.eligible);
+        }
+        if (Config.isAiCloudInput() && mAiCloudInput != null) {
+            mAiCloudSnapshot = snapshot; mAiCloudBackend = AiCloudInput.backendKey();
+            try {
+                mAiCloudInput.update(snapshot.key, AiCloudRequest.payload(snapshot, mAiCloudBackend),
+                        snapshot.eligible && snapshot.raw.length() >= 2);
+            } catch (org.json.JSONException e) { mAiCloudInput.reset(); }
+        }
+    }
+    private void displayCloudCandidates(List<String> words) {
+        if (!isActive() || mRootInputView == null) return;
+        CloudInputSnapshot owner = mCloudSnapshot;
+        ArrayList<String> visible = new ArrayList<>();
+        if (owner != null && !words.isEmpty() && Config.isCloudInput() && cloudEditorAllowed() && mRime.isReady()) {
+            CloudInputSnapshot current = mRime.cloudInputSnapshot();
+            if (current != null && current.eligible && current.key.equals(owner.key))
+                visible.addAll(CloudCandidateFilter.visible(words, current.local, 8));
+        }
+        mRootInputView.setCloudCandidates(owner == null ? "" : owner.key, visible);
+    }
+    public void pickCloudCandidate(String key, String word) {
+        if (!isActive() || !Config.isCloudInput() || !cloudEditorAllowed() || !mRime.isReady()) return;
+        CloudInputSnapshot current = mRime.cloudInputSnapshot();
+        if (current == null || !current.eligible || !current.key.equals(key)) { clearCloudInput(); return; }
+        mRime.rememberCloudCandidate(key, word);
+        clearCloudInput();
+        commitTextAndClearComposition(word);
+    }
+
+    private void displayAiCloudCandidates(List<String> words) {
+        if (!isActive() || mRootInputView == null) return;
+        CloudInputSnapshot owner=mAiCloudSnapshot;
+        mAiCloudWords=java.util.Collections.emptyList();
+        if(owner!=null&&!words.isEmpty()&&Config.isAiCloudInput()&&cloudEditorAllowed()
+                &&mRime.isReady()&&mAiCloudBackend.equals(AiCloudInput.backendKey())){
+            CloudInputSnapshot current=mRime.cloudInputSnapshot();
+            if(current!=null&&current.eligible&&current.key.equals(owner.key))
+                mAiCloudWords=CloudCandidateFilter.visible(words,current.local,8);
+        }
+        mRootInputView.setAiCloudCandidates(owner==null?"":owner.key,mAiCloudWords);
+    }
+    public void pickOnlineCandidate(boolean ai,String key,String word) {
+        if(ai)pickAiCloudCandidate(key,word);else pickCloudCandidate(key,word);
+    }
+    public void pickAiCloudCandidate(String key,String word) {
+        if(!isActive()||!Config.isAiCloudInput()||!cloudEditorAllowed()||!mRime.isReady()
+                ||!mAiCloudWords.contains(word)||!mAiCloudBackend.equals(AiCloudInput.backendKey()))return;
+        CloudInputSnapshot current=mRime.cloudInputSnapshot(true);
+        if(current==null||!current.eligible||!current.key.equals(key)){clearCloudInput();return;}
+        for(CloudInputSnapshot.Choice item:current.choices)if(item.text.equals(word)){
+            clearCloudInput(); mRime.selectAiCloudCandidate(key,item.index,word); return;
+        }
+        mRime.rememberCloudCandidate(key,word);
+        clearCloudInput();commitTextAndClearComposition(word);
     }
 
     public Rime getRime() {

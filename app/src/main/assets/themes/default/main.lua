@@ -3,11 +3,35 @@ author = "nirenr"
 version = "1.0"
 description = "中文兔输入法内置默认主题，提供键盘布局、预设按键及多套配色样式。"
 style = "light"
-keyboard = "qwerty26"
+local def_keyboard = "qwerty26"
+
+-- 按方案指定默认键盘；优先于 get_keyboard，仅对当前主题有效。
+-- 可按六种模式配置，例如 luna_pinyin = {["default"]="qwerty26", landscape="qwerty36"}。
+-- 空字符串表示自动匹配；未配置的模式沿继承链查找。
+keyboards = {
+    -- 仓颉 / 速成：显示字根，发送对应英文字母。
+    cangjie3 = "cangjie",
+    cangjie5 = "cangjie",
+    cangjie6 = "cangjie",
+    cangjie = "cangjie",
+    quick3 = "cangjie",
+    quick5 = "cangjie",
+    quick = "cangjie",
+    -- 数字编码的九宫拼音。
+    t9 = "t9",
+    t9_pinyin = "t9",
+    pinyin_9_key = "t9",
+    rime_ice_t9 = "t9",
+    rime_frost_t9 = "t9",
+    -- 大千式注音，以及官方 h/s/p/n/z 五笔画。
+    bopomofo = "bopomofo",
+    bopomofo_tw = "bopomofo",
+    stroke = "stroke",
+}
 
 function get_keyboard(id, alphabet)
     if id == "" then
-        return keyboard
+        return def_keyboard
     end
     if string.find(alphabet, "%d") then
         return "qwerty36"
@@ -15,7 +39,7 @@ function get_keyboard(id, alphabet)
     if string.find(alphabet, "/") then
         return "qwerty27"
     end
-    return keyboard
+    return def_keyboard
 end
 
 --自定义ai配置，未做流式输出兼容，需关闭流式输出
@@ -96,7 +120,7 @@ preset_keys = {
     redo = { label = "重做", send = "Control+Shift+z" }, -->=Android 6.0
     undo = { label = "撤销", send = "Control+z" }, -->=Android 6.0
     -- rime組合鍵
-    F4 = { label = "菜单", send = "Control+grave" },
+    F4 = { label = "菜单", send = "Menu" },
     BackToPreviousSyllable = { label = "删音节", send = "Control+BackSpace" },
     CommitRawInput = { label = "编码", send = "Control+Return" },
     CommitScriptText = { label = "编码", send = "Shift+Return" },
@@ -134,7 +158,13 @@ preset_keys = {
     Keyboard_settings = { label = "键盘", send = "SETTINGS", option = "keyboard" }, --添加select参数可以直接设置指定键盘
     Candidate_switch = { toggle = "_hide_candidate", send = "Mode_switch", states = { "有候选", "无候选" } },
     Comment_switch = { toggle = "_hide_comment", send = "Mode_switch", states = { "有注释", "无注释" } },
-    Hint_switch = { toggle = "_hide_key_hint", send = "Mode_switch", states = { "有助記", "無助記" } },
+    Hint_switch = { toggle = "_hide_key_hint", send = "Mode_switch", states = { "有助记", "无助记" } },
+    Vibration_switch = { toggle = "_disable_vibration", send = "Mode_switch", states = { "振动开", "振动关" } },
+    Sound_switch = { toggle = "_disable_sound", send = "Mode_switch", states = { "音效开", "音效关" } },
+    Cloud_switch = { toggle = "cloud_input", send = "Mode_switch", states = { "云输入关", "云输入开" } },
+    AI_cloud_switch = { toggle = "ai_cloud_input", send = "Mode_switch", states = { "AI云输入关", "AI云输入开" } },
+    Cloud_history_switch = { toggle = "cloud_history", send = "Mode_switch", states = { "云词历史关", "云词历史开" } },
+    Cloud_settings = { label = "云输入设置", send = "SETTINGS", option = "cloud" },
 
     --候选过滤
     Filter_h = { label = "一", command = "filter", option = "h" },
@@ -166,7 +196,7 @@ preset_keys = {
     Search = { label = "搜索", command = "search", option = "%1$s" }, --搜索短信、字典等
     Share = { label = "分享", command = "send", option = "%s" }, --分享指定文本= %s或者%1$s爲當前字符
     Deploy = { label = "部署", command = "deploy" },
-    Sync = { label = "同步", command = "broadcast", option = "com.osfans.trime.action.SYNC_USER_DATA" },
+    Sync = { label = "同步", command = "sync" },
     RepeatCommit = { label = "重复", command = "commit", option = "%1$s" }, --重复输入刚上屏的内容
     AddPhrase = { label = "添加", command = "add_phrase", option = "%1$s" }, --将输入的内容添加到短语
 

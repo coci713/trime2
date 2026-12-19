@@ -8,6 +8,7 @@ package com.osfans.trime;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.RectF;
+import android.graphics.Matrix;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Handler;
@@ -21,6 +22,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.animation.AccelerateInterpolator;
@@ -45,19 +47,26 @@ import com.osfans.trime.keyboard.ClipboardKeyboardView;
 import com.osfans.trime.keyboard.FloatKeyboard;
 import com.osfans.trime.keyboard.KeyView;
 import com.osfans.trime.keyboard.KeyboardView;
+import com.osfans.trime.keyboard.LiquidGlassFrameLayout;
+import com.osfans.trime.keyboard.KeyPreviewLayer;
+import com.osfans.trime.keyboard.MenuKeyboardView;
 import com.osfans.trime.keyboard.SymbolsKeyboardView;
 import com.osfans.trime.theme.Style;
 import com.osfans.trime.theme.ThemeManager;
 import com.osfans.trime.util.Function;
+import com.osfans.trime.ui.ImeNavigationBackground;
+import com.osfans.trime.ui.ImeBackgroundBlur;
+import com.osfans.trime.ui.RoundedLayout;
 
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 
-public class RootInputView extends FrameLayout {
+public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
 
     // 2. 成员变量 - UI 根布局与框架
-    private LinearLayout mRoot;
+    private RoundedLayout.Linear mRoot;
+    private KeyPreviewLayer mPreviewLayer;
     private LinearLayout mInputViewRoot;
     private FrameLayout mLeftLayout;
     private FrameLayout mRightLayout;
@@ -85,11 +94,18 @@ public class RootInputView extends FrameLayout {
     private ExpandedCandidateView mExpandedCandidateView;
     private SymbolsKeyboardView mSymbolsKeyboardView;
     private Composition mPreedit;
-    private TextView mCloud;
+    private RoundedLayout.Text mCloud;
     /** ★ 2026-11-22：录音中的波形指示（键盘顶部居中的一排胶囊）。 */
     private VoiceWaveView mVoiceWave;
-    private FrameLayout mCenterLayout;
+    private com.osfans.trime.cloud.CloudCandidateView mOnlineCandidates;
+    private final android.view.ViewTreeObserver.OnPreDrawListener mPositionOnline = () -> { positionOnlineCandidates(); return true; };
+    private RoundedLayout.Frame mCenterLayout;
+    private final RectF mResizeCenter = new RectF(), mResizeRoot = new RectF();
+    private final Matrix mResizeMatrix = new Matrix();
     private View mCustomView;
+    private MenuKeyboardView mMenuView;
+    private final TrimeService mService;
+    private volatile boolean mDisposed;
     private boolean mShowExtractedCandidatesView;
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private ClipboardKeyboardView mClipboardKeyboardView;
@@ -104,10 +120,16 @@ public class RootInputView extends FrameLayout {
     // ===== ★ 2026-12-01：实体键盘候选栏模式（移植自上游 1cd15d3，精简）=====
     // 实体键盘连接时只显示候选栏+工具栏，不弹虚拟键盘；候选控件从键盘容器搬到 mHardwareBar。
     private boolean mCandidatesOnly;
+    private boolean mSoftNavigationActive;
+    private int mOriginalNavigationBarColor;
+    private ImeNavigationBackground mNavigationBackground;
+    private ImeBackgroundBlur mBackgroundBlur;
     private FrameLayout mHardwareBar;
     private int mSoftCandidateVisibility = View.VISIBLE;
     private int mBottomInset;
     private boolean mCursorAnchorValid;
+    private boolean mRepositionAfterLayout;
+    private final int[] mScreenLocation = new int[2];
     private Runnable mRepositionPreedit;
     /** 候选栏跟随输入框时的额外间距（dp），正值表示候选栏离输入框更远。 */
     private int mHardwareBarOffsetY;
@@ -127,12 +149,48 @@ public class RootInputView extends FrameLayout {
 
     public RootInputView(@NonNull Context context) {
         super(context);
+        mService = context instanceof TrimeService ? (TrimeService) context : TrimeService.getInstance();
         initView(context);
         //setFitsSystemWindows(false);
     }
 
+    private boolean isActive() {
+        return !mDisposed && mService != null && TrimeService.getInstance() == mService;
+    }
+
+    /** 服务销毁不等同于 View 暂时离开窗口；这里只在服务真正销毁时调用。 */
+    public void dispose() {
+        if (mBackgroundBlur != null) { mBackgroundBlur.dispose(); mBackgroundBlur = null; }
+        if (mPreedit != null) mPreedit.disposeBackgroundBlur();
+        if (mCloud != null) mCloud.disposeBackgroundBlur();
+        if (mOnlineCandidates != null) mOnlineCandidates.disposeBackgroundBlur();
+        if (mPreviewLayer != null) {
+            mPreviewLayer.clear();
+            if (mPreviewLayer.getParent() instanceof ViewGroup)
+                ((ViewGroup) mPreviewLayer.getParent()).removeView(mPreviewLayer);
+            mPreviewLayer = null;
+        }
+        if(mMenuView!=null)mMenuView.dispose();
+        updateNavigationBar(false);
+        mDisposed = true;
+        mHandler.removeCallbacksAndMessages(null);
+    }
+
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        // Window metrics can still describe the previous rotation while this view is rebuilt.
+        // The host's measure is authoritative, including split-screen and side system insets.
+        if(MeasureSpec.getMode(widthMeasureSpec)!=MeasureSpec.UNSPECIFIED&&mCenterLayout!=null){
+            int available=Math.max(0,MeasureSpec.getSize(widthMeasureSpec)-getPaddingLeft()-getPaddingRight());
+            if(available>0){
+                mMaxWidth=available;
+                int width=mService.getWidth(available);
+                ViewGroup.LayoutParams lp=mCenterLayout.getLayoutParams();
+                if(lp.width!=width){lp.width=width;mCenterLayout.setLayoutParams(lp);}
+                // ★ 本地悬浮模式用 setX/setY + 缩放，位置边界由 initView 的 scale 感知逻辑负责。
+                if(!Config.isFloatMode()) mCenterLayout.setTranslationX(0);
+            }
+        }
         try {
             super.onMeasure(widthMeasureSpec, heightMeasureSpec);
         } catch (Exception e) {
@@ -143,11 +201,29 @@ public class RootInputView extends FrameLayout {
 
     @SuppressLint({"ClickableViewAccessibility", "AppCompatCustomView"})
     private void initView(@NonNull Context context) {
-        mMaxWidth = TrimeService.getInstance().getMaxWidth();
+        if (!isActive()) return;
+        if (mBackgroundBlur != null) { mBackgroundBlur.dispose(); mBackgroundBlur = null; }
+        if (mPreedit != null) mPreedit.disposeBackgroundBlur();
+        if (mCloud != null) mCloud.disposeBackgroundBlur();
+        if (mOnlineCandidates != null) mOnlineCandidates.disposeBackgroundBlur();
+        if (mPreviewLayer != null) {
+            mPreviewLayer.clear();
+            if (mPreviewLayer.getParent() instanceof ViewGroup)
+                ((ViewGroup) mPreviewLayer.getParent()).removeView(mPreviewLayer);
+        }
+        setSelected(false);
+        if(mMenuView!=null)mMenuView.dispose();
+        mMenuView=null;
+        boolean candidatesOnly = mCandidatesOnly;
+        mCandidatesOnly = false;
+        mHardwareBar = null;
+        mMaxWidth = mService.getMaxWidth();
         boolean floatMode = Config.isFloatMode();
         setClipChildren(false);
         setClipToPadding(false);
-        mHasComposition = ThemeManager.getStyle().hasKey("composition");
+        // Style.hasKey checks only this table's raw fields. Composition can be
+        // inherited from the theme main.lua, so inspect the resolved value.
+        mHasComposition = ThemeManager.getStyle().get("composition").istable();
         mCompositionMinLength = ThemeManager.getStyle().getStyle("composition").getInt("min_length");
 
         mShowExtractedCandidatesView = false;
@@ -167,7 +243,7 @@ public class RootInputView extends FrameLayout {
         //   按键区（y > candidateHeight）一律不拦截 ⇒ 滑动上符/打字不受影响。
         //   ⚠️ 收起键自己的 onTouch 在 floatMode 下已让路（onTouch 开头 return false），
         //     拖动统一由这里接管，避免两套拖动逻辑打架。
-        mRoot = floatMode ? new LinearLayout(context) {
+        mRoot = floatMode ? new RoundedLayout.Linear(context) {
             private float mDownX, mDownY, mLastX, mLastY, mStartTX, mStartTY;
             private boolean mDragging = false;
             private final int mSlop = ViewConfiguration.get(context).getScaledTouchSlop();
@@ -226,7 +302,8 @@ public class RootInputView extends FrameLayout {
                 }
                 return super.onTouchEvent(ev);
             }
-        } : new LinearLayout(context);
+        } : new RoundedLayout.Linear(context);
+        mRoot.roundedClip().configure(ThemeManager.getStyle());
 
         mRoot.setClipChildren(false);
         mRoot.setClipToPadding(false);
@@ -267,14 +344,16 @@ public class RootInputView extends FrameLayout {
                         case MotionEvent.ACTION_DOWN:
                             mLastX = event.getRawX();
                             mLastW = mCenterLayout.getWidth();
+                            mWidth = mLastW;
                             break;
                         case MotionEvent.ACTION_MOVE:
                             if (isSelected()) {
                                 float x = event.getRawX();
-                                mWidth = (mLastW - (x - mLastX));
+                                mWidth = clampKeyboardWidth(mLastW - (x - mLastX), mMaxWidth);
                                 mCenterLayout.setScaleX(mWidth / mLastW);
                                 mCenterLayout.setTranslationX(-(mWidth - mLastW) / 2);
                                 mLeftButton.setTranslationX(-(mWidth - mLastW));
+                                updateResizeClipping(0);
                             }
                             break;
                         case MotionEvent.ACTION_UP:
@@ -321,14 +400,16 @@ public class RootInputView extends FrameLayout {
                         case MotionEvent.ACTION_DOWN:
                             mLastX = event.getRawX();
                             mLastW = mCenterLayout.getWidth();
+                            mWidth = mLastW;
                             break;
                         case MotionEvent.ACTION_MOVE:
                             if (isSelected()) {
                                 float x = event.getRawX();
-                                mWidth = (mLastW + (x - mLastX));
+                                mWidth = clampKeyboardWidth(mLastW + (x - mLastX), mMaxWidth);
                                 mCenterLayout.setScaleX(mWidth / mLastW);
                                 mCenterLayout.setTranslationX((mWidth - mLastW) / 2);
                                 mRightButton.setTranslationX((mWidth - mLastW));
+                                updateResizeClipping(0);
                             }
                             break;
                         case MotionEvent.ACTION_UP:
@@ -346,7 +427,8 @@ public class RootInputView extends FrameLayout {
         }
 
 
-        mCenterLayout = new FrameLayout(context);
+        mCenterLayout = new RoundedLayout.Frame(context);
+        if (Config.isSmallMode()) mCenterLayout.roundedClip().configure(ThemeManager.getStyle());
         mCenterLayout.setClipChildren(false);
         mCenterLayout.setClipToPadding(false);
         if (Config.isSmallMode())
@@ -361,7 +443,8 @@ public class RootInputView extends FrameLayout {
         mInputViewRoot.setOrientation(LinearLayout.VERTICAL);
         mCenterLayout.addView(mInputViewRoot, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         mCandidateView = new CandidateView(context);
-        mInputView = new InputView(context);
+        Boolean normalAsciiMode = mInputView == null ? null : mInputView.getNormalAsciiMode();
+        mInputView = new InputView(context, mService.getInitialKeyboard(), normalAsciiMode);
         // ★★ 2026-10-10 本地定制：每次主题切换重建 InputView 后，自动预建符号面板，
         //   保证首次打开「更多/☻」时直接走 cache-hit，不闪卡顿。
         //   ★★ 2026-10-25：改成 **post 到主线程空闲** 再建。实测符号面板的首次
@@ -395,6 +478,13 @@ public class RootInputView extends FrameLayout {
         }
         Style color = ThemeManager.getStyle();
         mRoot.setBackground(color.getBackground(0xffdddddd));
+        if (color.getBoolean("shared_background", false)) {
+            // 整个内容区只有一个 Drawable，GIF 也只播放一份。
+            mCenterLayout.setBackground(color.get("shared_background_image").optjstring("").isEmpty()
+                    ? color.getBackground(0xffdddddd)
+                    : color.getDrawable("shared_background_image", 0xffdddddd));
+            LiquidGlassFrameLayout.configureSharedBackdrop(mCenterLayout, color.getStyle("keyboard"));
+        }
 
         mPreedit = new Composition(context) {
             private int candSpacing = 0;
@@ -481,23 +571,41 @@ public class RootInputView extends FrameLayout {
             }
         };
         winPos = mPreedit.getWindowsPosition();
-        Style preeditColor = ThemeManager.getStyle().getStyle("preedit");
+        Style preeditColor = ThemeManager.getStyle().getStyle("composition", ThemeManager.getStyle().getStyle("preedit"));
         mPreedit.setTextColor(preeditColor.getTextColor(0xffaaaaaa));
         mPreedit.setBackground(preeditColor.getBackground(0xff888888));
+        mPreedit.roundedClip().configure(preeditColor);
         mPreedit.setTextSize(TypedValue.COMPLEX_UNIT_DIP, preeditColor.getTextSize(18));
         int pd = ThemeManager.dp2px(4);
         mPreedit.setPadding(pd, pd, pd, pd);
         mPreedit.setVisibility(View.INVISIBLE);
         //mPreedit.setText(" ");
 
-        mCloud = new TextView(context);
+        mCloud = new RoundedLayout.Text(context);
         mCloud.setTextColor(preeditColor.getTextColor(0xffaaaaaa));
         mCloud.setBackground(preeditColor.getBackground(0xff888888));
+        mCloud.roundedClip().configure(preeditColor);
         mCloud.setTextSize(TypedValue.COMPLEX_UNIT_DIP, preeditColor.getTextSize(18));
         mCloud.setPadding(pd, pd, pd, pd);
         mCloud.setVisibility(View.INVISIBLE);
         mCloud.setText(" ");
+        mPreviewLayer = new KeyPreviewLayer(context);
         addView(mRoot, new FrameLayout.LayoutParams(floatMode ? ViewGroup.LayoutParams.WRAP_CONTENT : ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getHeight(), Gravity.BOTTOM));
+        Window serviceWindow = mService.getWindow() == null ? null : mService.getWindow().getWindow();
+        mBackgroundBlur = new ImeBackgroundBlur(serviceWindow, mRoot, color);
+        mPreedit.configureBackgroundBlur(serviceWindow, preeditColor);
+        mCloud.configureBackgroundBlur(serviceWindow, preeditColor);
+        mOnlineCandidates = new com.osfans.trime.cloud.CloudCandidateView(context, preeditColor,
+                serviceWindow, mService::pickOnlineCandidate);
+        View decor = serviceWindow == null ? null : serviceWindow.getDecorView();
+        if (decor instanceof ViewGroup) {
+            ViewGroup host = (ViewGroup) decor;
+            if (mPreviewLayer.getParent() instanceof ViewGroup)
+                ((ViewGroup) mPreviewLayer.getParent()).removeView(mPreviewLayer);
+            host.addView(mPreviewLayer, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        } else addView(mPreviewLayer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         addView(mPreedit, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
         addView(mCloud, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.RIGHT));
         // ★★ 2026-11-22（用户第二次纠正）：波形要**占据 toolbar 那一行** ——
@@ -527,6 +635,7 @@ public class RootInputView extends FrameLayout {
         } catch (Throwable t) {
             com.osfans.trime.util.SpeechLog.i("wave create FAILED: " + t);
         }
+        addView(mOnlineCandidates, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
         showToolbarView(true);
 
         mRoot.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
@@ -675,11 +784,12 @@ public class RootInputView extends FrameLayout {
                                 mCandidateView.setTranslationY((mLastH - mHeight));
                                 if (Config.isSmallMode()) {
                                     float x = event.getRawX();
-                                    mWidth = (mLastW + (x - mLastX));
+                                    mWidth = clampKeyboardWidth(mLastW + (x - mLastX), mMaxWidth);
                                     mCenterLayout.setScaleX(mWidth / mLastW);
                                     mCenterLayout.setTranslationX((mWidth - mLastW) / 2);
                                     mRightButton.setTranslationX((mWidth - mLastW));
                                 }
+                                updateResizeClipping(mLastH - mHeight);
                             }
                             break;
                         case MotionEvent.ACTION_UP:
@@ -698,17 +808,75 @@ public class RootInputView extends FrameLayout {
                 }
             });
         }
-        if (Rime.getRimeOption("_hide_candidate"))
+        if (ThemeManager.isCandidateHidden())
             mCandidateView.setVisibility(GONE);
         else
             mCandidateView.setVisibility(VISIBLE);
-        Config.set_hide_comment(Rime.getRimeOption("_hide_comment"));
-        Config.set_hide_key_hint(Rime.getRimeOption("_hide_key_hint"));
-
+        refreshRuntimeOptions();
+        if (candidatesOnly) setCandidatesOnly(true);
+        mRepositionAfterLayout = true;
+        requestLayout();
     }
 
     public View getRoot() {
         return mCandidatesOnly ? mHardwareBar : mRoot;
+    }
+
+    private static float clampKeyboardWidth(float width, int available) {
+        if (available <= 0) return Math.max(1, width);
+        float minimum = Math.max(1, available * 0.2f);
+        return Math.max(minimum, Math.min(available, width));
+    }
+
+    private void updateResizeClipping(float contentTop) {
+        float clipTop = Math.min(0, contentTop);
+        // Height previews keep the keyboard's bottom anchored while moving its top.
+        mResizeCenter.set(0, clipTop, mCenterLayout.getWidth(), mCenterLayout.getHeight());
+        mCenterLayout.roundedClip().setPreviewBounds(mResizeCenter);
+        mResizeMatrix.set(mCenterLayout.getMatrix());
+        mResizeMatrix.postTranslate(mCenterLayout.getLeft(), mCenterLayout.getTop());
+        mResizeMatrix.mapRect(mResizeCenter);
+        mResizeRoot.set(0, 0, mRoot.getWidth(), mRoot.getHeight());
+        mResizeRoot.union(mResizeCenter);
+        mRoot.roundedClip().setPreviewBounds(mResizeRoot);
+    }
+
+    @Override public KeyPreviewLayer keyPreviewLayer() { return mPreviewLayer; }
+
+    private void clampFloatPosition() {
+        if (mRoot == null || mCenterLayout == null) return;
+        int availableWidth = mMaxWidth > 0 ? mMaxWidth : mService.getMaxWidth();
+        int keyboardWidth = Math.min(mCenterLayout.getWidth(), availableWidth);
+        float x = Math.max(0, Math.min(mRoot.getTranslationX(), Math.max(0, availableWidth - keyboardWidth)));
+        if (Float.compare(mRoot.getTranslationX(), x) != 0) mRoot.setTranslationX(x);
+
+        int availableHeight = getHeight();
+        int keyboardHeight = mRoot.getHeight();
+        if (availableHeight <= 0 || keyboardHeight <= 0) return;
+        float minY = Math.min(0, keyboardHeight - availableHeight);
+        float y = Math.max(minY, Math.min(0, mRoot.getTranslationY()));
+        if (Float.compare(mRoot.getTranslationY(), y) != 0) mRoot.setTranslationY(y);
+    }
+
+    /** 仅虚拟键盘可见时使用主题导航栏色；进入候选模式时还原此前的颜色。 */
+    void updateNavigationBar(boolean softKeyboard) {
+        if (mBackgroundBlur != null) mBackgroundBlur.setActive(softKeyboard && !mCandidatesOnly);
+        Window win = mService == null || mService.getWindow() == null
+                ? null : mService.getWindow().getWindow();
+        if (win == null) return;
+        if (softKeyboard && !mCandidatesOnly) {
+            if (!mSoftNavigationActive) mOriginalNavigationBarColor = win.getNavigationBarColor();
+            mSoftNavigationActive = true;
+            int color = ThemeManager.getStyle().getBackgroundColor(0);
+            if (win.getNavigationBarColor() != color) win.setNavigationBarColor(color);
+            if(mNavigationBackground==null)mNavigationBackground=new ImeNavigationBackground(win);
+            mNavigationBackground.show(color);
+        } else if (mSoftNavigationActive) {
+            mSoftNavigationActive = false;
+            if(mNavigationBackground!=null)mNavigationBackground.hide();
+            if (win.getNavigationBarColor() != mOriginalNavigationBarColor)
+                win.setNavigationBarColor(mOriginalNavigationBarColor);
+        }
     }
 
     /** ★ 2026-12-02：软键盘容器（透明背景处理用）。 */
@@ -720,7 +888,10 @@ public class RootInputView extends FrameLayout {
 
     /** 仅移动现有候选控件，不复制 Adapter，也不修改主题的虚拟键盘尺寸。 */
     public void setCandidatesOnly(boolean candidatesOnly) {
-        if (mCandidatesOnly == candidatesOnly) return;
+        if (!isActive() || mCandidatesOnly == candidatesOnly) return;
+        if (mPreviewLayer != null) mPreviewLayer.clear();
+        hideMenu();
+        // 先关闭展开面板，确保候选数据和父容器一致。
         if (mShowExtractedCandidatesView) showExtractedCandidatesView(false);
         if (candidatesOnly) {
             showCustomView(null);
@@ -757,18 +928,6 @@ public class RootInputView extends FrameLayout {
 
     public boolean isCandidatesOnly() {
         return mCandidatesOnly;
-    }
-
-    /** 上游在候选模式会还原导航栏颜色；本地不做导航栏染色，这里保留空实现以兼容调用。 */
-    void updateNavigationBar(boolean softKeyboard) {
-        // no-op：本地未改导航条颜色，无需还原。
-    }
-
-    @Override
-    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
-        super.onLayout(changed, left, top, right, bottom);
-        // ★ 2026-12-01 实体键盘：候选栏跟随输入框，preedit / 云候选在候选栏上方。
-        if (mCandidatesOnly && mHardwareBar != null) positionHardwareBar();
     }
 
     /**
@@ -879,6 +1038,98 @@ public class RootInputView extends FrameLayout {
         return super.onApplyWindowInsets(insets);
     }
 
+    @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        super.onLayout(changed, left, top, right, bottom);
+        // ★ 2026-12-01 实体键盘：候选栏跟随输入框，preedit / 云候选在候选栏上方。
+        if (mCandidatesOnly && mHardwareBar != null) positionHardwareBar();
+        if (mCandidatesOnly || mRepositionAfterLayout) {
+            if (mRepositionPreedit != null) mRepositionPreedit.run();
+            if (mCandidatesOnly) positionHardwareCloud();
+            else if (mCloud != null && mCloud.getVisibility() == VISIBLE) mCloudRunnable.run();
+            mRepositionAfterLayout = false;
+        }
+    }
+
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        getViewTreeObserver().addOnPreDrawListener(mPositionOnline);
+    }
+    @Override protected void onDetachedFromWindow() {
+        if (getViewTreeObserver().isAlive()) getViewTreeObserver().removeOnPreDrawListener(mPositionOnline);
+        super.onDetachedFromWindow();
+    }
+    private final RectF mOnlineBounds = new RectF();
+    private final Matrix mOnlineMatrix = new Matrix();
+    private final Matrix mOnlineAnchorMatrix = new Matrix();
+    private void positionOnlineCandidates() {
+        if (!isActive() || mOnlineCandidates == null || mOnlineCandidates.getVisibility() != VISIBLE) return;
+        if (isMenuVisible()) { mOnlineCandidates.showResults(false); return; }
+        View anchor = mCandidatesOnly ? mHardwareBar : mCenterLayout;
+        if (anchor == null) return;
+        com.osfans.trime.ui.ViewCoordinates.toGlobal(this, mOnlineMatrix);
+        if (!mOnlineMatrix.invert(mOnlineMatrix)) return;
+        com.osfans.trime.ui.ViewCoordinates.toGlobal(anchor, mOnlineAnchorMatrix);
+        mOnlineAnchorMatrix.postConcat(mOnlineMatrix);
+        mOnlineBounds.set(0, 0, anchor.getWidth(), anchor.getHeight()); mOnlineAnchorMatrix.mapRect(mOnlineBounds);
+        int maxWidth = Math.max(1, Math.round(mOnlineBounds.width()));
+        if (mOnlineCandidates.getMaxWidth() != maxWidth) mOnlineCandidates.setMaxWidth(maxWidth);
+        float top = mOnlineBounds.top;
+        if (mPreedit.getVisibility() == VISIBLE) top = Math.min(top, mPreedit.getY());
+        if (mCloud.getVisibility() == VISIBLE) top = Math.min(top, mCloud.getY());
+        mOnlineCandidates.setX(Math.max(0, Math.min(getWidth() - mOnlineCandidates.getWidth(), mOnlineBounds.left)));
+        mOnlineCandidates.setY(Math.max(0, top - mOnlineCandidates.getHeight() - ThemeManager.dp2px(2)));
+    }
+    public View getOnlineCandidates() { return mOnlineCandidates; }
+    public void setCloudCandidates(String key, java.util.List<String> words) {
+        if (!isActive() || mOnlineCandidates == null) return;
+        mOnlineCandidates.setCandidates(key, words);
+        mOnlineCandidates.showResults(!isMenuVisible());
+    }
+    public void setAiCloudCandidates(String key, java.util.List<String> words) {
+        if (!isActive() || mOnlineCandidates == null) return;
+        mOnlineCandidates.setAiCandidates(key, words);
+        mOnlineCandidates.showResults(!isMenuVisible());
+    }
+
+    private void positionHardwarePreedit() {
+        if (mHardwareBar == null || mPreedit == null || getWidth() == 0) return;
+        int maxX = Math.max(0, getWidth() - mPreedit.getWidth());
+        int maxY = Math.max(0, mHardwareBar.getTop() - mPreedit.getHeight());
+        float x = 0, y = maxY;
+        // 光标坐标由应用以屏幕坐标提供，转换为当前 IME 根布局坐标。
+        if (!isWinFixed() && mCursorAnchorValid) {
+            getLocationOnScreen(mScreenLocation);
+            x = (winPos == WindowsPositionType.RIGHT || winPos == WindowsPositionType.RIGHT_UP
+                    ? mPopupRectF.right : mPopupRectF.left) - mScreenLocation[0];
+            float above = mPopupRectF.top - mScreenLocation[1] - mPreedit.getHeight();
+            float below = mPopupRectF.bottom - mScreenLocation[1];
+            y = winPos == WindowsPositionType.LEFT_UP || winPos == WindowsPositionType.RIGHT_UP
+                    || below > maxY ? above : below;
+        } else {
+            switch (winPos) {
+                case TOP_RIGHT: x = maxX; y = 0; break;
+                case TOP_LEFT: y = 0; break;
+                case BOTTOM_RIGHT: x = maxX; break;
+                case DRAG: x = winX; y = winY; break;
+                default: break; // 光标位置不可用时，回退到候选栏上方。
+            }
+        }
+        mPreedit.setTranslationX(Math.max(0, Math.min(maxX, x)));
+        mPreedit.setTranslationY(Math.max(0, Math.min(maxY, y)));
+    }
+
+    private void positionHardwareCloud() {
+        if (mHardwareBar == null || mCloud == null || mCloud.getVisibility() != VISIBLE) return;
+        mCloud.setTranslationX(0);
+        mCloud.setTranslationY(Math.max(0, mHardwareBar.getTop() - mCloud.getHeight()));
+    }
+
+    public void resetCursorAnchor() {
+        mCursorAnchorValid = false;
+        mPopupRectF.setEmpty();
+    }
+
     /** 切换编辑目标或隐藏窗口时，清理旧的候选显示任务。 */
     public void clearHardwarePreedit() {
         if (!mCandidatesOnly) return;
@@ -888,6 +1139,8 @@ public class RootInputView extends FrameLayout {
         mHandler.removeCallbacks(mCloudRunnable);
         mLastComposingText = "";
         mLastCloudText = "";
+        if (mOnlineCandidates != null) mOnlineCandidates.setCandidates("", java.util.Collections.emptyList());
+        if (mOnlineCandidates != null) mOnlineCandidates.setAiCandidates("", java.util.Collections.emptyList());
         mStartIdx = 0;
         mPreedit.setVisibility(INVISIBLE);
         mCloud.setVisibility(INVISIBLE);
@@ -918,8 +1171,11 @@ public class RootInputView extends FrameLayout {
     public void setTheme(String theme) {
         // 换主题 ⇒ 符号面板的样式（key_maps / symbol 段）可能完全不同，只能重建
         mSymbolsKeyboardView = null;
+        if (!isActive()) return;
+        boolean menu=isMenuVisible();
         removeAllViews();
         initView(getContext());
+        if(menu)showMenu(false);
     }
 
     public void setStyle(String theme) {
@@ -928,9 +1184,42 @@ public class RootInputView extends FrameLayout {
         //   prewarmSymbolsView() 按新样式重新预热一份。
         //   （键盘区不重建：InputView 的视图缓存是静态的，重建时会命中缓存原地换肤。）
         mSymbolsKeyboardView = null;
+        if (!isActive()) return;
+        boolean menu=isMenuVisible();
         removeAllViews();
         initView(getContext());
+        if(menu)showMenu(false);
     }
+
+    public boolean isMenuVisible(){return mMenuView!=null&&mMenuView.getParent()!=null&&mMenuView.getVisibility()==VISIBLE;}
+
+    public void showMenu(boolean schemes){
+        if(!isActive())return;
+        if(isMenuVisible()){if(schemes)mMenuView.showSchemes();else mMenuView.back();return;}
+        showExtractedCandidatesView(false);showSymbolsView(false);showClipboardView(false);showCustomView(null);
+        mMenuView=new MenuKeyboardView(getContext(),mService,this::hideMenu);
+        if(mCandidatesOnly){
+            mHardwareBar.addView(mMenuView,new FrameLayout.LayoutParams(-1,ThemeManager.getContentHeight()));
+            mCandidateView.setVisibility(GONE);
+        }else showCustomView(mMenuView);
+        mPreedit.setVisibility(INVISIBLE);mCloud.setVisibility(INVISIBLE);
+        if (mOnlineCandidates != null) mOnlineCandidates.showResults(false);
+        if(schemes)mMenuView.showSchemes();
+    }
+
+    public boolean menuBack(){if(!isMenuVisible())return false;mMenuView.back();return true;}
+
+    public void hideMenu(){
+        if(mMenuView==null)return;
+        MenuKeyboardView view=mMenuView;mMenuView=null;view.dispose();
+        if(view.getParent() instanceof ViewGroup)((ViewGroup)view.getParent()).removeView(view);
+        if(mCustomView==view){mCustomView=null;mInputViewRoot.setVisibility(VISIBLE);}
+        if(mCandidatesOnly&&mCandidateView!=null)mCandidateView.setVisibility(VISIBLE);
+        if(mPreedit!=null){mHandler.post(mComposingRunnable);mHandler.post(mCloudRunnable);}
+        if (mOnlineCandidates != null) mOnlineCandidates.showResults(true);
+    }
+
+    public void refreshMenu(){if(isMenuVisible())mMenuView.requestRefresh();}
 
     public void showCustomView(View keyboardView) {
         // ★ 2026-12-01 实体键盘候选模式：不挂自定义面板到隐藏的键盘容器。
@@ -1006,6 +1295,8 @@ public class RootInputView extends FrameLayout {
     }
 
     public void showCustomView(View keyboardView, boolean keepToolbar, boolean animateClose) {
+        if (mPreviewLayer != null) mPreviewLayer.clear();
+        if(keyboardView!=mMenuView)hideMenu();
         // ★ 2026-12-06：捕获「即将关闭的 toolbar 面板」。它挂在 mCenterLayout 下层，必须**等键盘
         //   弹出动画结束后**再移除，否则关闭瞬间面板先闪没、键盘后冒出，没有过渡。
         final View closingPanel = (keyboardView == null && animateClose && mPanelInCenter && mCustomView != null)
@@ -1024,6 +1315,7 @@ public class RootInputView extends FrameLayout {
         // 先摘下来，否则 addView 会抛「already has a parent」。
         if (keyboardView != null && keyboardView.getParent() instanceof ViewGroup) {
             ((ViewGroup) keyboardView.getParent()).removeView(keyboardView);
+        }
         }
         mCustomView = keyboardView;
         if (keyboardView == null) {
@@ -1331,6 +1623,8 @@ public class RootInputView extends FrameLayout {
         public void run() {
             String s = mLastComposingText;
 
+            if(isMenuVisible()){mPreedit.setVisibility(INVISIBLE);return;}
+
             if (TextUtils.isEmpty(s)) {
                 mPreedit.setVisibility(View.INVISIBLE);
             } else {
@@ -1376,6 +1670,7 @@ public class RootInputView extends FrameLayout {
         public void run() {
             // 这里的 s 直接取最新的 mLastCloudText
             String s = mLastCloudText;
+            if(isMenuVisible()){mCloud.setVisibility(INVISIBLE);return;}
             mCloud.setText(s);
 
             if (TextUtils.isEmpty(s)) {
@@ -1414,7 +1709,11 @@ public class RootInputView extends FrameLayout {
     private String mPendingKeyboardId = null;
 
     public void setKeyboard(String id) {
+        if (!isActive() || id == null) return;
         mHandler.post(() -> {
+            if (!isActive()) return;
+            if("menu".equals(id)){showMenu(false);return;}
+            hideMenu();
             // ★★ 2026-11-07 修复「编辑盘按方向键就退出 + 底部残留两块色块 + 之后所有面板都变编辑盘」：
             //   ① 为什么按 ↑ 会退出：微信里移动光标会重连输入会话 ⇒ onStartInput ⇒ setKeyboard，
             //      而 setKeyboard 的 default 分支会 showSymbolsView(false) → showCustomView(null)，
@@ -1469,12 +1768,16 @@ public class RootInputView extends FrameLayout {
     }
 
     public void invalidateAllKeys() {
-        Config.set_hide_comment(Rime.getRimeOption("_hide_comment"));
-        Config.set_hide_key_hint(Rime.getRimeOption("_hide_key_hint"));
+        if (!isActive()) return;
+        refreshMenu();
+        refreshRuntimeOptions();
         if (mInputView != null) mInputView.invalidateAllKeys();
         if (mCandidateView != null) {
-            boolean _hide_candidate = Rime.getRimeOption("_hide_candidate");
-            if ((_hide_candidate?GONE:VISIBLE) != (mCandidateView.getVisibility())) {
+            boolean _hide_candidate = ThemeManager.isCandidateHidden();
+            int visibility = _hide_candidate ? GONE : VISIBLE;
+            int previous = mCandidatesOnly ? mSoftCandidateVisibility : mCandidateView.getVisibility();
+            // 实体键盘模式下只记录软键盘的可见性，不能隐藏独立工具栏或候选栏。
+            if (visibility != previous) {
                 ViewGroup.LayoutParams lp = mRoot.getLayoutParams();
                 if (_hide_candidate) {
                     mCandidateView.setVisibility(GONE);
@@ -1488,6 +1791,18 @@ public class RootInputView extends FrameLayout {
             mCandidateView.invalidateAllKeys();
             mRoot.requestApplyInsets();
         }
+        if (mExpandedCandidateView != null) mExpandedCandidateView.invalidateAllKeys();
+        if (mPreedit != null) {
+            mHandler.removeCallbacks(mComposingRunnable);
+            mHandler.post(mComposingRunnable);
+        }
+    }
+
+    private void refreshRuntimeOptions() {
+        Config.set_hide_comment(Rime.getRimeOption("_hide_comment"));
+        Config.set_hide_key_hint(Rime.getRimeOption("_hide_key_hint"));
+        Config.setFeedbackDisabled(Rime.getRimeOption("_disable_vibration"),
+                Rime.getRimeOption("_disable_sound"));
     }
 
     public static int getNavigationBarHeight(View view) {
@@ -1651,7 +1966,7 @@ public class RootInputView extends FrameLayout {
                 Function.saveString(getContext(), "select_schema_id", id);
                 String soft_cursor_key = "soft_cursor";
                 Rime.setRimeOption(soft_cursor_key, true); //軟光標
-                setTheme(Config.getTheme());
+                mService.reloadTheme();
                 //mInputView.setKeyboard(id);
                 //mCandidateView.setSchema(id);
             }
@@ -1702,6 +2017,7 @@ public class RootInputView extends FrameLayout {
             @Override
             public void run() {
                 mPreedit.setText(c);
+                if(isMenuVisible())mPreedit.setVisibility(INVISIBLE);
             }
         });
     }

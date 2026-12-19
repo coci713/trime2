@@ -2,6 +2,7 @@ package com.osfans.trime.editor;
 
 import org.luaj.LuaValue;
 import org.luaj.LuaTable;
+import com.osfans.trime.keyboard.MenuStyle;
 import java.util.*;
 
 /** Schema for optional runtime style properties, plus arbitrary existing Lua fields. */
@@ -16,15 +17,16 @@ final class PaletteProperties {
     private static final java.util.regex.Pattern GLOBAL_NAME=java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
     private static final java.util.regex.Pattern PATH_PART=java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_]*|[1-9][0-9]*");
     static boolean validPathPart(String name){return PATH_PART.matcher(name).matches();}
+    static boolean isCornerRadii(String path){return path.equals("corner_radii")||path.endsWith(".corner_radii");}
     private static final Set<String> IGNORED_GLOBALS=new HashSet<>(Arrays.asList("_G","_VERSION","math","string","table","coroutine","bit32","package","io","os","debug","luajava"));
     private void add(String p, String names, LuaValue v) { for(String n:names.split(" ")) fields.put(p.isEmpty()?n:p+"."+n,v); }
     private void num(String p,String names,double v){add(p,names,LuaValue.valueOf(v));}
     private void str(String p,String names,String v){add(p,names,LuaValue.valueOf(v));}
     private void bool(String p,String names,boolean v){add(p,names,LuaValue.valueOf(v));}
-    private void box(String p){num(p,"background",0xffffffffL);num(p,"corner_radius stroke_width elevation",0);num(p,"stroke_color shadow_color",0);num(p,"width height",48);}
+    private void box(String p){num(p,"background",0xffffffffL);num(p,"corner_radius stroke_width elevation",0);fields.put(p+".corner_radii",LuaValue.NIL);num(p,"stroke_color shadow_color",0);num(p,"width height",48);}
     private void edges(String p){num(p,"left top right bottom",0);}
     private void basic(String p){box(p);num(p,"text_color",0xff000000L);num(p,"text_size",18);str(p,"font","");str(p,"gravity","center");num(p,"offset_x offset_y translation_x translation_y translation_z",0);num(p,"scale_x scale_y",1);bool(p,"show",true);edges(p+".padding");edges(p+".margins");}
-    private void background(String p){num(p,"background",0xffffffffL);num(p,"corner_radius stroke_width",0);num(p,"stroke_color",0);}
+    private void background(String p){num(p,"background",0xffffffffL);num(p,"corner_radius stroke_width",0);fields.put(p+".corner_radii",LuaValue.NIL);num(p,"stroke_color",0);}
     private void shadow(String p){num(p,"elevation shadow_color",0);}
     private void textStyle(String p,int fontSize){num(p,"text_color",0xff000000L);num(p,"text_size",fontSize);str(p,"font","");}
     private void feedback(String p){bool(p,"sound_enabled vibration_enabled",false);str(p,"sound_effect","");num(p,"vibration_effect.1.1",30);num(p,"vibration_effect.2.1",128);}
@@ -45,14 +47,18 @@ final class PaletteProperties {
     private void key(String p){
         bool(p,"liquid_glass glass_highlight_only",false);glassMaterial(p,false);
         background(p);shadow(p);textStyle(p,18);str(p,"gravity","center");num(p,"offset_x offset_y",0);edges(p+".padding");edges(p+".margins");feedback(p);
+        num(p,"press_animation_duration release_animation_duration",50);
         num(p,"long_click_time",1000);num(p,"repeat_click_time",200);feedback(p+".long_click");
         String pressed=p+".pressed";background(pressed);num(pressed,"text_color",0xff000000L);num(pressed,"shadow_color",0);transforms(pressed);
-        String preview=p+".preview";background(preview);shadow(preview);num(preview,"text_color",0xff000000L);num(preview,"text_size",18);num(preview,"width height",48);num(preview,"scale_x scale_y",1);bool(preview,"glass_preview",false);glassMaterial(preview,true);
+        String preview=p+".preview";background(preview);shadow(preview);num(preview,"text_color",0xff000000L);num(preview,"text_size",18);num(preview,"width height",48);num(preview,"scale_x scale_y",1);bool(preview,"glass_preview",false);glassMaterial(preview,true);num(preview,"animation_duration",100);
         String mask=pressed+".mask";background(mask);num(mask,"width height",48);bool(mask,"show",true);transforms(mask);
+        num(mask,"press_animation_duration",100);num(mask,"release_animation_duration",150);
         hint(p+".hint",false);hint(p+".long_click",false);for(String d:new String[]{"up","down","left","right"})hint(p+".hint."+d,true);
     }
     private PaletteProperties(List<LuaValue> defaults){
         str("","name author version description","");num("","background",0xffddddddL);num("","height",288);bool("","shared_background",false);str("","shared_background_image","");
+        num("","corner_radius",0);fields.put("corner_radii",LuaValue.NIL);
+        bool("","background_blur",false);num("","background_blur_radius",24);num("","background_blur_fallback_color",0xffddddddL);
         box("keyboard");num("keyboard","height",240);str("keyboard","font","");
         for(String p:new String[]{"key","space","enter","enter2","functional","popup.key","symbol.key","symbol.text","candidate.key","candidate.expanded.key","clipboard.key","clipboard.item","clipboard.phrase","symbol.tool_bar.key","clipboard.tool_bar.key","candidate.expanded.tool_bar.key","candidate.expanded.filter_bar.key","toolbar.key","toolbar.hide"})key(p);
         num("popup.key","width",10);num("popup.key","height",15);
@@ -65,25 +71,46 @@ final class PaletteProperties {
         for(String p:new String[]{"candidate","toolbar"}){bool(p,"liquid_glass",false);bool(p,"glass_panel_effect",true);glassMaterial(p,false);glassPerformance(p);}
         for(String p:new String[]{"symbol","clipboard","candidate.expanded"}){bool(p,"glass_panel_styles",false);glassPerformance(p);}
         textStyle("candidate.expanded",22);textStyle("candidate.expanded.comment",12);background("candidate.expanded.pressed");num("candidate.expanded.pressed","text_color",0xff000000L);bool("candidate.expanded","liquid_glass glass_items",false);bool("candidate.expanded","glass_highlight_only",true);num("candidate.expanded.glass_item","corner_radius",12);glassMaterial("candidate.expanded.glass_item",false);
+        for(String p:new String[]{"candidate.glass_item","candidate.expanded.glass_item"}){num(p,"press_animation_duration",120);num(p,"release_animation_duration",340);}
         bool("candidate","glass_items glass_highlight_only",true);num("candidate.glass_item","corner_radius",12);glassMaterial("candidate.glass_item",false);
         for(String p:new String[]{"symbol","clipboard"}){background(p);num(p,"indicator_color",0xff0055ffL);str(p+".tab_bar","gravity","top");num(p+".tab_bar","height",48);num(p+".tab_bar","indicator_color",0xff0055ffL);num(p+".tab_bar","background",0);num(p+".tab_bar","text_color",0xff000000L);num(p+".tab_bar.pressed","text_color",0xff000000L);str(p+".tool_bar","gravity","right");num(p+".tool_bar","height",48);}
         background("preedit");num("preedit","text_size",18);num("preedit","text_color",0xff000000L);
         // The window and text spans have separate fields; keep its existing documented layout settings.
         basic("composition");num("composition.pressed","text_color",0xff000000L);num("composition.pressed","background",0xffffffffL);
+        bool("composition","background_blur",false);num("composition","background_blur_radius",24);num("composition","background_blur_fallback_color",0xffddddddL);
         num("composition.key.hint","text_size",12);num("composition.key.hint","text_color",0xff000000L);str("composition.key.hint","font","");num("composition.key.pressed.hint","text_color",0xff000000L);
-        str("toolbar.hide","text","▽");str("candidate.key","text","▽");str("candidate.expanded.filter_bar","gravity","left");bool("candidate.expanded.filter_bar","show",true);str("candidate.expanded.tool_bar","gravity","right");bool("toolbar","schema_switches",false);str("preedit","inline","none");str("composition","position","fixed");str("composition","movable","false");num("composition","min_length sticky_lines min_height line_spacing spacing border round_corner",0);num("composition","max_length",5);num("composition","max_entries cloud_max_entries",-1);num("composition","min_width",10);num("composition","max_width",230);num("composition","max_height",400);num("composition","line_spacing_multiplier",1);bool("composition","all_phrases",false);bool("composition","use_cursor",true);
+        str("toolbar.hide","text","▽");str("candidate.key","text","▽");str("candidate.expanded.filter_bar","gravity","left");bool("candidate.expanded.filter_bar","show",true);str("candidate.expanded.tool_bar","gravity","right");bool("toolbar","schema_switches",false);str("preedit","inline","none");str("composition","position","fixed");str("composition","movable","false");num("composition","min_length sticky_lines min_height line_spacing spacing border corner_radius",0);num("composition","max_length",5);num("composition","max_entries cloud_max_entries",-1);num("composition","min_width",10);num("composition","max_width",230);num("composition","max_height",400);num("composition","line_spacing_multiplier",1);bool("composition","all_phrases",false);bool("composition","use_cursor",true);
         for(LuaValue builtin:defaults)collectGlobals(builtin);
+        collect("menu",MenuStyle.defaults(new LuaTable()),new IdentityHashMap<LuaValue,Boolean>(),0);
+        for(String part:new String[]{"key","entry","schema","title"})fields.put("menu."+part+".corner_radii",LuaValue.NIL);
+        glassPerformance("menu");
+        for(String part:new String[]{"key","entry","schema","title"}){
+            String p="menu."+part;bool(p,"liquid_glass glass_highlight_only",false);glassMaterial(p,false);
+            num(p,"press_animation_duration",120);num(p,"release_animation_duration",340);
+        }
     }
     PaletteProperties(LuaValue model,List<LuaValue> defaults){this(model,catalog(defaults));}
     PaletteProperties(LuaValue model,Catalog catalog){
         fields.putAll(catalog.fields);
         collectGlobals(model);
+        collect("menu",MenuStyle.resolve(model),new IdentityHashMap<LuaValue,Boolean>(),0);
+        for(String part:new String[]{"key","entry","schema","title"})fields.putIfAbsent("menu."+part+".corner_radii",LuaValue.NIL);
+        // 未设置时，液体玻璃按键的建议值应体现原有曲面动画时长。
+        PaletteResolver resolver = new PaletteResolver(model);
+        for (String path : new ArrayList<>(fields.keySet())) {
+            if (!path.endsWith(".press_animation_duration") && !path.endsWith(".release_animation_duration")) continue;
+            String owner = path.substring(0, path.lastIndexOf('.'));
+            if (resolver.value(path).isnil() && resolver.value(owner + ".liquid_glass").optboolean(false)) {
+                fields.put(path, LuaValue.valueOf(path.endsWith(".press_animation_duration") ? 120 : 340));
+            }
+        }
         // Dynamic properties can be added/removed by this edit. Order the final set once.
         Map<String,LuaValue> ordered=new LinkedHashMap<>();
         for(String p:PaletteOrder.sortedFields(fields.keySet()))ordered.put(p,fields.get(p));
         fields.clear();fields.putAll(ordered);
         PaletteCapabilities capabilities=new PaletteCapabilities(model);
-        fields.keySet().removeIf(p -> !capabilities.supports(p) || StyleButtonLists.contains(p));
+        fields.keySet().removeIf(p -> !capabilities.supports(p) || StyleButtonLists.contains(p)
+                || p.startsWith(CompositionWindowLists.PATH+".") || p.equals("round_corner") || p.endsWith(".round_corner"));
         // Do not offer children of an existing scalar (e.g. a custom string font).
         Iterator<String> it=fields.keySet().iterator();while(it.hasNext()){String p=it.next();LuaValue cur=model;String[] parts=p.split("\\.");for(int i=0;i<parts.length-1;i++){if(cur.isnil())break;if(!cur.istable()){it.remove();break;}cur=cur.get(luaKey(parts[i]));}}
     }
@@ -92,7 +119,10 @@ final class PaletteProperties {
     }
     private void collect(String p,LuaValue v,IdentityHashMap<LuaValue,Boolean> seen,int depth){
         if(depth>16||StyleButtonLists.contains(p))return;
-        if(v.istable()){fields.remove(p);if(seen.put(v,true)!=null)return;for(LuaValue k:((LuaTable)v).keys()){String n=k.tojstring();if(validPathPart(n))collect(p+"."+n,v.rawget(k),seen,depth+1);}seen.remove(v);}
+        if(v.istable()){
+            if(isCornerRadii(p)){fields.put(p,v);return;}
+            fields.remove(p);if(seen.put(v,true)!=null)return;for(LuaValue k:((LuaTable)v).keys()){String n=k.tojstring();if(validPathPart(n))collect(p+"."+n,v.rawget(k),seen,depth+1);}seen.remove(v);
+        }
         else if(v.type()==LuaValue.TNUMBER||v.type()==LuaValue.TSTRING||v.isboolean())fields.put(p,v);
     }
     static LuaValue luaKey(String s){

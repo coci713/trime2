@@ -354,7 +354,7 @@ public class CandidateAdapter extends RecyclerView.Adapter<CandidateAdapter.Cand
         // 处理注释为空的情况，隐藏 View 节省空间
         // ★ 2026-11-21：释义模式（zidian）下 comment 改由 DefOverlay 浮层显示，
         //   候选栏不再画 —— 否则长释义把每个候选撑得很宽，字间距大到没法选。
-        if (!hasComment(mData) || Config.is_hide_comment() || Config.isZidianMode()) {
+        if (!hasComment(mData) || !Config.isStyleStateEnabled(mCommentStyle.getBoolean("show", true), Config.is_hide_comment()) || Config.isZidianMode()) {
             holder.tvComment.setVisibility(View.GONE);
         } else {
             holder.tvComment.setVisibility(View.VISIBLE);

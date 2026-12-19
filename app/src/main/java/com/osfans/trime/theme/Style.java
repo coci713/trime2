@@ -17,6 +17,7 @@ import android.util.Log;
 import android.view.Gravity;
 
 import com.androlua.LuaBitmapDrawable;
+import com.androlua.LuaApplication;
 import com.osfans.trime.Config;
 import com.osfans.trime.util.Function;
 
@@ -26,6 +27,7 @@ import org.luaj.LuaValue;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
 
 public class Style {
@@ -50,9 +52,29 @@ public class Style {
     }
 
     public void setStyle(Style t) {
+        if (t == null || wouldCreateInheritanceCycle(t.getTable()))
+            return;
         LuaTable mt = new LuaTable();
         mt.set("__index", t.getTable());
         mTable.setmetatable(mt);
+    }
+
+    /** Reject a parent table that already inherits from this table, directly or indirectly. */
+    private boolean wouldCreateInheritanceCycle(LuaValue parent) {
+        IdentityHashMap<LuaValue, Boolean> visited = new IdentityHashMap<>();
+        LuaValue current = parent;
+        while (current != null && current.istable()) {
+            if (current == mTable || visited.put(current, Boolean.TRUE) != null)
+                return true;
+            LuaValue metatable = current.getmetatable();
+            if (metatable == null || !metatable.istable())
+                return false;
+            LuaValue index = metatable.rawget("__index");
+            if (!index.istable())
+                return false;
+            current = index;
+        }
+        return false;
     }
 
     public LuaValue getTable() {
@@ -60,15 +82,11 @@ public class Style {
     }
 
     public int getColor(String key) {
-        return getColor(key, 0);
+        return mTable.get(key).toint();
     }
 
-    /**
-     * ★ 2026-11-04：background 允许写成渐变表 {colors={...}, angle=90}，
-     * 此时老代码 optint() 会抛 LuaError（KeyboardPreview / getBackgroundColor 都会读它），
-     * 所以统一兜底成默认值。
-     */
     public int getColor(String key, int def) {
+        // 本地定制：background 允许写成渐变表 {colors={...}, angle=90}，optint 会抛 LuaError
         try {
             return mTable.get(key).optint(def);
         } catch (Throwable ignore) {
@@ -78,8 +96,10 @@ public class Style {
 
     public Drawable getDrawable(String key) {
         LuaValue v = mTable.get(key);
-        float radiusPx = dp2px((float) mTable.get("corner_radius").optdouble(0f));
-        if (v.isint()) {
+        float radiusPx = getCornerRadius(0f);
+        // ARGB literals such as 0xffeeeeee are positive 32-bit colors stored
+        // in Lua's 64-bit integer type. Check integrality, not Java int range.
+        if (v.islong()) {
             return createGradientDrawable(v.toint(),radiusPx,dp2px((float) mTable.get("stroke_width").optdouble(0)), mTable.get("stroke_color").optint(0));
         } else if (v.isstring()) {
             File file = Config.findStyleMedia(v.tojstring(), "images");
@@ -90,8 +110,8 @@ public class Style {
 
     public Drawable getDrawable(String key, int def) {
         LuaValue v = mTable.get(key);
-        float radiusPx = dp2px((float) mTable.get("corner_radius").optdouble(0f));
-        if (v.isint()) {
+        float radiusPx = getCornerRadius(0f);
+        if (v.islong()) {
             return createGradientDrawable(v.toint(),radiusPx,dp2px((float) mTable.get("stroke_width").optdouble(0)), mTable.get("stroke_color").optint(0));
         } else if (v.isstring()) {
             File file = Config.findStyleMedia(v.tojstring(), "images");
@@ -99,70 +119,47 @@ public class Style {
         }
         GradientDrawable drawable = new GradientDrawable();
         drawable.setShape(GradientDrawable.RECTANGLE);
-        try {
-            drawable.setColor(v.optint(def));
-        } catch (Throwable ignore) {
-            drawable.setColor(def);
-        }
-        drawable.setCornerRadius(radiusPx);
+        drawable.setColor(v.optint(def));
+        applyCornerRadii(drawable, radiusPx);
         return drawable;
     }
 
-    /**
-     * ★ 2026-11-04：统一解析 background 的三种写法。
-     * <ol>
-     *   <li>数字（纯色）→ GradientDrawable；</li>
-     *   <li>字符串 → 样式目录 / images 目录里的图片（老主题路径，保持兼容）；</li>
-     *   <li>表 <code>{ colors = {0xAARRGGBB, ...}, angle = 90 }</code> → 渐变
-     *       GradientDrawable（★ 新增，让「落日余晖」这类渐变键盘底不用图片）。</li>
-     * </ol>
-     * ⚠️ 本机 luaj 实测（LuaCheck.java）：{@code 0xFF882700} 是 {@code LuaInteger}，
-     * 且 {@code isint()=true, isnumber()=true, isstring()=true} —— 数字也会
-     * 被 {@code isstring()} 判为 true。所以<b>不能</b>用 {@code !isstring()} 排除数字，
-     * 必须按具体类型（LuaInteger / LuaDouble / LuaString）判断，否则纯色 background
-     * 会被当成图片文件名去找文件。
-     */
-    private Drawable drawableFrom(LuaValue v, float radiusPx, int def) {
-        if (v == null || v.isnil()) return null;
-
-        if (v.istable()) {
-            LuaValue colors = v.get("colors");
-            if (!colors.istable() || colors.length() < 2) return null;
-            int[] arr = new int[colors.length()];
-            for (int i = 0; i < arr.length; i++) arr[i] = colors.get(i + 1).optint(def);
-            float angle = (float) v.get("angle").optdouble(90.0);
-            GradientDrawable g = new GradientDrawable(orientationOf(angle), arr);
-            g.setShape(GradientDrawable.RECTANGLE);
-            g.setCornerRadius(radiusPx);
-            return g;
-        }
-
-        if (v instanceof org.luaj.LuaInteger || v instanceof org.luaj.LuaDouble) {
-            return createGradientDrawable(v.optint(def), radiusPx,
-                    dp2px((float) mTable.get("stroke_width").optdouble(0)),
-                    mTable.get("stroke_color").optint(0));
-        }
-
-        if (v instanceof org.luaj.LuaString) {
-            File f = new File(Config.getStylePath(v.tojstring()));
-            if (f.exists()) return new LuaBitmapDrawable(f.getAbsolutePath());
-            f = new File(Config.getImagePath(v.tojstring()));
-            if (f.exists()) return new LuaBitmapDrawable(f.getAbsolutePath());
-        }
-        return null;
+    private float getCornerRadius(float defaultRadiusDp) {
+        return dp2px((float) mTable.get("corner_radius").optdouble(
+                mTable.get("round_corner").optdouble(defaultRadiusDp)));
     }
 
-    /** 把 CyIME 的渐变角度（0=左→右，90=上→下，135=左上→右下）映射到 8 个方向。 */
-    private static GradientDrawable.Orientation orientationOf(float angle) {
-        float a = ((angle % 360f) + 360f) % 360f;
-        if (a >= 67.5f && a < 112.5f) return GradientDrawable.Orientation.TOP_BOTTOM;
-        if (a >= 247.5f && a < 292.5f) return GradientDrawable.Orientation.BOTTOM_TOP;
-        if (a < 22.5f || a >= 337.5f) return GradientDrawable.Orientation.LEFT_RIGHT;
-        if (a >= 157.5f && a < 202.5f) return GradientDrawable.Orientation.RIGHT_LEFT;
-        if (a >= 112.5f && a < 157.5f) return GradientDrawable.Orientation.TL_BR;
-        if (a >= 22.5f && a < 67.5f) return GradientDrawable.Orientation.BL_TR;
-        if (a >= 202.5f && a < 247.5f) return GradientDrawable.Orientation.TR_BL;
-        return GradientDrawable.Orientation.BR_TL;
+    /** Resolved container geometry, in pixels; advanced radii override the scalar. */
+    public float[] getCornerRadii(float defaultRadiusDp) {
+        float density = LuaApplication.getInstance().getResources().getDisplayMetrics().density;
+        float[] radii = readCornerRadii(mTable.get("corner_radii"), density);
+        if (radii != null) return radii;
+        float radius = getCornerRadius(defaultRadiusDp);
+        if (Float.isNaN(radius) || Float.isInfinite(radius) || radius < 0) radius = 0;
+        radii = new float[8];
+        java.util.Arrays.fill(radii, radius);
+        return radii;
+    }
+
+    /** Read Android GradientDrawable's eight-value order: TL, TR, BR, BL (X/Y pairs), in dp. */
+    public static float[] readCornerRadii(LuaValue value, float density) {
+        if (!value.istable() || value.length() < 8) return null;
+        float[] radii = new float[8];
+        for (int i = 0; i < radii.length; i++) {
+            LuaValue radius = value.get(i + 1);
+            if (!radius.isnumber()) return null;
+            double dp = radius.todouble();
+            if (Double.isNaN(dp) || Double.isInfinite(dp) || dp < 0) return null;
+            radii[i] = (float) (dp * density);
+        }
+        return radii;
+    }
+
+    private void applyCornerRadii(GradientDrawable drawable, float radiusPx) {
+        float density = LuaApplication.getInstance().getResources().getDisplayMetrics().density;
+        float[] radii = readCornerRadii(mTable.get("corner_radii"), density);
+        if (radii == null) drawable.setCornerRadius(radiusPx);
+        else drawable.setCornerRadii(radii);
     }
 
     // 提取公共方法
@@ -170,7 +167,7 @@ public class Style {
         GradientDrawable drawable = new GradientDrawable();
         drawable.setShape(GradientDrawable.RECTANGLE);
         drawable.setColor(color);
-        drawable.setCornerRadius(radius);
+        applyCornerRadii(drawable, radius);
 
         // 添加边框逻辑
         if (strokeWidth > 0) {
@@ -206,6 +203,11 @@ public class Style {
                 return def;
             style = new Style(v, def);
             mStyleCache.put(key, style);
+        } else if (def != null) {
+            // A direct lookup may have cached this child before a caller asks
+            // for it with an explicit fallback. Keep the cache, but attach the
+            // requested parent so sparse component styles inherit consistently.
+            style.setStyle(def);
         }
         return style;
     }
@@ -241,6 +243,10 @@ public class Style {
                 return def;
             style = new KeyStyle(v, def);
             mKeyStyleCache.put(key, style);
+        } else if (def != null) {
+            // See getStyle(key, def): an earlier uncoupled lookup must not
+            // suppress inheritance requested by a later component lookup.
+            style.setStyle(def);
         }
         return style;
     }
@@ -267,6 +273,16 @@ public class Style {
 
     public int getBackgroundColor(int def) {
         return getColor("background", def);
+    }
+
+    /** 动画时长为毫秒，不进行 dp 换算；0 表示立即完成。 */
+    public int getAnimationDuration(String key, int def) {
+        return normalizeAnimationDuration(get(key).optdouble(def), def);
+    }
+
+    public static int normalizeAnimationDuration(double value, int def) {
+        if (Double.isNaN(value) || Double.isInfinite(value)) return def;
+        return (int) Math.round(Math.max(0, Math.min(2000, value)));
     }
 
     public float getFloat(String key, float def) {
@@ -332,49 +348,13 @@ public class Style {
         return mTable.get(key);
     }
 
-    /**
-     * ★★ 2026-10-25 本地定制：Typeface 全局缓存（按「字段名 + 字体文件名组合」）。
-     *
-     * <p>原实现每次调用都要 {@code new Font.Builder(ttf).build()} +
-     * {@code Typeface.CustomFallbackBuilder.build()} —— 加载字体文件、构建回退链，
-     * 单次几十毫秒。{@link KeyStyle#getFont()} 只在自己实例上缓存一次，而切换配色会
-     * 产生 40 个新的 KeyStyle ⇒ 40 次字体构建（实测切一次配色 ~400ms 主要花在这）。
-     *
-     * <p>字体只跟「字体文件名组合」有关、与配色无关，所以可以跨 KeyStyle 复用。
-     */
-    private static final java.util.HashMap<String, Typeface> sFontCache = new java.util.HashMap<>();
-
     public Typeface getFont(String key) {
         LuaValue n = get(key);
         if (n.isnil()) {
-            n = ThemeManager.getStyle().getStyle("keyboard").get(key);
-            if (n.isnil())
+            n=ThemeManager.getStyle().getStyle("keyboard").get(key);
+            if(n.isnil())
                 return Typeface.DEFAULT;
         }
-        // 缓存键：字段名 + 实际取值（字符串，或表里的文件名序列）
-        String cacheKey = null;
-        try {
-            StringBuilder sb = new StringBuilder(key).append('#');
-            if (n.istable()) {
-                for (int i = 1; i <= n.length(); i++)
-                    sb.append(n.get(i).optjstring("")).append('|');
-            } else {
-                sb.append(n.optjstring(""));
-            }
-            cacheKey = sb.toString();
-        } catch (Throwable ignore) {
-        }
-        if (cacheKey != null) {
-            Typeface hit = sFontCache.get(cacheKey);
-            if (hit != null) return hit;
-        }
-        Typeface result = buildFont(n);
-        if (cacheKey != null && result != null) sFontCache.put(cacheKey, result);
-        return result;
-    }
-
-    /** 真正构建 Typeface（字体文件加载 + 回退链），结果由 {@link #sFontCache} 缓存。 */
-    private Typeface buildFont(LuaValue n) {
         if (n.istable()) {
             try {
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
@@ -382,7 +362,7 @@ public class Style {
                     for (int i = 1; i <= n.length(); i++) {
                         try {
                             File f = new File(Config.getFontPath(n.get(i).optjstring("")));
-                            if (f.exists())
+                            if(f.exists())
                                 lt.add(new FontFamily.Builder(new Font.Builder(f).build()).build());
                         } catch (Exception e) {
                             e.printStackTrace();
@@ -406,7 +386,7 @@ public class Style {
                 File f = new File(Config.getFontPath(name));
                 if (f.exists()) return Typeface.createFromFile(f);
             } catch (Exception e) {
-                e.printStackTrace();
+                  e.printStackTrace();
             }
         }
         return Typeface.DEFAULT;

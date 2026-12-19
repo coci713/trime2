@@ -40,6 +40,9 @@ SPDX-License-Identifier: GPL-3.0-or-later
         android:enableOnBackInvokedCallback="true"
         tools:targetApi="33">
 
+        <service android:name="com.osfans.trime.core.RimeDeploymentService"
+            android:exported="false" android:process=":rime_deploy" />
+
         <service
             android:name="com.osfans.trime.TrimeService"
             android:exported="true"
@@ -109,6 +112,14 @@ SPDX-License-Identifier: GPL-3.0-or-later
             android:name="com.osfans.trime.editor.EditorActivity"
             android:exported="false" />
         <!-- ★ 2026-12-03：编辑器/主题资源导入导出分享页（share 包） -->
+        <activity android:name="com.osfans.trime.logs.LogActivity" android:exported="false" />
+        <activity android:name="com.osfans.trime.cloud.CloudInputActivity" android:exported="false" />
+        <activity android:name="com.osfans.trime.dialog.RimeOperationActivity"
+            android:exported="false" android:excludeFromRecents="true"
+            android:launchMode="singleTask" android:taskAffinity="${applicationId}.rime_progress"
+            android:theme="@android:style/Theme.Material.Dialog.NoActionBar" />
+        <activity android:name="com.osfans.trime.share.OnlineSchemaActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
         <activity
             android:name="com.osfans.trime.share.ResourceShareActivity"
             android:exported="false"

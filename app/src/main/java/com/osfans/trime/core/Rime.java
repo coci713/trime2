@@ -5,14 +5,9 @@
 package com.osfans.trime.core;
 
 import android.annotation.SuppressLint;
-import android.app.Notification;
-import android.app.NotificationManager;
-import android.content.Context;
-import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.Log;
 
-import androidx.core.app.NotificationCompat;
 
 import com.androlua.LuaApplication;
 import com.osfans.trime.BuildConfig;
@@ -24,12 +19,18 @@ import com.osfans.trime.data.opencc.OpenCCDictManager;
 import com.osfans.trime.util.Function;
 
 import java.io.File;
-import java.io.FileInputStream;
-import java.util.ArrayList;
+import java.io.IOException;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -45,23 +46,48 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
     public static final int META_CTRL_ON = RimeKeyEvent.getModifierByName("Control");
     public static final int META_ALT_ON = RimeKeyEvent.getModifierByName("Alt");
     public static final int META_RELEASE_ON = RimeKeyEvent.getModifierByName("Release");
-    private static boolean isAsciiMode;
+    private static volatile boolean isAsciiMode;
     private final RimeLifecycleImpl lifecycleImpl = new RimeLifecycleImpl();
 
     // WARNING: Kotlin Flows cannot be directly mapped to standard Java, this is a conceptual conversion.
     private static final SharedFlowImpl<RimeMessage> messageFlow_ = new SharedFlowImpl<>(15);
     //TODO 获取 LuaApplication.getInstance().getApplicationContext();
     private final TrimeApplication appContext = LuaApplication.getInstance();
-    private static boolean isComposing = false;
-    private static boolean hasMenu = false;
-    private static boolean paging = false;
+    private static volatile boolean isComposing = false;
+    private static volatile boolean hasMenu = false;
+    private static volatile boolean cloudHistoryPrivate = true;
+    private static volatile boolean paging = false;
+    // ★ 本地定制：最近一次非空 raw input（上屏统计 / 词典提示用）
+    private volatile String lastRawInput = "";
+    // ★ 2026-12-02 本地定制：按键代际计数。每投递一次按键就 +1；处理任务执行时若已有更新的
+    //   代际（mInputGeneration 已前进），说明本任务是「过期键」，其 composition/candidate/status
+    //   刷新一律丢弃，只保留 commit（提交是不可丢失的最终态）。配合 processKeyAsync 的
+    //   fire-and-forget：主线程不再等引擎，快速连打时中间态被合并，只显示最新一次按键后的候选。
+    private final java.util.concurrent.atomic.AtomicInteger mInputGeneration =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private static volatile Rime sInstance;
+    private static final RimeOperationController<RimeOperationNotifications> operations = new RimeOperationController<>();
+    // Keep in sync with OperationResult in rime_jni.cc.
+    private static final int NATIVE_PREPARING = 0, NATIVE_RUNNING = 1, NATIVE_SUCCESS = 2, NATIVE_FAILURE = 3;
+    private static final ScheduledExecutorService operationChecks = Executors.newSingleThreadScheduledExecutor(work -> {
+        Thread thread = new Thread(work, "rime-operation-check"); thread.setDaemon(true); return thread;
+    });
+    private static final Executor workspaceCleanup = Executors.newSingleThreadExecutor(work -> {
+        Thread thread = new Thread(work, "rime-workspace-cleanup"); thread.setDaemon(true); return thread;
+    });
+
+    private static void cleanRetired(File group) {
+        try { DeploymentWorkspace.cleanRetired(group); }
+        catch (IOException | SecurityException e) { Log.w("RimeDeploy", "旧部署文件清理未完成，下次重试：" + group, e); }
+    }
 
     public static boolean isComposing() {
         return isComposing;
     }
 
-    public static void toggleOption(String toggle) {
+    public static synchronized void toggleOption(String toggle) {
         setRimeOption(toggle, !getRimeOption(toggle));
+        Config.updateFeedbackOption(toggle, getRimeOption(toggle));
         if(toggle.equals("ascii_mode"))
            isAsciiMode =getRimeOption(toggle);
     }
@@ -129,7 +155,16 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
 
     @Override
     public boolean isReady() {
-        return lifecycleImpl.getCurrentState() == RimeLifecycle.State.READY;
+        return !closing && !reloading && !syncing && lifecycleImpl.getCurrentState() == RimeLifecycle.State.READY;
+    }
+
+    /**
+     * ★ 本地定制：引擎当前是否可安全调用 JNI（不在部署/销毁/工作区切换窗口里）。
+     * UI 侧直调 JNI 的地方统一用它挡一下。
+     */
+    public static boolean isEngineAvailable() {
+        Rime r = sInstance;
+        return r != null && r.isReady() && !r.activatingWorkspace;
     }
 
     @Override
@@ -153,10 +188,10 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
     }
 
 
-    private RimeSchema schemaCached;
-    private RimeProto.Status statusCached = new RimeProto.Status();
-    private RimeProto.Context.Composition compositionCached = new RimeProto.Context.Composition();
-    private RimeProto.Context.Menu menuCached = new RimeProto.Context.Menu();
+    private volatile RimeSchema schemaCached;
+    private volatile RimeProto.Status statusCached = new RimeProto.Status();
+    private volatile RimeProto.Context.Composition compositionCached = new RimeProto.Context.Composition();
+    private volatile RimeProto.Context.Menu menuCached = new RimeProto.Context.Menu();
 
     // Simulating delegated property: AppPrefs.defaultInstance().general.asciiSwitchTips
     private boolean getShowAsciiSwitchTips() {
@@ -169,177 +204,86 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
     private AtomicReference<ScheduledFuture<?>> asciiSwitchTipsJob = new AtomicReference<>(null);
 
-    // Executor for Rime context operations (simulating CoroutineDispatcher)
     private final RimeDispatcher dispatcher;
-
-    /**
-     * 引擎「不可用窗口」的截止时间（{@link SystemClock#elapsedRealtime()}），0 表示当前可用。
-     *
-     * <p>⚠️ 为什么需要它（2026-10-25 22:12 / 10-26 13:39 两次真机崩溃的根因）：
-     * {@code startupRime()} 里最后一步是 {@code rime->start_maintenance(fullCheck)}，
-     * 而 librime 的 {@code Deployer::StartMaintenance()} 是**起一条后台线程**去重写
-     * build/*.table.bin / *.prism.bin 的，函数立刻返回（见 librime src/rime/deployer.cc）。
-     * 也就是说 <b>startRime() 返回 ≠ 部署完成</b>。
-     *
-     * <p>部署（{@code deploy()}）的实现是 {@code exitRime() → startRime()}：session 被销毁后，
-     * 这条后台线程还在重写词库文件。此时任何 JNI 调用都会走到
-     * {@code Rime::session()} 去懒创建 session，进而 {@code Dictionary::Load()} 读到半写好的
-     * 词库文件，表现为 marisa::StringTable / __strncmp 的 SIGSEGV。
-     *
-     * <p>所以：窗口期内 {@link #withRimeContext} 直接短路，UI 侧的直调 JNI 统一用
-     * {@link #isEngineAvailable()} 挡住；窗口由 librime 的 deploy success/failure 消息关闭
-     * （{@code Deployer::Run()} 必定成对发出 start 与 success/failure），另加看门狗兜底。
-     */
-    private static volatile long sEngineDownUntil = 0L;
-
-    /** 引擎当前是否可安全调用 JNI（不在部署/销毁窗口里）。 */
-    public static boolean isEngineAvailable() {
-        long until = sEngineDownUntil;
-        return until == 0L || SystemClock.elapsedRealtime() > until;
-    }
-
-    private static void enterEngineDownWindow(long timeoutMs) {
-        sEngineDownUntil = SystemClock.elapsedRealtime() + timeoutMs;
-    }
-
-    private static void exitEngineDownWindow() {
-        sEngineDownUntil = 0L;
-    }
-
-    // 部署消息的「安静期」释放。
-    // librime 的 Deployer::Run() 是 do-while：一个批次跑完就发一次 success，之后可能还有后续批次
-    // （见 librime src/rime/deployer.cc）。所以收到 success/failure 不能立刻放开窗口，
-    // 要等一段时间内没有新消息、确认维护线程真的收工了再放开。
-    private static final android.os.Handler sGateHandler =
-            new android.os.Handler(android.os.Looper.getMainLooper());
-    private static final Runnable sEngineRelease = Rime::exitEngineDownWindow;
-
-    private static void scheduleEngineRelease(long delayMs) {
-        sGateHandler.removeCallbacks(sEngineRelease);
-        sGateHandler.postDelayed(sEngineRelease, delayMs);
-    }
-
-    private static void cancelEngineRelease() {
-        sGateHandler.removeCallbacks(sEngineRelease);
-    }
-
-    /**
-     * 实例代际计数。每 new 一个 Rime 就 +1。
-     *
-     * <p>⚠️ 2026-11-01 修复「切到别的输入法再切回来就打不了字，只有重新部署才好」：
-     * IME 服务被销毁 ≠ 进程退出。用户切走时 Android 会 destroy 本服务（进程仍在），
-     * 切回来时重建服务、重建 Rime 实例。而 {@link #sEngineDownUntil} 是 <b>static</b>，
-     * 会被上一代实例的 {@code nativeFinalize()} 写成「24 小时后」并残留下来 ⇒
-     * 新引擎其实已经起来了，{@link #isEngineAvailable()} 却一直返回 false，
-     * 所有 JNI（含 processKey）被 {@link #withRimeContext} 短路 ⇒ 按键完全无反应。
-     * 「重新部署」之所以能救，是因为 {@code deploy()} 走 {@code dispatcher.post()} 绕过了这个检查，
-     * 部署完成后 librime 的 deploy success 消息会把窗口清零。
-     *
-     * <p>修法：① 新实例 {@code nativeStartup()} 时无条件清掉上一代留下的窗口；
-     * ② {@code nativeFinalize()} 只在「自己仍是最新一代」时才设窗口，避免旧实例晚到的销毁
-     * 把新一代实例的引擎又关掉。
-     */
-    private static final java.util.concurrent.atomic.AtomicInteger sGeneration =
-            new java.util.concurrent.atomic.AtomicInteger(0);
-    private final int mGeneration = sGeneration.incrementAndGet();
-
-    /**
-     * ★ 2026-12-02 做1：按键代际计数。每投递一次按键（同步或异步）就 +1，
-     * 处理任务在真正执行时若发现已有更新的代际（mInputGeneration 已前进），
-     * 说明本任务是「过期键」，其 composition / candidate / status 刷新一律丢弃，
-     * 只保留 commit（提交是不可丢失的最终态）。
-     *
-     * <p>配合 {@link #processKeyAsync} 的 fire-and-forget：主线程不再等引擎，
-     * 快速连打时中间态被合并，只显示最新一次按键后的候选，杜绝旧键覆盖新键。
-     */
-    private final java.util.concurrent.atomic.AtomicInteger mInputGeneration =
-            new java.util.concurrent.atomic.AtomicInteger(0);
+    private final Object lifecycleLock = new Object();
+    private volatile boolean closing;
+    private volatile boolean reloading;
+    private volatile boolean syncing;
+    private volatile File runningGroup;
+    private volatile DeploymentConnection deploymentConnection;
+    private volatile boolean activatingWorkspace;
+    private volatile long workspaceGeneration;
+    private boolean checkWorkspaceAfterStartup;
+    private static volatile RimeDeploymentService.LogChannel workerLogs;
+    public boolean isSyncingUserData(){return syncing;}
+    // 仅由 rime-main 读写，记录是否需要执行 Native 销毁。
+    private boolean nativeStarted;
 
     public Rime(Runnable runnable) {
-        if (lifecycleImpl.getCurrentState() != RimeLifecycle.State.STOPPED) {
-            throw new IllegalStateException("Rime has already been created!");
-        }
-
+        sInstance = this;
+        RimeOperationNotifications.clearStaleNotifications(appContext);
         this.dispatcher = new RimeDispatcher(new RimeDispatcher.RimeController() {
             @Override
             public void nativeStartup() {
-                Log.w("rime", "nativeStartup: " );
-                // ★★ 2026-11-01：新引擎已起来 ⇒ 上一代实例 finalize 留下的「不可用窗口」必须作废，
-                //   否则本进程内所有 JNI 都会被 isEngineAvailable() 挡掉（切输入法后打不了字的根因）。
-                //   顺带撤掉上一代可能还挂着的「安静期后放开窗口」延时任务，免得它把
-                //   本代刚开始的部署窗口（180s）提前清掉。
-                cancelEngineRelease();
-                exitEngineDownWindow();
-                // 静态的输入状态同样是跨实例残留：上一代若在销毁途中没走完 onFinishInput，
-                // isComposing 会停在 true，新实例一上来就「以为自己在打字」。
-                isComposing = false;
-                hasMenu = false;
-                paging = false;
-                engineLog("startup gen=" + mGeneration + " (cleared engine-down window)");
-                // ⚠️ 这里千万别调任何 JNI：startRime() 内部的 start_maintenance 是异步的，
-                //    首次安装/配置变更时它正在重写词库，此时创建 session 会崩（10-26 13:39 实测）。
-                startRime(false);
-                runnable.run();
-                lifecycleImpl.emitState(RimeLifecycle.State.READY);
+                // 兼容仍直接调用静态 JNI 接口的 Java/Lua 代码：启动、恢复方案、
+                // 首次 session/status 查询作为一个整体，与这些接口互斥。
+                synchronized (Rime.class) {
+                    if (closing) return;
+                    Log.w("rime", "nativeStartup: ");
+                    startRime(false, Rime.this, null);
+                    nativeStarted = true;
+                    if (closing) return;
+                    runnable.run();
+                    RimeProto.Status status = readCurrentStatus();
+                    cacheInitialStatus(status);
+                    synchronized (lifecycleLock) {
+                        if (closing) return;
+                        lifecycleImpl.emitState(RimeLifecycle.State.READY);
+                    }
+                    publishCurrentStatus(status);
+                    deployChangedWorkspace();
+                }
             }
 
             @Override
             public void nativeFinalize() {
-                Log.w("rime", "nativeFinalize: " );
-                // 引擎即将销毁：此后一律不允许再碰 JNI（进程可能马上死，也防销毁途中被调用）。
-                // 但只在「自己仍是最新一代」时才设 —— 若已经有更新的实例启动过，这个窗口
-                // 会把新一代的引擎一起关掉（切走→切回的异步销毁顺序）。
-                if (mGeneration == sGeneration.get()) {
-                    enterEngineDownWindow(24L * 3600 * 1000);
-                    engineLog("finalize gen=" + mGeneration + " (engine-down 24h)");
-                } else {
-                    engineLog("finalize gen=" + mGeneration + " (stale, gen now "
-                            + sGeneration.get() + ", window untouched)");
+                try {
+                    synchronized (Rime.class) {
+                        if (nativeStarted) {
+                            Log.w("rime", "nativeFinalize: ");
+                            exitRime();
+                            nativeStarted = false;
+                        }
+                    }
+                } finally {
+                    operations.stop(Rime.this, "引擎已关闭，任务跟踪已中断");
+                    synchronized (lifecycleLock) {
+                        closing = true;
+                        if (lifecycleImpl.getCurrentState() != RimeLifecycle.State.STOPPING)
+                            lifecycleImpl.emitState(RimeLifecycle.State.STOPPING);
+                        lifecycleImpl.emitState(RimeLifecycle.State.STOPPED);
+                    }
+                    unregisterRimeMessageHandler(mMessageHandler);
+                    scheduler.shutdownNow();
                 }
-                exitRime();
             }
         });
     }
 
-    /** 引擎生命周期落盘日志（vivo 会吞第三方 logcat，只能写文件）。超 200KB 自动清空。 */
-    private static void engineLog(String msg) {
-        try {
-            java.io.File dir = LuaApplication.getInstance().getExternalFilesDir(null);
-            if (dir == null) return;
-            java.io.File f = new java.io.File(dir, "rime_engine.log");
-            if (f.length() > 200 * 1024) {
-                //noinspection ResultOfMethodCallIgnored
-                f.delete();
-            }
-            java.io.FileWriter w = new java.io.FileWriter(f, true);
-            w.write(new java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US)
-                    .format(new java.util.Date()) + " " + msg + "\n");
-            w.close();
-        } catch (Throwable ignored) {
-        }
-    }
-
-    // Helper method to run code on the Rime dispatcher (Simulating withContext)
     private <T> T withRimeContext(Callable<T> block) {
-        // 引擎正在维护/重建：不排队（排队的活会被一个几十秒的部署堵住，UI 直接卡死），
-        // 直接放弃这次调用，等部署结束后 UI 自然会再刷新一次。
-        if (!isEngineAvailable()) {
+        if (!isReady()) return null;
+        // JNI 回调若来自其他线程，不能持有 Rime 锁再等待 rime-main。
+        if (Thread.holdsLock(Rime.class) && !dispatcher.isWorkerThread()) {
+            Log.w("rime", "Skip synchronous dispatcher call from JNI callback");
             return null;
         }
-        try {
-            return dispatcher.submit(() -> {
-                // 二次检查：任务可能在「入队」到「轮到它执行」之间碰上部署开始
-                // （2026-10-26 13:45 实测：部署任务跑完后，队列里先前排下的任务立刻执行，
-                //   而此时 librime 的维护线程还在重写 userdb，LevelDb::Open 里空指针崩）
-                if (!isEngineAvailable()) {
-                    return null;
-                }
+        long generation = workspaceGeneration;
+        return dispatcher.submit(() -> {
+            synchronized (Rime.class) {
+                if (!isReady()) return null;
                 return block.call();
-            });
-        } catch (Exception e) {
-            //Timber.e(e, "Rime context execution failed.");
-            return null; // Handle error appropriately
-        }
+            }
+        }, () -> activatingWorkspace || generation != workspaceGeneration);
     }
 
     // --- RimeApi Implementation (Public Methods) ---
@@ -356,81 +300,335 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
 
     @Override
     public void deploy() {
-        restartEngine(true);
+        requestDeploy();
+    }
+
+    /** 返回是否成功进入工作队列，供部署对话框处理引擎未就绪的情况。 */
+    public boolean requestDeploy() {
+        return requestDeploy(null);
+    }
+
+    public boolean requestDeploy(java.util.function.Consumer<RimeOperationNotifications> started) {
+        synchronized (lifecycleLock) {
+            if (!isReady() || operations.current() != null) return false;
+            File group = DataManager.getUserDataDir();
+            if (!group.equals(runningGroup) || !new File(group, "build/default.yaml").isFile())
+                return reload(true, started);
+            return startBackgroundDeploy(group, null, started);
+        }
+    }
+
+    /** Deploy the import destination. Only a running group needs to swap an input session. */
+    public boolean requestImportDeploy(File requestedGroup, String importedSchema) {
+        final File group;
+        try {
+            File root = new File(Config.getDataDir(), "schemas").getCanonicalFile();
+            group = requestedGroup.getCanonicalFile();
+            if (!group.isDirectory() || !root.equals(group.getParentFile())) return false;
+        } catch (IOException | SecurityException e) {
+            return false;
+        }
+        if (importedSchema != null && !importedSchema.matches("[A-Za-z0-9_.-]+")) return false;
+        synchronized (lifecycleLock) {
+            if (!isReady() || operations.current() != null) return false;
+            return startBackgroundDeploy(group, importedSchema, null);
+        }
+    }
+
+    private boolean startBackgroundDeploy(File group, String importedSchema,
+            java.util.function.Consumer<RimeOperationNotifications> started) {
+        RimeOperationController.Operation<RimeOperationNotifications> op = beginDeployment(this, true, group.getName());
+        if (started != null) started.accept(op.task);
+        dispatchMessage(new RimeMessage.DeployMessage(RimeMessage.DeployMessage.State.Start));
+        DeploymentConnection connection = new DeploymentConnection(appContext, group, importedSchema, op.id, op.task,
+                (ready, value) -> {
+                    if (!operations.matches(op.id)) return;
+                    if (!ready) { finishBackground(op, false, value); return; }
+                    if (group.equals(runningGroup)) {
+                        op.task.stage("新工作区已编译，等待当前输入结束");
+                        awaitActivation(group, op, value);
+                    } else {
+                        op.task.stage("正在发布到目标方案组");
+                        workspaceCleanup.execute(() -> publishImportedGroup(group, op, value));
+                    }
+                });
+        deploymentConnection = connection;
+        workspaceCleanup.execute(() -> {
+            try {
+                // Recovery and publication belong to the input process, including for inactive groups.
+                synchronized (lifecycleLock) {
+                    if (!operations.matches(op.id)) return;
+                    if (!group.equals(runningGroup)) new DeploymentWorkspace(group, op.task.getId()).recover();
+                }
+                cleanRetired(group);
+                connection.start();
+            } catch (IOException | RuntimeException error) {
+                finishBackground(op, false, "准备部署工作区失败：" + error);
+            }
+        });
+        return true;
+    }
+
+    private void publishImportedGroup(File group, RimeOperationController.Operation<RimeOperationNotifications> op,
+            String stamp) {
+        try {
+            DeploymentWorkspace workspace = new DeploymentWorkspace(group, op.task.getId());
+            if (!workspace.unchanged(stamp)) throw new IOException("部署期间方案文件已更改，请重新部署");
+            synchronized (lifecycleLock) {
+                if (!operations.matches(op.id)) return;
+                if (!isReady() || group.equals(runningGroup))
+                    throw new IOException("当前方案组或引擎已改变，请重新部署");
+                workspace.publishInactive();
+                finishBackground(op, true, "方案组已部署，可在首页切换使用");
+            }
+        } catch (IOException | RuntimeException error) {
+            finishBackground(op, false, "方案组部署失败：" + error);
+        } finally {
+            try { new DeploymentWorkspace(group, op.task.getId()).discard(); }
+            catch (IOException error) { Log.w("RimeDeploy", "Unable to discard unpublished workspace", error); }
+            cleanRetired(group);
+        }
+    }
+
+    private void deployChangedWorkspace() {
+        if (checkWorkspaceAfterStartup) {
+            checkWorkspaceAfterStartup = false;
+            requestDeploy();
+        }
+    }
+
+    private void finishBackground(RimeOperationController.Operation<RimeOperationNotifications> op, boolean success, String detail) {
+        synchronized (lifecycleLock) {
+            if (!operations.matches(op.id)) return;
+            deploymentConnection = null;
+            operations.finish(op.id, success, detail);
+            dispatchMessage(new RimeMessage.DeployMessage(success ? RimeMessage.DeployMessage.State.Success : RimeMessage.DeployMessage.State.Failure));
+        }
+    }
+
+    private void cancelBackground() {
+        DeploymentConnection connection = deploymentConnection;
+        if (connection == null) return;
+        deploymentConnection = null;
+        connection.cancel();
+        RimeOperationController.Operation<RimeOperationNotifications> op = operations.current();
+        if (op != null && op.owner == this) finishBackground(op, false, "输入引擎已切换或关闭，取消本次部署");
+    }
+
+    private boolean stillCurrent(File group, long id) {
+        return operations.matches(id) && isReady() && group.equals(runningGroup) && group.equals(DataManager.getUserDataDir());
+    }
+
+    private static boolean busyInput() {
+        RimeProto.Status status = getRimeStatus();
+        return status.isComposing() || !TextUtils.isEmpty(getRimeRawInput()) || ".default".equals(status.getSchemaId()) && hasMenu;
+    }
+
+    private void awaitActivation(File group, RimeOperationController.Operation<RimeOperationNotifications> op, String stamp) {
+        // File enumeration stays off the input queue, including while a long composition is pending.
+        if (!dispatcher.tryDispatch(() -> {
+            synchronized (Rime.class) {
+                if (!stillCurrent(group, op.id)) { finishBackground(op, false, "当前方案组或引擎已改变"); return; }
+                if (busyInput()) {
+                    operationChecks.schedule(() -> awaitActivation(group, op, stamp), 300, TimeUnit.MILLISECONDS);
+                    return;
+                }
+            }
+            operationChecks.execute(() -> {
+                try {
+                    DeploymentWorkspace workspace = new DeploymentWorkspace(group, op.task.getId());
+                    if (!workspace.unchanged(stamp)) throw new IOException("方案文件已更改，请重新部署");
+                    if (!dispatcher.tryDispatch(() -> {
+                        synchronized (Rime.class) {
+                            if (!stillCurrent(group, op.id)) { finishBackground(op, false, "当前方案组或引擎已改变"); return; }
+                            if (busyInput()) { awaitActivation(group, op, stamp); return; }
+                            activatingWorkspace = true;
+                            workspaceGeneration++;
+                            try { activate(group, workspace, op); }
+                            catch (RuntimeException | LinkageError e) { finishBackground(op, false, "切换工作区出错：" + e); }
+                            finally { activatingWorkspace = false; workspaceGeneration++; }
+                        }
+                    })) finishBackground(op, false, "引擎工作队列已关闭");
+                } catch (Exception e) { finishBackground(op, false, e.toString()); }
+            });
+        })) finishBackground(op, false, "引擎工作队列已关闭");
+    }
+
+    private static Set<String> optionNames(String schema) {
+        Set<String> names = new LinkedHashSet<>(Arrays.asList("ascii_mode", "_hide_candidate", "_hide_key_hint", "_hide_comment",
+                "_disable_vibration", "_disable_sound", "small_mode", "float_mode", "paging_mode"));
+        for (RimeSchema.Switch item : new RimeSchema(schema).getSwitches()) {
+            if (!item.getName().isEmpty()) names.add(item.getName());
+            names.addAll(item.getOptions());
+        }
+        return names;
+    }
+
+    private void openSession(File group, String preferred, Map<String, Boolean> options) throws IOException {
+        nativeStarted = true; // setup may succeed before installation or session validation fails
+        if (!openCompiled(group)) throw new IOException("无法打开部署工作区");
+        List<String> schemas;
+        try (RimeConfig config = RimeConfig.openConfig("default")) {
+            schemas = config.getList("schema_list", (rc, key) -> rc.getString(key + "/schema"));
+        }
+        if (schemas.isEmpty()) throw new IOException("工作区没有可用方案");
+        String selected = schemas.contains(preferred) ? preferred : schemas.get(0);
+        if ((!selected.equals(getCurrentRimeSchema()) && !selectRimeSchema(selected)) || !selected.equals(getRimeStatus().getSchemaId()))
+            throw new IOException("无法恢复输入方案：" + selected);
+        for (String name : optionNames(selected)) {
+            Boolean value = options.get(name);
+            if (value != null && getRimeOption(name) != value) setRimeOption(name, value);
+        }
+        schemaCached = null;
+        hasMenu = paging = false;
+        cacheInitialStatus(getRimeStatus());
+    }
+
+    private void activate(File group, DeploymentWorkspace workspace, RimeOperationController.Operation<RimeOperationNotifications> op) {
+        String schema = getCurrentRimeSchema();
+        Map<String, Boolean> options = new LinkedHashMap<>();
+        for (String name : optionNames(schema)) options.put(name, getRimeOption(name));
+        RimeProto.Commit commit = getRimeCommit();
+        if (commit != null && !TextUtils.isEmpty(commit.getText())) handleRimeMessage(4, new Object[]{commit});
+        op.task.stage("正在切换到已验证的工作区");
+        try {
+            exitRimeForOperation();
+            nativeStarted = false;
+            workspace.install();
+            openSession(group, schema, options);
+            if (!stillCurrent(group, op.id)) throw new IOException("当前方案组或引擎已改变");
+            workspace.retire(); // Commit only after the real session has opened successfully.
+        } catch (Exception | LinkageError failure) {
+            try {
+                if (nativeStarted) exitRimeForOperation();
+                nativeStarted = false;
+                workspace.recover();
+                openSession(group, schema, options);
+                publishCurrentStatus(statusCached);
+                emitResponse();
+                finishBackground(op, false, "已恢复原工作区：" + failure);
+            } catch (Exception | LinkageError rollback) {
+                finishBackground(op, false, "切换失败：" + failure + "；恢复失败：" + rollback);
+            }
+            return;
+        } finally {
+            // Only retired-* is eligible. An unfinished pending/ still owns its rollback files.
+            workspaceCleanup.execute(() -> cleanRetired(group));
+        }
+        recordWorkspaceUpdate();
+        publishCurrentStatus(statusCached);
+        emitResponse();
+        finishBackground(op, true, "已切换到新工作区");
+    }
+
+    public RimeOperationNotifications currentOperation() {
+        RimeOperationController.Operation<RimeOperationNotifications> operation = operations.current();
+        RimeOperationNotifications current = operation == null ? null : operation.task;
+        return current != null && current.isActive() ? current : null;
     }
 
     public void restart() {
-        restartEngine(false);
+        reload(false);
     }
 
-    /** 返回是否成功进入工作队列，供部署对话框处理引擎未就绪的情况（对应上游 requestDeploy）。 */
-    public boolean requestDeploy() {
-        return restartEngine(true);
+    private boolean reload(boolean fullCheck) {
+        return reload(fullCheck, null);
     }
 
-    /**
-     * 异步重建引擎（exitRime → startRime）。
-     *
-     * <p>⚠️ 必须异步：全量部署要几十秒，而 submit 的等待上限只有 2 秒。
-     * 原来是 {@code withRimeContext{...}}，2 秒后调用方（UI 线程）就往下走了，
-     * 部署却还在后台继续跑，于是 UI 每次布局都去直调 JNI，和部署撞车崩溃。
-     *
-     * <p>进度仍然由 librime 自己抛的 DeployMessage 通知（DeployDialog 一直在监听）。
-     *
-     * @return true 表示部署任务已成功投递到引擎队列。
-     */
-    private boolean restartEngine(final boolean fullCheck) {
-        // 先只关 10 秒：正常情况下 librime 会立刻发 deploy start，收到后延长到 180 秒；
-        // 万一它连消息都不发（start_maintenance 早退），最多也只卡 10 秒，不会让键盘永久失联。
-        enterEngineDownWindow(10_000L);
-        boolean posted = dispatcher.post(() -> {
-            try {
-                exitRime();
-                // 注意：startRime() 返回时维护线程还在跑（start_maintenance 是异步的），
-                // 所以不能在这里放开窗口，必须等 deploy 消息。
-                startRime(fullCheck);
-            } catch (Throwable e) {
-                Log.w("rime", "restartEngine failed: " + e);
-                exitEngineDownWindow();
-            }
-        });
-        if (!posted) {
-            Log.w("rime", "restartEngine skipped: dispatcher not running");
-            exitEngineDownWindow();
+    private boolean reload(boolean fullCheck, java.util.function.Consumer<RimeOperationNotifications> started) {
+        synchronized (lifecycleLock) {
+            if (!isReady() || (fullCheck && operations.current() != null)) return false;
+            cancelBackground();
+            reloading = true;
+            // 部署和重启本来就是耗时操作，明确异步执行，不再靠 submit 超时返回。
+            boolean accepted = dispatcher.tryDispatch(() -> {
+                synchronized (Rime.class) {
+                    if (closing) return;
+                    RimeProto.Status status;
+                    try {
+                        if (closing) return;
+                        // Join and finish the previous operation before assigning a new callback owner.
+                        exitRime();
+                        nativeStarted = false;
+                        startRime(fullCheck, this, started);
+                        nativeStarted = true;
+                        status = readCurrentStatus();
+                        cacheInitialStatus(status);
+                    } catch (RuntimeException | LinkageError e) {
+                        operations.stop(this, "部署无法完成：" + e);
+                        throw e;
+                    } finally {
+                        reloading = false;
+                    }
+                    publishCurrentStatus(status);
+                    deployChangedWorkspace();
+                }
+            });
+            if (!accepted) reloading = false;
+            return accepted;
         }
-        return posted;
     }
 
     @Override
     public boolean syncUserData() {
-        return withRimeContext(Rime::syncRimeUserData);
+        return requestUserDataSync(null);
+    }
+
+    /** UI callers enqueue synchronization without blocking the main thread or racing restart/deploy. */
+    public boolean requestUserDataSync(java.util.function.Consumer<UserDataSync.Result> done){
+        return requestUserDataSync(done, null);
+    }
+
+    public boolean requestUserDataSync(java.util.function.Consumer<UserDataSync.Result> done,
+            java.util.function.Consumer<RimeOperationNotifications> started){
+        synchronized(lifecycleLock){
+            if(!isReady()||isComposing()||operations.current()!=null)return false;
+            final String syncGroup=Config.getGroup();syncing=true;
+            boolean accepted=dispatcher.tryDispatch(()->{
+                if (closing) { syncing = false; return; }
+                RimeOperationNotifications notifications=RimeOperationNotifications.synchronization(appContext,syncGroup);
+                RimeOperationController.Operation<RimeOperationNotifications> operation = operations.begin(this, true, notifications);
+                UserDataSync.Result result = new UserDataSync.Result(false, "", "同步任务意外中断");
+                try{
+                    notifications.started();
+                    if(started!=null)started.accept(notifications);
+                    result=UserDataSync.execute(new UserDataSync.Backend(){
+                    Rime.Consumer<RimeMessage<?>> listener;
+                    String schema;boolean ascii;
+                    public void listen(java.util.function.Consumer<Boolean> terminal){listener=event->{if(event instanceof RimeMessage.DeployMessage){RimeMessage.DeployMessage.State state=((RimeMessage.DeployMessage)event).getData();if(state!=RimeMessage.DeployMessage.State.Start)terminal.accept(state==RimeMessage.DeployMessage.State.Success);}};registerRimeMessageHandler(listener);}
+                    public void unlisten(){if(listener!=null)unregisterRimeMessageHandler(listener);}
+                    public boolean start(){synchronized(Rime.class){if(closing||!operations.matches(operation.id))return false;notifications.stage("保存当前输入会话，准备同步");schema=getCurrentRimeSchema();ascii=getRimeOption("ascii_mode");return syncRimeUserDataForOperation(operation.id);}}
+                    // No Rime.class lock while joining: native notifications arrive on another thread.
+                    public void await(){joinRimeMaintenance();}
+                    public Boolean result(){synchronized(Rime.class){int state=getRimeMaintenanceState(operation.id);return state==NATIVE_SUCCESS?Boolean.TRUE:state==NATIVE_FAILURE?Boolean.FALSE:null;}}
+                    public String directory(){return getRimeSyncDirectory();}
+                    public void restore(){synchronized(Rime.class){if(!closing){notifications.stage("恢复输入方案与输入会话");if(schema!=null&&!schema.startsWith("."))selectRimeSchema(schema);setRimeOption("ascii_mode",ascii);RimeProto.Status status=readCurrentStatus();cacheInitialStatus(status);publishCurrentStatus(status);emitResponse();}}}
+                });}catch(RuntimeException | LinkageError e){Log.e("UserDataSync","Dictionary sync failed",e);result=new UserDataSync.Result(false,"","用户词库同步失败："+e);}finally{
+                    syncing=false;
+                    operations.finish(operation.id,result.success,result.message+(result.directory.isEmpty()?"":"\n本机同步目录："+result.directory));
+                }
+                if(!closing&&!syncGroup.equals(Config.getGroup()))restart();
+                if(done!=null)done.accept(result);
+            });
+            if(!accepted)syncing=false;return accepted;
+        }
     }
 
     @Override
     public boolean processKey(int value, long modifiers, boolean isVirtual) {
-        // ★ 2026-12-02 做1：代际在「投递时」递增（与异步路径一致），
-        //   执行时若已有更新键投递，本键按过期丢弃其组成/候选刷新。
+        // ★ 2026-12-02：代际在「投递时」递增（与异步路径一致），执行时若已有更新键投递则按过期处理
         final int gen = mInputGeneration.incrementAndGet();
-        return Boolean.TRUE.equals(withRimeContext(() ->
-                processKeyInner(value, (int) modifiers, isVirtual, gen)));
+        return Boolean.TRUE.equals(withRimeContext(() -> Rime.this.processKeyInner(value, (int) modifiers, isVirtual, gen)));
     }
 
     /**
-     * ★ 2026-12-02 做1：异步投递一个按键到引擎，主线程不等待（fire-and-forget）。
-     *
-     * <p>用于字母/数字这类「引擎几乎必然消费」的组词键：投递后立即返回，
-     * 引擎在后台线程处理，结果经 {@code emitResponse} 异步刷 UI。
-     * 若投递前已有更新的按键，本任务的 composition/candidate/status 会被
-     * {@link #emitResponse(int)} 的过期检查丢弃，只送 commit。
-     *
-     * <p>注意：调用方（{@code handleKey}）已乐观判定本键会被消费并返回 true，
-     * 这里只负责把键送进引擎，不返回消费结果。
+     * ★ 2026-12-02 本地定制：异步投递一个按键到引擎，主线程不等待（fire-and-forget）。
+     * 用于字母/数字这类「引擎几乎必然消费」的组词键：投递后立即返回，引擎在后台线程处理，
+     * 结果经 emitResponse 异步刷 UI。过期键的 composition/candidate/status 会被丢弃，只送 commit。
      */
     public void processKeyAsync(int value, int modifiers, boolean isVirtual) {
         final int gen = mInputGeneration.incrementAndGet();
-        boolean posted = dispatcher.post(() -> {
-            // 二次检查（与 withRimeContext 一致）：投递到执行之间可能撞上部署/销毁窗口，
-            // 此时 JNI 不可安全调用，直接丢弃本键（部署中打字本就被暂停）。
+        boolean posted = dispatcher.tryDispatch(() -> {
             if (!isEngineAvailable()) {
                 if (BuildConfig.DEBUG) {
                     Log.w("rime", "processKeyAsync: engine unavailable, key dropped gen=" + gen
@@ -438,7 +636,10 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
                 }
                 return;
             }
-            processKeyInner(value, modifiers, isVirtual, gen);
+            synchronized (Rime.class) {
+                if (!isReady()) return;
+                processKeyInner(value, modifiers, isVirtual, gen);
+            }
         });
         if (!posted && BuildConfig.DEBUG) {
             Log.w("rime", "processKeyAsync: dispatcher not running, key dropped gen=" + gen
@@ -464,8 +665,7 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
     @Override
     public boolean processKey(KeyValue value, KeyModifiers modifiers, boolean isVirtual) {
         final int gen = mInputGeneration.incrementAndGet();
-        return Boolean.TRUE.equals(withRimeContext(() ->
-                processKeyInner(value.getValue(), modifiers.toInt(), isVirtual, gen)));
+        return Boolean.TRUE.equals(withRimeContext(() -> processKeyInner(value.getValue(), modifiers.toInt(), isVirtual, gen)));
     }
 
     @Override
@@ -596,6 +796,170 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
         return withRimeContext(() -> new RimeSchema(getCurrentRimeSchema()));
     }
 
+    public MenuSnapshot menuSnapshot() {
+        return menuSnapshot(java.util.Collections.emptySet());
+    }
+    public MenuSnapshot menuSnapshot(java.util.Set<String> requested) {
+        final java.util.Set<String> names=new java.util.LinkedHashSet<>(requested);
+        return withRimeContext(() -> {
+            String id=getCurrentRimeSchema();
+            RimeSchema schema=schemaCached;
+            if(schema==null||!id.equals(schema.getSchemaId()))schema=new RimeSchema(id);
+            return new MenuSnapshot(id,getRimeSchemaList(),schema.getSwitches(),names,
+                    name -> Config.CLOUD_INPUT_OPTION.equals(name) ? Config.isCloudInput()
+                            : Config.AI_CLOUD_INPUT_OPTION.equals(name) ? Config.isAiCloudInput()
+                            : Config.CLOUD_HISTORY_OPTION.equals(name) ? Config.isCloudHistory() : getRimeOption(name));
+        });
+    }
+
+    public boolean toggleMenuSwitch(String schemaId,int index) {
+        return Boolean.TRUE.equals(withRimeContext(() -> {
+            if(!schemaId.equals(getCurrentRimeSchema()))return false;
+            RimeSchema schema=schemaCached;
+            if(schema==null||!schemaId.equals(schema.getSchemaId()))schema=new RimeSchema(schemaId);
+            java.util.List<RimeSchema.Switch> switches=schema.getSwitches();
+            if(index<0||index>=switches.size()||!MenuSwitches.visible(switches.get(index)))return false;
+            MenuSwitches.toggle(switches.get(index),Rime::getRimeOption,Rime::setRimeOption);
+            emitResponse();return true;
+        }));
+    }
+
+    public com.osfans.trime.cloud.CloudInputSnapshot cloudInputSnapshot() {
+        return cloudInputSnapshot(false);
+    }
+    public com.osfans.trime.cloud.CloudInputSnapshot cloudInputSnapshot(boolean includeAiCandidates) {
+        return withRimeContext(() -> {
+            RimeProto.Context context = getRimeContext();
+            return context == null ? null : new com.osfans.trime.cloud.CloudInputSnapshot(
+                    Config.getGroup(), getCurrentRimeSchema(), statusCached.getSchemaName(), context,
+                    getRimeOption("ascii_mode"), includeAiCandidates ? getRimeCandidates(0,24) : null);
+        });
+    }
+
+    /** Select an AI-ranked local candidate only while its exact input and index still match. */
+    public boolean selectAiCloudCandidate(String inputKey, int index, String text) {
+        return Boolean.TRUE.equals(withRimeContext(() -> {
+            RimeProto.Context context = getRimeContext();
+            if (context == null || index < 0 || index >= 24) return false;
+            com.osfans.trime.cloud.CloudInputSnapshot current = new com.osfans.trime.cloud.CloudInputSnapshot(
+                    Config.getGroup(),getCurrentRimeSchema(),context,getRimeOption("ascii_mode"));
+            if (!current.eligible || !current.key.equals(inputKey)) return false;
+            CandidateItem[] items = getRimeCandidates(index,1);
+            if (items == null || items.length != 1 || !text.equals(items[0].getText())) return false;
+            boolean learnedByTranslator = isCloudHistoryCandidate(index);
+            String selectedInput = getCloudHistoryCandidateInput(index);
+            boolean selected=selectRimeCandidate(index);
+            if (selected) {
+                // A local suggestion may consume only a prefix; do not associate
+                // its text with the unused suffix of the original composition.
+                if (!learnedByTranslator && !selectedInput.isEmpty()) saveCloudHistoryWord(current.schema, selectedInput, text);
+                else com.osfans.trime.cloud.CloudHistoryUpdates.changed();
+                emitResponse();
+            }
+            return selected;
+        }));
+    }
+
+    private static void applyCloudHistoryOptions() {
+        if (getRimeOption(Config.CLOUD_HISTORY_OPTION) != Config.isCloudHistory())
+            setRimeOption(Config.CLOUD_HISTORY_OPTION, Config.isCloudHistory());
+        // Session scoped so schema changes cannot clear the editor's privacy
+        // restriction; an uninitialized native session denies history by default.
+        if (getRimeOption("cloud_history_allowed") == cloudHistoryPrivate)
+            setRimeOption("cloud_history_allowed", !cloudHistoryPrivate);
+    }
+    public void refreshCloudHistoryOptions() {
+        withRimeContext(() -> { applyCloudHistoryOptions(); emitResponse(); return true; });
+    }
+    public void setCloudHistoryPrivate(boolean value) {
+        cloudHistoryPrivate = value;
+        withRimeContext(() -> { applyCloudHistoryOptions(); return true; });
+    }
+    /** Exact input validation and learning share the same engine dispatch. */
+    public void rememberCloudCandidate(String inputKey, String word) {
+        if (!Config.isCloudHistory() || cloudHistoryPrivate) return;
+        withRimeContext(() -> {
+            if (!Config.isCloudHistory() || cloudHistoryPrivate) return false;
+            RimeProto.Context context = getRimeContext();
+            if (context == null) return false;
+            com.osfans.trime.cloud.CloudInputSnapshot current = new com.osfans.trime.cloud.CloudInputSnapshot(
+                    Config.getGroup(), getCurrentRimeSchema(), context, getRimeOption("ascii_mode"));
+            if (!current.eligible || !current.key.equals(inputKey)) return false;
+            return saveCloudHistoryWord(current.schema, current.raw, word);
+        });
+    }
+    private boolean saveCloudHistoryWord(String schema, String raw, String word) {
+        if (!Config.isCloudHistory() || cloudHistoryPrivate) return false;
+        try {
+            if (updateCloudHistoryEntries(schema, new String[]{raw, word, "0"})) {
+                com.osfans.trime.cloud.CloudHistoryUpdates.changed();
+                return true;
+            }
+        } catch (Exception e) { Log.e("CloudHistory", "保存云词失败，方案：" + schema, e); }
+        Log.w("CloudHistory", "未能保存选中的云词，方案：" + schema);
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> android.widget.Toast.makeText(
+                appContext, "云词保存失败，请检查存储权限、可用空间和运行日志", android.widget.Toast.LENGTH_LONG).show());
+        return false;
+    }
+    private void requireCloudHistoryGroup(String groupPath) {
+        if (runningGroup == null || !runningGroup.getAbsolutePath().equals(groupPath)
+                || !Config.getUserDataDir().equals(groupPath))
+            throw new IllegalStateException("方案组已切换，请刷新云词库");
+    }
+    public SchemaItem[] cloudHistorySchemas(String groupPath) {
+        SchemaItem[] result = withRimeContext(() -> {
+            requireCloudHistoryGroup(groupPath);
+            Map<String, SchemaItem> schemas = new LinkedHashMap<>();
+            String current = getCurrentRimeSchema();
+            if (!current.startsWith(".")) schemas.put(current, new SchemaItem(current, statusCached.getSchemaName()));
+            for (SchemaItem item : getRimeSchemaList()) schemas.putIfAbsent(item.getId(), item);
+            for (String id : getCloudHistorySchemas()) schemas.putIfAbsent(id, new SchemaItem(id, id));
+            return schemas.values().toArray(new SchemaItem[0]);
+        });
+        if (result == null) throw new IllegalStateException("输入引擎尚未就绪或正在同步，请稍后刷新");
+        return result;
+    }
+    public List<com.osfans.trime.cloud.CloudHistoryDocument.Entry> cloudHistoryEntries(String groupPath, String schema) {
+        List<com.osfans.trime.cloud.CloudHistoryDocument.Entry> result = withRimeContext(() -> {
+            requireCloudHistoryGroup(groupPath);
+            return com.osfans.trime.cloud.CloudHistoryDocument.fromNative(getCloudHistoryEntries(schema));
+        });
+        if (result == null) throw new IllegalStateException("无法读取云词库，请确认引擎就绪且未在同步");
+        return result;
+    }
+    public boolean editCloudHistory(String groupPath, String schema,
+            com.osfans.trime.cloud.CloudHistoryDocument.Entry before,
+            com.osfans.trime.cloud.CloudHistoryDocument.Entry after) {
+        java.util.ArrayList<String> changes = new java.util.ArrayList<>();
+        if (before != null && (after == null || !before.code.equals(after.code) || !before.text.equals(after.text)))
+            java.util.Collections.addAll(changes, before.code, before.text, "-1");
+        if (after != null) java.util.Collections.addAll(changes, after.code, after.text, String.valueOf(after.count));
+        return mutateCloudHistory(groupPath, schema, changes.toArray(new String[0]));
+    }
+    public boolean importCloudHistory(String groupPath, String schema, List<com.osfans.trime.cloud.CloudHistoryDocument.Entry> entries) {
+        if (entries.size() > com.osfans.trime.cloud.CloudHistoryDocument.MAX_ENTRIES) return false;
+        java.util.ArrayList<String> changes = new java.util.ArrayList<>();
+        for (com.osfans.trime.cloud.CloudHistoryDocument.Entry entry : entries)
+            java.util.Collections.addAll(changes, entry.code, entry.text, String.valueOf(entry.count));
+        return mutateCloudHistory(groupPath, schema, changes.toArray(new String[0]));
+    }
+    private boolean mutateCloudHistory(String groupPath, String schema, String[] changes) {
+        return Boolean.TRUE.equals(withRimeContext(() -> {
+            requireCloudHistoryGroup(groupPath);
+            boolean saved = updateCloudHistoryEntries(schema, changes);
+            if (saved) {
+                com.osfans.trime.cloud.CloudHistoryUpdates.changed();
+                emitResponse();
+            }
+            return saved;
+        }));
+    }
+    private static synchronized native String[] getCloudHistorySchemas();
+    private static synchronized native String[] getCloudHistoryEntries(String schema);
+    private static synchronized native boolean updateCloudHistoryEntries(String schema, String[] entries);
+    private static synchronized native boolean isCloudHistoryCandidate(int index);
+    private static synchronized native String getCloudHistoryCandidateInput(int index);
+
     @Override
     public boolean commitComposition() {
         return Boolean.TRUE.equals(withRimeContext(() -> {
@@ -618,6 +982,7 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
     public void setRuntimeOption(String option, boolean value) {
         withRimeContext((Callable<String>) () -> {
             setRimeOption(option, value);
+            Config.updateFeedbackOption(option, getRimeOption(option));
             return null;
         });
     }
@@ -642,31 +1007,106 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
     // --- Private Helper Methods ---
 
     @SuppressLint("StringFormatIn//Timber")
-    public static void startRime(boolean fullCheck) {
-        DataManager.sync();
-        String sharedDataDir = DataManager.getSharedDataDir().getAbsolutePath();
-        String userDataDir = DataManager.getUserDataDir().getAbsolutePath();
-        //Timber.d(
-        //        String.format(Locale.CHINA,
-        //                "Starting rime with: sharedDataDir: %s userDataDir: %s fullCheck: %b",
-        //                sharedDataDir,
-        //                userDataDir,
-        //                fullCheck
-        //        )
-        //);
-        startupRime(sharedDataDir, userDataDir, BuildConfig.BUILD_VERSION_NAME, fullCheck);
+    public static synchronized void startRime(boolean fullCheck) {
+        startRime(fullCheck, null, null);
     }
 
-    /**
-     * ★ 2026-10-20：最近一次**非空**的原始输入串（如 "d" / "dope"）。
-     * <p>用途：提交时判断用户这次是打**简码**还是**全码**。提交键（空格/选重）处理完
-     * 会把输入清空，所以只在非空时覆盖，提交瞬间读到的就是刚打完的那串键。
-     * 由 {@code processKeyInner} 在 Rime 上下文锁内更新，主线程读它不抢锁。
-     */
-    private volatile String lastRawInput = "";
+    private static void startRime(boolean fullCheck, Rime owner,
+            java.util.function.Consumer<RimeOperationNotifications> started) {
+        RimeOperationController.Operation<RimeOperationNotifications> operation = beginDeployment(owner, fullCheck);
+        try {
+            if (started != null && operation.task != null) started.accept(operation.task);
+            DataManager.sync();
+            File group = DataManager.getUserDataDir();
+            DeploymentWorkspace workspace = new DeploymentWorkspace(group, UUID.randomUUID().toString());
+            workspace.recover();
+            workspaceCleanup.execute(() -> cleanRetired(group));
+            if (owner != null) owner.runningGroup = group;
+            // Workspaces from before A/B deployment have no transaction marker.
+            // Only a lifecycle owner can schedule a background build after READY.
+            if (!fullCheck && (owner != null || new File(group, ".trime-deploy/format-1").isFile())
+                    && new File(group, "build/default.yaml").isFile()) {
+                Config.resetFeedbackState();
+                if (!openCompiled(group)) throw new IOException("无法打开原工作区");
+                if (owner != null) owner.checkWorkspaceAfterStartup = workspaceNeedsUpdate();
+                operations.finish(operation.id, true, "已打开现有工作区");
+                return;
+            }
+            launchRime(DataManager.getSharedDataDir().getAbsolutePath(),
+                    group.getAbsolutePath(), BuildConfig.BUILD_VERSION_NAME,
+                    fullCheck, operation);
+        } catch (IOException e) {
+            operations.finish(operation.id, false, "工作区恢复失败：" + e);
+            throw new IllegalStateException(e);
+        } catch (RuntimeException | LinkageError e) {
+            operations.finish(operation.id, false, "部署无法完成：" + e);
+            throw e;
+        }
+    }
 
-    public String getLastRawInput() {
-        return lastRawInput;
+    private static RimeOperationController.Operation<RimeOperationNotifications> beginDeployment(
+            Rime owner, boolean fullCheck) {
+        return beginDeployment(owner, fullCheck, Config.getGroup());
+    }
+
+    private static RimeOperationController.Operation<RimeOperationNotifications> beginDeployment(
+            Rime owner, boolean fullCheck, String group) {
+        RimeOperationNotifications task = fullCheck
+                ? RimeOperationNotifications.deployment(LuaApplication.getInstance(), group) : null;
+        RimeOperationController.Operation<RimeOperationNotifications> operation = operations.begin(owner, false, task);
+        if (task != null) {
+            task.started();
+            task.stage("准备部署引擎");
+        }
+        return operation;
+    }
+
+    private static void launchRime(String sharedDir, String userDir, String version, boolean fullCheck,
+            RimeOperationController.Operation<RimeOperationNotifications> operation) {
+        try {
+            Config.resetFeedbackState();
+            boolean started = startupRimeForOperation(sharedDir, userDir, version, fullCheck, operation.id, false);
+            if (!started) {
+                // A normal startup may need no maintenance. An explicit full deployment must start.
+                operations.finish(operation.id, !fullCheck && operation.task == null,
+                        fullCheck ? "部署未启动，无法完成引擎初始化，请检查执行记录" : "引擎未启动维护任务");
+            } else {
+                scheduleOperationCheck(operation);
+            }
+        } catch (RuntimeException | LinkageError e) {
+            operations.finish(operation.id, false, "引擎初始化失败：" + e);
+            throw e;
+        }
+    }
+
+    /** A single queued check per operation; long native work never causes an assumed success. */
+    private static void scheduleOperationCheck(RimeOperationController.Operation<RimeOperationNotifications> operation) {
+        if (!operations.matches(operation.id)) return;
+        operationChecks.schedule(() -> {
+            if (!operations.matches(operation.id)) return;
+            Runnable check = () -> {
+                try {
+                    synchronized (Rime.class) {
+                        if (!operations.matches(operation.id)) return;
+                        int state = getRimeMaintenanceState(operation.id);
+                        if (state == NATIVE_SUCCESS || state == NATIVE_FAILURE) operations.nativeFinished(operation.id, state == NATIVE_SUCCESS);
+                        else if (state != NATIVE_PREPARING && state != NATIVE_RUNNING) {
+                            operations.finish(operation.id, false,
+                                    "部署状态异常：引擎维护已停止或被替换，未收到完整的结束回调");
+                        }
+                    }
+                } catch (RuntimeException | LinkageError e) {
+                    operations.finish(operation.id, false, "无法确认引擎任务状态：" + e);
+                }
+                scheduleOperationCheck(operation);
+            };
+            if (operation.owner instanceof Rime) {
+                Rime owner = (Rime) operation.owner;
+                if (!owner.dispatcher.tryDispatch(check)) {
+                    operations.finish(operation.id, false, "引擎工作队列已关闭，任务跟踪已中断");
+                }
+            } else check.run();
+        }, 5, TimeUnit.SECONDS);
     }
 
     private boolean processKeyInner(int value, int modifiers, boolean isVirtual, int gen) {
@@ -698,20 +1138,15 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
         }
     }
 
+    public String getLastRawInput() {
+        return lastRawInput;
+    }
+
     public void emitResponse() {
         emitResponse(Rime.getRimeCommit());
     }
 
-    /**
-     * ★ 2026-12-02 做1：带代际的响应发射。{@code gen} 为投递该键时的代际，
-     * 执行时若 {@code mInputGeneration} 已前进（更新的键已投递），本键即为过期键。
-     *
-     * <p>过期键的处理：commit 始终发送（提交是最终态，不可丢），
-     * composition / candidate / status 刷新则丢弃 —— 后面更新的键会发来最新状态，
-     * 避免「旧键的候选覆盖新键」的闪变。
-     *
-     * @param gen 投递代际；-1 表示不检查过期（非按键路径，如选字/模拟按键）。
-     */
+    /** ★ 2026-12-02：带代际的响应发射。gen 为投递该键时的代际；-1 表示不检查过期。 */
     public void emitResponse(int gen) {
         emitResponse(Rime.getRimeCommit(), gen);
     }
@@ -749,9 +1184,49 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
     }
 
     public static void handleRimeMessage(int type, Object[] params) {
+        RimeDeploymentService.LogChannel channel = workerLogs;
+        if (channel != null) {
+            if (type == 10) channel.nativeLog(params);
+            return;
+        }
+        // JNI forwards task stages and native errors; preserve severity for unrecognized errors.
+        if (type == 10) {
+            long id = callbackOperationId(params, 2);
+            RimeOperationNotifications current = operations.task(id);
+            boolean error = params != null && params.length > 1 && "error".equals(params[1]);
+            // Automatic startup normally stays silent, but initialization errors need a result too.
+            if (current == null && error) current = ensureOperationTask(id);
+            if (current != null && params.length > 0) {
+                String source = params.length > 3 ? String.valueOf(params[3]) : (error ? "E" : "I");
+                boolean progress = params.length <= 4 || !"raw".equals(params[4]);
+                current.onEngineLog(String.valueOf(params[0]), error, source, progress);
+            }
+            return;
+        }
         // 1. 调用静态工厂方法创建消息
         RimeMessage<?> message = RimeMessage.nativeCreate(type, params);
 
+        if (message instanceof RimeMessage.DeployMessage) {
+            long id = callbackOperationId(params, 1);
+            if (!operations.matches(id)) return;
+            RimeMessage.DeployMessage.State state = ((RimeMessage.DeployMessage) message).getData();
+            // Process the operation before UI listeners, including while the service is closing.
+            if (state == RimeMessage.DeployMessage.State.Start) {
+                RimeOperationNotifications task = ensureOperationTask(id);
+                RimeOperationController.Operation<RimeOperationNotifications> operation = operations.current();
+                if (task != null && operation != null && operation.id == id && !operation.synchronization) {
+                    task.stage("生成 OpenCC 转换词典");
+                    OpenCCDictManager.buildOpenCCDict();
+                }
+            } else {
+                operations.nativeFinished(id, state == RimeMessage.DeployMessage.State.Success);
+            }
+        }
+
+        dispatchMessage(message);
+    }
+
+    private static void dispatchMessage(RimeMessage<?> message) {
         // 2. 日志记录 (//Timber 在 Java 中推荐使用占位符或字符串拼接)
         //Timber.d("Handling %s", message);
 
@@ -759,23 +1234,40 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
         // 假设 rimeMessageHandlers 是一个 List<Consumer<RimeMessage<?>>>
         // 或者类似的函数式接口集合
         for (Consumer<RimeMessage<?>> handler : rimeMessageHandlers) {
-            handler.accept(message);
+            try { handler.accept(message); }
+            catch (RuntimeException e) { Log.e("rime", "Rime message listener failed", e); }
         }
 
         // 4. 发送到 Flow (MutableSharedFlow 的 tryEmit 在 Java 中可以直接调用)
         messageFlow_.tryEmit(message);
     }
 
+    private static long callbackOperationId(Object[] params, int index) {
+        if (params == null || params.length <= index) return 0;
+        try { return Long.parseLong(String.valueOf(params[index])); }
+        catch (NumberFormatException ignored) { return 0; }
+    }
+
+    private static RimeOperationNotifications ensureOperationTask(long id) {
+        return operations.attach(id, () -> {
+            RimeOperationController.Operation<RimeOperationNotifications> operation = operations.current();
+            RimeOperationNotifications task = operation.synchronization
+                    ? RimeOperationNotifications.synchronization(LuaApplication.getInstance(), Config.getGroup())
+                    : RimeOperationNotifications.deployment(LuaApplication.getInstance(), Config.getGroup());
+            task.started();
+            return task;
+        });
+    }
+
     public void handleRimeMessage(RimeMessage<?> message) {
         if (message instanceof RimeMessage.SchemaMessage) {
-            RimeMessage.SchemaMessage msg = (RimeMessage.SchemaMessage) message;
-            this.statusCached = getRimeStatus();
-            isComposing=statusCached.isComposing();
-            isAsciiMode =statusCached.isAsciiMode();
-            this.schemaCached = new RimeSchema(msg.getData().getId());
-         } else if (message instanceof RimeMessage.OptionMessage) {
+            applyCloudHistoryOptions();
+            RimeProto.Status status = getRimeStatus();
+            if (status != null) cacheInitialStatus(status);
+        } else if (message instanceof RimeMessage.OptionMessage) {
             RimeMessage.OptionMessage msg = (RimeMessage.OptionMessage) message;
             RimeProto.Status status = getRimeStatus();
+            if (status == null) return;
             isComposing=status.isComposing();
             this.statusCached = status;
             updateSchemaCached(status);
@@ -786,62 +1278,7 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
             }
 
         } else if (message instanceof RimeMessage.DeployMessage) {
-            RimeMessage.DeployMessage msg = (RimeMessage.DeployMessage) message;
-            // 部署开始/结束的消息。start ⇒ 维护线程确实起来了，把窗口延长到足够跑完全量部署；
-            // success/failure ⇒ 一个批次结束，安静 1.5s 后才真正放开（可能还有后续批次）。
-            if (msg.getData() == RimeMessage.DeployMessage.State.Start) {
-                cancelEngineRelease();
-                enterEngineDownWindow(180_000L);
-            } else {
-                scheduleEngineRelease(1500);
-                // 部署会重建 session，small_mode / float_mode 这类运行时 option 回到默认 false
-                com.osfans.trime.Config.resetCachedOptions();
-            }
-            Context context = LuaApplication.getInstance();
-            NotificationManager notificationManager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-            int notificationId = 1001; // 固定 ID 以便更新同一条通知
-            long startTime = SystemClock.elapsedRealtime(); // 记录起始点
-
-            if (msg.getData() == RimeMessage.DeployMessage.State.Start) {
-                OpenCCDictManager.buildOpenCCDict();
-
-                // 发送通知，并实时显示耗时
-                Notification notification = new NotificationCompat.Builder(context, "rime_deploy_channel")
-                        .setContentTitle("正在部署")
-                        .setContentText("请稍候...")
-                        .setSmallIcon(R.drawable.icon) // 替换为你的图标
-                        .setOngoing(true) // 设置为正在进行，防止被划掉
-                        .setUsesChronometer(true) // 核心：开启计时器
-                        .setWhen(System.currentTimeMillis())
-                        .build();
-                notificationManager.notify(notificationId, notification);
-
-            } else if (msg.getData() == RimeMessage.DeployMessage.State.Success) {
-                // 计算总耗时（秒）
-                long duration = (SystemClock.elapsedRealtime() - startTime) / 1000;
-
-                // 显示完成通知，并显示总耗时
-                Notification notification = new NotificationCompat.Builder(context, "rime_deploy_channel")
-                        .setContentTitle("部署成功")
-                        .setContentText("部署已完成，总耗时：" + duration + "秒")
-                        .setSmallIcon(R.drawable.icon) // 替换为你的图标
-                        .setOngoing(false) // 允许划掉
-                        .setUsesChronometer(false) // 停止计时
-                        .setTimeoutAfter(duration<5?1000:30000)
-                        .build();
-                notificationManager.notify(notificationId, notification);
-            } else if (msg.getData() == RimeMessage.DeployMessage.State.Failure) {
-                long duration = (SystemClock.elapsedRealtime() - startTime) / 1000;
-
-                // 显示失败通知，并显示总耗时
-                Notification notification = new NotificationCompat.Builder(context, "rime_deploy_channel")
-                        .setContentTitle("部署失败")
-                        .setContentText("部署过程中出现错误，已停止。耗时：" + duration + "秒")
-                        .setSmallIcon(R.drawable.icon) // 替换为你的图标
-                        .setOngoing(false)
-                        .build();
-                notificationManager.notify(notificationId, notification);
-            }
+            // The static native entry point already handled the matching operation exactly once.
 
         } else if (message instanceof RimeMessage.CompositionMessage) {
             RimeProto.Context.Composition data = ((RimeMessage.CompositionMessage) message).getData();
@@ -858,10 +1295,7 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
 
         } else if (message instanceof RimeMessage.StatusMessage) {
             RimeProto.Status status = ((RimeMessage.StatusMessage) message).getData();
-            this.statusCached = status;
-            isComposing=statusCached.isComposing();
-            isAsciiMode =statusCached.isAsciiMode();
-            updateSchemaCached(status);
+            if (status != null) cacheInitialStatus(status);
         }
     }
 
@@ -906,105 +1340,60 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
         };
         asciiSwitchTipsJob.set(scheduler.schedule(job, 1000L, TimeUnit.MILLISECONDS));
     }
-    // 1. 在类中定义一个成员变量来保存监听器
-    private final Rime.Consumer<RimeMessage<?>> mMessageHandler = this::handleRimeMessage;
+    // Schema/Option 可能在 Native 创建 session 的过程中回调。缓存查询延后到
+    // 当前 JNI 操作返回之后；不能在回调内再次触发 session 创建。
+    private final Rime.Consumer<RimeMessage<?>> mMessageHandler = this::onRimeMessage;
+
+    private void onRimeMessage(RimeMessage<?> message) {
+        if (closing) return;
+        // Native synchronization uses deploy notifications internally; its UI reports sync results.
+        if(syncing&&message instanceof RimeMessage.DeployMessage)return;
+        if (message instanceof RimeMessage.SchemaMessage || message instanceof RimeMessage.OptionMessage) {
+            if (isReady()) dispatcher.tryDispatch(() -> {
+                synchronized (Rime.class) {
+                    if (isReady()) handleRimeMessage(message);
+                }
+            });
+        } else {
+            handleRimeMessage(message);
+            // 若部署完成通知晚于 startupRime 返回，也在工作队列重新读取状态。
+            if (message instanceof RimeMessage.DeployMessage
+                    && ((RimeMessage.DeployMessage) message).getData() == RimeMessage.DeployMessage.State.Success
+                    && isReady()) {
+                dispatcher.tryDispatch(() -> {
+                    synchronized (Rime.class) {
+                        if (isReady()) publishCurrentStatus(readCurrentStatus());
+                    }
+                });
+            }
+        }
+    }
 
     public void startup() {
-        if (lifecycleImpl.getCurrentState() != RimeLifecycle.State.STOPPED) {
-            //Timber.w("Skip starting rime: not at stopped state!");
-            return;
-        }
-        if (appContext.isStorageAvailable()) {
-            // ★ 2026-11-27 自愈：进程重建（如切换 IME 回中文2）时先清理损坏的用户词库。
-            //   librime 打开损坏的 *.userdb 会在 LevelDb::Open → Fetch 里空指针 SIGSEGV
-            //   （进程被杀/异常退出会让 leveldb 未正常关闭，lost/ 积累损坏数据），
-            //   导致键盘无法唤起、必须进设置跑一次才恢复。见 repairCorruptedUserdb()。
-            repairCorruptedUserdb();
-            registerRimeMessageHandler(mMessageHandler);
-            lifecycleImpl.emitState(RimeLifecycle.State.STARTING);
-            dispatcher.start();
-        }
-    }
-
-    /**
-     * ★ 2026-11-27 自愈：启动前检测并隔离损坏的用户词库（leveldb）。
-     *
-     * <p>根因：vivo 后台限制杀掉 IME 进程 / 进程异常退出时，librime 的 *.userdb（leveldb）
-     * 来不及正常关闭，反复累积损坏（lost/ 目录里出现隔离的 log + MANIFEST）。
-     * 下次进程重建（从同文等 IME 切回中文2 会重建进程）打开损坏库，
-     * {@code UserDictionary::Load → LevelDb::Open → MetaFetch → Fetch} 空指针 SIGSEGV，
-     * 进程直接死亡 ⇒ 键盘无法唤起（用户只能"进设置跑一次"触发重建才恢复）。
-     *
-     * <p>检测条件：{@code *.userdb/lost/} 有隔离数据，或 {@code LOG} 含 corruption。
-     * 命中就把整个库改名 {@code <name>.corrupt.bak}（保留现场），librime 启动时自动重建空库
-     * （词频从零积累，但彻底避免启动崩溃）。
-     */
-    private void repairCorruptedUserdb() {
-        try {
-            File userDir = new File(Config.getUserDataDir());
-            File[] dirs = userDir.listFiles();
-            if (dirs == null) return;
-            for (File d : dirs) {
-                if (!d.isDirectory() || !d.getName().endsWith(".userdb")) continue;
-                boolean corrupt = false;
-                File lost = new File(d, "lost");
-                if (lost.isDirectory()) {
-                    String[] ls = lost.list();
-                    if (ls != null && ls.length > 0) corrupt = true;
-                }
-                if (!corrupt) {
-                    File log = new File(d, "LOG");
-                    if (log.isFile() && log.length() > 0) {
-                        byte[] buf = new byte[(int) Math.min(log.length(), 64 * 1024)];
-                        int n;
-                        try (FileInputStream in = new FileInputStream(log)) {
-                            n = in.read(buf);
-                        }
-                        if (n > 0) {
-                            String s = new String(buf, 0, n, "UTF-8");
-                            if (s.contains("Corruption") || s.contains("corruption")) corrupt = true;
-                        }
-                    }
-                }
-                if (corrupt) {
-                    File bak = new File(d.getParent(), d.getName() + ".corrupt.bak");
-                    if (bak.exists()) deleteRecursive(bak);
-                    if (d.renameTo(bak)) {
-                        engineLog("corrupted userdb quarantined -> " + bak.getName());
-                    }
-                }
+        synchronized (lifecycleLock) {
+            if (closing || lifecycleImpl.getCurrentState() != RimeLifecycle.State.STOPPED) return;
+            if (appContext.isStorageAvailable()) {
+                registerRimeMessageHandler(mMessageHandler);
+                lifecycleImpl.emitState(RimeLifecycle.State.STARTING);
+                dispatcher.start();
             }
-        } catch (Throwable t) {
-            engineLog("repairCorruptedUserdb error: " + t);
         }
-    }
-
-    private static void deleteRecursive(File f) {
-        if (f == null || !f.exists()) return;
-        File[] kids = f.listFiles();
-        if (kids != null) for (File k : kids) deleteRecursive(k);
-        //noinspection ResultOfMethodCallIgnored
-        f.delete();
     }
 
     public void finalize() {
-        if (lifecycleImpl.getCurrentState() != RimeLifecycle.State.READY) {
-            //Timber.w("Skip stopping rime: not at ready state!");
-            // ★ 2026-11-01：状态不是 READY 也要摘掉监听。旧服务的 handler 若残留在
-            //   static 的 rimeMessageHandlers 里，新实例的每条消息都会被它再处理一遍，
-            //   而它持有的 mRootInputView 早已随服务销毁 —— 轻则重复刷新，重则 NPE。
-            unregisterRimeMessageHandler(mMessageHandler);
-            return;
+        synchronized (lifecycleLock) {
+            if (lifecycleImpl.getCurrentState() == RimeLifecycle.State.STOPPED) return;
+            if (!closing) {
+                closing = true;
+                cancelBackground();
+                lifecycleImpl.emitState(RimeLifecycle.State.STOPPING);
+            }
         }
-        lifecycleImpl.emitState(RimeLifecycle.State.STOPPING);
-        //Timber.i("Rime finalize()");
-        List<Runnable> pendingJobs = dispatcher.stop();
-        if (!pendingJobs.isEmpty()) {
-            //Timber.w(pendingJobs.size() + " job(s) didn't get a chance to run!");
-        }
-        lifecycleImpl.emitState(RimeLifecycle.State.STOPPED);
+        operations.stop(this, "输入法正在关闭，任务跟踪已中断");
         unregisterRimeMessageHandler(mMessageHandler);
         scheduler.shutdownNow();
+        // 不能持有生命周期锁等待工作线程；STARTING 状态也必须完成清理。
+        dispatcher.stop();
     }
 
 
@@ -1014,88 +1403,191 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
         System.loadLibrary("rime_jni");
     }
 
-    private static final List<Consumer<RimeMessage<?>>> rimeMessageHandlers = new ArrayList<>();
+    // Read-only library metadata; available before the engine starts.
+    public static native String getLibrimeVersion();
+    public static native String getLuaVersion();
+    public static native String getOpenCCVersion();
 
+    // Callbacks may register/unregister on the UI thread while native Rime emits messages.
+    private static final CopyOnWriteArrayList<Consumer<RimeMessage<?>>> rimeMessageHandlers = new CopyOnWriteArrayList<>();
+
+    private static RimeProto.Status readCurrentStatus() {
+        try {
+            applyCloudHistoryOptions();
+            return getRimeStatus();
+        } catch (RuntimeException e) {
+            Log.w("rime", "Unable to read initial schema status", e);
+            return null;
+        }
+    }
+
+    private void cacheInitialStatus(RimeProto.Status status) {
+        if (status == null) return;
+        statusCached = status;
+        isComposing = status.isComposing();
+        isAsciiMode = status.isAsciiMode();
+        updateSchemaCached(status);
+    }
+
+    private void publishCurrentStatus(RimeProto.Status status) {
+        if (!isReady() || status == null || TextUtils.isEmpty(status.getSchemaId())) return;
+        // 使用 READY 前已取得的状态，不再从另一个线程触发首次 session 创建。
+        handleRimeMessage(7, new Object[]{status});
+        String name = TextUtils.isEmpty(status.getSchemaName()) ? status.getSchemaId() : status.getSchemaName();
+        handleRimeMessage(1, new Object[]{status.getSchemaId() + "/" + name});
+    }
+
+    // Preserve the public Java/Lua API; native work also receives its immutable task id.
     // init
-    public static native void startupRime(
+    public static synchronized void startupRime(
             String sharedDir,
             String userDir,
             String versionName,
             boolean fullCheck
-    );
+    ) {
+        launchRime(sharedDir, userDir, versionName, fullCheck, beginDeployment(null, fullCheck));
+    }
 
-    public static native void exitRime();
+    private static native boolean startupRimeForOperation(String sharedDir, String userDir,
+            String versionName, boolean fullCheck, long operationId, boolean compiledOnly);
+    private static native boolean workspaceNeedsUpdate();
+    private static native void recordWorkspaceUpdate();
 
-    public static native boolean deployRimeSchemaFile(String schemaFile);
+    private static boolean openCompiled(File group) {
+        return startupRimeForOperation(DataManager.getSharedDataDir().getAbsolutePath(), group.getAbsolutePath(),
+                BuildConfig.BUILD_VERSION_NAME, false, 0, true);
+    }
 
-    public static native boolean deployRimeConfigFile(
+    static void compileWorkspace(File user, String shared, long id, String importedSchema,
+            RimeDeploymentService.LogChannel channel) throws IOException {
+        workerLogs = channel;
+        try {
+            channel.event(RimeDeploymentService.STAGE, "后台编译方案与词库");
+            if (!startupRimeForOperation(shared, user.getAbsolutePath(), BuildConfig.BUILD_VERSION_NAME, true, id, false))
+                throw new IOException("引擎未能启动后台部署");
+            joinRimeMaintenance();
+            if (getRimeMaintenanceState(id) != NATIVE_SUCCESS) throw new IOException("引擎编译失败，请查看执行记录");
+            if (importedSchema != null && !new File(user, "build/" + importedSchema + ".schema.yaml").isFile()) {
+                // WorkspaceUpdate only visits enabled schemas and their dependencies.
+                channel.event(RimeDeploymentService.STAGE, "编译导入的方案：" + importedSchema);
+                if (!deployRimeSchemaFile(new File(user, importedSchema + ".schema.yaml").getAbsolutePath()))
+                    throw new IOException("导入方案编译失败：" + importedSchema);
+            }
+            channel.event(RimeDeploymentService.STAGE, "验证新工作区的输入方案");
+            SchemaItem[] schemas = getRimeSchemaList();
+            if (schemas.length == 0 || !new File(user, "build/default.yaml").isFile()) throw new IOException("没有生成可用的方案列表");
+            for (SchemaItem schema : schemas) {
+                String name = schema.getId();
+                try (RimeConfig config = RimeConfig.openSchema(name)) {
+                    if (!name.equals(config.getString("schema/schema_id")) || !selectRimeSchema(name)
+                            || !name.equals(getRimeStatus().getSchemaId())) throw new IOException("方案验证失败：" + name);
+                }
+            }
+        } finally {
+            try { exitRimeForOperation(); } finally { workerLogs = null; }
+        }
+    }
+
+    public static synchronized void exitRime() {
+        RimeOperationController.Operation<RimeOperationNotifications> operation = operations.current();
+        try { exitRimeForOperation(); }
+        finally {
+            if (operation != null) operations.finish(operation.id, false, "引擎已关闭，任务跟踪已中断");
+        }
+    }
+
+    private static native void exitRimeForOperation();
+
+    public static synchronized native boolean deployRimeSchemaFile(String schemaFile);
+
+    public static synchronized native boolean deployRimeConfigFile(
             String fileName,
             String versionKey
     );
 
-    public static native boolean syncRimeUserData();
+    public static synchronized boolean syncRimeUserData() {
+        if (operations.current() != null) return false;
+        RimeOperationNotifications task = RimeOperationNotifications.synchronization(
+                LuaApplication.getInstance(), Config.getGroup());
+        RimeOperationController.Operation<RimeOperationNotifications> operation = operations.begin(null, true, task);
+        task.started();
+        try {
+            boolean started = syncRimeUserDataForOperation(operation.id);
+            if (started) scheduleOperationCheck(operation);
+            else operations.finish(operation.id, false, "同步未启动，引擎正在维护，请稍后重试");
+            return started;
+        } catch (RuntimeException | LinkageError e) {
+            operations.finish(operation.id, false, "用户词库同步未能启动：" + e);
+            throw e;
+        }
+    }
+
+    private static native boolean syncRimeUserDataForOperation(long operationId);
+    private static native int getRimeMaintenanceState(long operationId);
+    private static native void joinRimeMaintenance();
+    private static native String getRimeSyncDirectory();
 
     // input
-    public static native boolean processRimeKey(
+    public static synchronized native boolean processRimeKey(
             int keycode,
             int mask
     );
 
-    public static native boolean commitRimeComposition();
+    public static synchronized native boolean commitRimeComposition();
 
-    public static native void clearRimeComposition();
+    public static synchronized native void clearRimeComposition();
 
     // output
-    public static native RimeProto.Commit getRimeCommit();
+    public static synchronized native RimeProto.Commit getRimeCommit();
 
-    public static native RimeProto.Context getRimeContext();
+    public static synchronized native RimeProto.Context getRimeContext();
 
-    public static native RimeProto.Status getRimeStatus();
+    public static synchronized native RimeProto.Status getRimeStatus();
 
     // runtime options
-    public static native void setRimeOption(
+    public static synchronized native void setRimeOption(
             String option,
             boolean value
     );
 
-    public static native boolean getRimeOption(String option);
+    public static synchronized native boolean getRimeOption(String option);
 
-    public static native SchemaItem[] getRimeSchemaList();
+    public static synchronized native SchemaItem[] getRimeSchemaList();
 
-    public static native String getCurrentRimeSchema();
+    public static synchronized native String getCurrentRimeSchema();
 
-    public static native boolean selectRimeSchema(String schemaId);
+    public static synchronized native boolean selectRimeSchema(String schemaId);
 
     // testing
-    public static native boolean simulateRimeKeySequence(String keySequence);
+    public static synchronized native boolean simulateRimeKeySequence(String keySequence);
 
-    public static native String getRimeRawInput();
+    public static synchronized native String getRimeRawInput();
 
-    public static native int getRimeCaretPos();
+    public static synchronized native int getRimeCaretPos();
 
-    public static native void setRimeCaretPos(int caretPos);
+    public static synchronized native void setRimeCaretPos(int caretPos);
 
-    public static native boolean selectRimeCandidateOnCurrentPage(int index);
+    public static synchronized native boolean selectRimeCandidateOnCurrentPage(int index);
 
-    public static native boolean deleteRimeCandidateOnCurrentPage(int index);
+    public static synchronized native boolean deleteRimeCandidateOnCurrentPage(int index);
 
-    public static native boolean selectRimeCandidate(int index);
+    public static synchronized native boolean selectRimeCandidate(int index);
 
-    public static native boolean forgetRimeCandidate(int index);
+    public static synchronized native boolean forgetRimeCandidate(int index);
 
-    public static native boolean changeRimeCandidatePage(boolean backward);
+    public static synchronized native boolean changeRimeCandidatePage(boolean backward);
 
-    public static native boolean highlightRimeCandidate(int index);
+    public static synchronized native boolean highlightRimeCandidate(int index);
 
-    public static native int getHighlightRimeCandidate();
+    public static synchronized native int getHighlightRimeCandidate();
 
-    public static native SchemaItem[] getAvailableRimeSchemaList();
+    public static synchronized native SchemaItem[] getAvailableRimeSchemaList();
 
-    public static native SchemaItem[] getSelectedRimeSchemaList();
+    public static synchronized native SchemaItem[] getSelectedRimeSchemaList();
 
-    public static native boolean selectRimeSchemas(String[] schemaIds);
+    public static synchronized native boolean selectRimeSchemas(String[] schemaIds);
 
-    public static native CandidateItem[] getRimeCandidates(
+    public static synchronized native CandidateItem[] getRimeCandidates(
             int startIndex,
             int limit
     );
@@ -1140,8 +1632,7 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
     }
 
     public static void registerRimeMessageHandler(Consumer<RimeMessage<?>> handler) {
-        if (rimeMessageHandlers.contains(handler)) return;
-        rimeMessageHandlers.add(handler);
+        rimeMessageHandlers.addIfAbsent(handler);
     }
 
     public static void unregisterRimeMessageHandler(Consumer<RimeMessage<?>> handler) {

@@ -65,6 +65,11 @@ public class ExpandedCandidateView extends LinearLayout {
     /** ★ 2026-12-05：右侧按钮栏的「退格」键（方案 A：夹在翻页 ▼ 与 全/单 之间）。 */
     private KeyView mBackspace;
 
+    public void invalidateAllKeys() {
+        if (mListView.isComputingLayout()) mListView.post(mAdapter::notifyDataSetChanged);
+        else mAdapter.notifyDataSetChanged();
+    }
+
     public ExpandedCandidateView(@NonNull Context context) {
         super(context);
         Style candidateStyle = ThemeManager.getStyle().getStyle("candidate");
