@@ -219,8 +219,19 @@ object KeyboardPreview {
 
     private fun emptyModel() = Model(emptyList(), null, 0xFFDDDDDD.toInt())
 
-    /** 读一个配色的 swatch：该样式 key 键的背景（9-patch/纯色）。 */
-    fun styleSwatch(styleId: String): StyleSwatch {
+    /**
+     * ★ 2026-12-20：配色缩略图缓存（内存 + SharedPreferences）。
+     *
+     * <p>原来每进一次「主题与定制」都要为每个配色执行一遍 main.lua（Q40 有 20+ 套、
+     * 每套 1300+ 行）只为取 key 的背景/颜色，每次打开都重新算，配色越多越慢。
+     * 缓存 key 带上文件修改时间，改了样式 lua 会自动失效；缓存的是「背景图路径 + 颜色」，
+     * Drawable 仍由 {@link #mCache} 按路径复用，进程重启后也能直接命中。
+     */
+    private val swatchCache = HashMap<String, StyleSwatch>()
+
+    private data class SwatchData(val bgPath: String?, val color: Int)
+
+    private fun computeSwatchData(styleId: String): SwatchData {
         return try {
             val themeGlobals = ThemeManager.getGlobals()
             val env = LuaTable()
@@ -232,11 +243,48 @@ object KeyboardPreview {
             val style = com.osfans.trime.theme.Style(env)
             val keyStyle = style.getKeyStyle("key")
             val bgName = runCatching { keyStyle.getTable().get("background") }.getOrNull()
-            val bg = resolveBg(keyStyle, bgName)
-            StyleSwatch(bg, keyStyle.getBackgroundColor())
+            var bgPath: String? = null
+            if (bgName != null && bgName.isstring()) {
+                val p = Config.findImagePath(bgName.tojstring())
+                if (p.isNotEmpty()) bgPath = p
+            }
+            SwatchData(bgPath, keyStyle.getBackgroundColor())
         } catch (_: Exception) {
-            StyleSwatch(null, 0xFFCCCCCC.toInt())
+            SwatchData(null, 0xFFCCCCCC.toInt())
         }
+    }
+
+    /** 读一个配色的 swatch：该样式 key 键的背景（9-patch/纯色）。带内存 + 磁盘缓存。 */
+    fun styleSwatch(styleId: String): StyleSwatch {
+        val theme = Config.getTheme()
+        val file = File(Config.getThemeDir(theme), "styles/$styleId/main.lua")
+        val cacheKey = file.absolutePath + "@" + file.lastModified()
+        swatchCache[cacheKey]?.let { return it }
+        // ① 复用名称解析那次 lua 顺带产出的 swatch（见 MenuAppearanceChoices.cacheSwatchFromEnv）
+        try {
+            val packed = com.osfans.trime.dialog.MenuAppearanceChoices.cachedSwatch(theme, styleId)
+            if (packed != null) {
+                val color = packed[1].toIntOrNull()
+                if (color != null) {
+                    val sw = StyleSwatch(if (packed[0].isNotEmpty()) cached(packed[0]) else null, color)
+                    swatchCache[cacheKey] = sw
+                    return sw
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        // ② 没有现成的：自己跑 lua 并写回磁盘（key 格式与 MenuAppearanceChoices 一致）
+        val prefKey = "style_swatch:" + cacheKey
+        val data = computeSwatchData(styleId)
+        val sw = StyleSwatch(data.bgPath?.let { cached(it) }, data.color)
+        swatchCache[cacheKey] = sw
+        try {
+            com.osfans.trime.util.Function.saveString(
+                com.androlua.LuaApplication.getInstance(), prefKey,
+                (data.bgPath ?: "") + "\u0000" + data.color)
+        } catch (_: Throwable) {
+        }
+        return sw
     }
 }
 

@@ -131,12 +131,13 @@ fun ThemeCustomizeScreen(onBack: () -> Unit) {
             }
             styles = list
             stylesLoading = false
-            // ④ 缩略图逐个补：每张算完立刻刷新（卡片先以纯色/灰底出现）
-            list.forEach { st ->
-                val sw = withContext(Dispatchers.IO) {
-                    runCatching { KeyboardPreview.styleSwatch(st.id) }.getOrNull()
+            // ④ 缩略图一次性取（命中缓存时几乎零耗时）；一次赋值，避免逐张刷新触发 N 次重组
+            swatches = withContext(Dispatchers.IO) {
+                val out = HashMap<String, KeyboardPreview.StyleSwatch>()
+                list.forEach { st ->
+                    runCatching { KeyboardPreview.styleSwatch(st.id) }.getOrNull()?.let { out[st.id] = it }
                 }
-                if (sw != null) swatches = swatches + (st.id to sw)
+                out
             }
         } else {
             stylesLoading = false
@@ -171,11 +172,12 @@ fun ThemeCustomizeScreen(onBack: () -> Unit) {
             }
             styles = list
             stylesLoading = false
-            list.forEach { st ->
-                val sw = withContext(Dispatchers.IO) {
-                    runCatching { KeyboardPreview.styleSwatch(st.id) }.getOrNull()
+            swatches = withContext(Dispatchers.IO) {
+                val out = HashMap<String, KeyboardPreview.StyleSwatch>()
+                list.forEach { st ->
+                    runCatching { KeyboardPreview.styleSwatch(st.id) }.getOrNull()?.let { out[st.id] = it }
                 }
-                if (sw != null) swatches = swatches + (st.id to sw)
+                out
             }
         }
     }

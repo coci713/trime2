@@ -3,6 +3,8 @@ package com.osfans.trime.dialog;
 import com.osfans.trime.Config;
 import com.osfans.trime.KeyboardState;
 import com.osfans.trime.editor.LuaPatchManager;
+import com.osfans.trime.theme.KeyStyle;
+import com.osfans.trime.theme.Style;
 import org.luaj.Globals;
 import org.luaj.LuaTable;
 import org.luaj.LuaValue;
@@ -90,9 +92,13 @@ public final class MenuAppearanceChoices {
         }catch(Throwable ignore){}
         Globals globals=JsePlatform.standardGlobals();globals.finder=AppearanceDialogSupport.finder(theme);
         LuaTable env=new LuaTable(),meta=new LuaTable();meta.set("__index",globals);env.setmetatable(meta);
-        try{globals.loadfilex(source.getAbsolutePath(),env).call();LuaPatchManager.applyFile(globals,env,source);}catch(Exception ignored){/* A broken optional name must not hide an installed choice. */}
+        boolean luaOk=false;
+        try{globals.loadfilex(source.getAbsolutePath(),env).call();LuaPatchManager.applyFile(globals,env,source);luaOk=true;}catch(Exception ignored){/* A broken optional name must not hide an installed choice. */}
         LuaValue name=env.get("name");String label=name.type()==LuaValue.TSTRING?name.tojstring().trim():"";
         String result=label.isEmpty()?fallback:label;
+        // ★ 2026-12-20：解析名称的这一次 lua 顺带把配色的 key 背景/颜色也取出来缓存，
+        //   省得「主题与定制」再为每个配色单独跑一遍 main.lua。
+        if(luaOk)cacheSwatchFromEnv(source,cacheKey,env);
         sNameCache.put(cacheKey,result);
         try{
             com.osfans.trime.util.Function.saveString(
@@ -100,6 +106,57 @@ public final class MenuAppearanceChoices {
         }catch(Throwable ignore){}
         return result;
     }
+    /** ★ 2026-12-20：配色 swatch（key 背景路径 + 颜色）缓存，与名称缓存同 key、同一次 lua 产出。 */
+    private static final java.util.Map<String,String> sSwatchCache=new java.util.HashMap<>();
+    private static final String SWATCH_SEP="\u0000";
+
+    /**
+     * 读已缓存的配色 swatch：返回 {bgPath, colorIntString}；没有则返回 null（不执行 lua）。
+     * 供「主题与定制」页的 KeyboardPreview.styleSwatch 直接复用。
+     */
+    public static String[] cachedSwatch(String theme,String styleId){
+        File source=new File(Config.getThemeDir(theme),"styles/"+styleId+"/main.lua");
+        String cacheKey=source.getAbsolutePath()+"@"+source.lastModified();
+        String packed=sSwatchCache.get(cacheKey);
+        if(packed==null){
+            try{
+                packed=com.osfans.trime.util.Function.loadString(
+                        com.androlua.LuaApplication.getInstance(),"style_swatch:"+cacheKey,null);
+            }catch(Throwable ignore){}
+            if(packed!=null)sSwatchCache.put(cacheKey,packed);
+        }
+        if(packed==null)return null;
+        int sep=packed.indexOf(SWATCH_SEP);
+        if(sep<0)return null;
+        String bgPath=packed.substring(0,sep);
+        String colorStr=packed.substring(sep+1);
+        if(colorStr.isEmpty())return null;
+        return new String[]{bgPath,colorStr};
+    }
+
+    /** 从已执行完的样式 env 里取 key 键的背景图路径与颜色，写内存 + 磁盘缓存。 */
+    private static void cacheSwatchFromEnv(File source,String cacheKey,LuaValue env){
+        try{
+            String path=source.getPath();
+            if(!path.contains("/styles/")&&!path.contains("\\styles\\"))return;
+            Style style=new Style(env);
+            KeyStyle keyStyle=style.getKeyStyle("key");
+            LuaValue bgName=keyStyle.getTable().get("background");
+            String bgPath="";
+            if(bgName!=null&&bgName.isstring()){
+                String p=Config.findImagePath(bgName.tojstring());
+                if(p!=null&&!p.isEmpty())bgPath=p;
+            }
+            int color=keyStyle.getBackgroundColor();
+            String packed=bgPath+SWATCH_SEP+color;
+            sSwatchCache.put(cacheKey,packed);
+            try{
+                com.osfans.trime.util.Function.saveString(
+                        com.androlua.LuaApplication.getInstance(),"style_swatch:"+cacheKey,packed);
+            }catch(Throwable ignore){}
+        }catch(Throwable ignore){}
+    }
+
     /** A detached menu or a removed resource must not change another mode's settings. */
     public boolean apply(Item item){
         if(!items.contains(item)||state!=Config.getKeyboardState()||!theme.equals(Config.getTheme(state)))return false;
