@@ -68,6 +68,41 @@ public final class MenuAppearanceChoices {
         return resourceName(themeId,new File(Config.getThemeDir(themeId),"main.lua"),themeId);
     }
     /**
+     * ★ 2026-12-20：并行解析多个样式的显示名（顺带把 swatch 也缓存了）。
+     * 每项 lua 各自独立 Globals/env，可并行；首次进某主题时把 N 次串行 lua 摊到多核上。
+     */
+    private static final java.util.concurrent.ExecutorService NAME_POOL =
+            java.util.concurrent.Executors.newFixedThreadPool(
+                    Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() - 1)),
+                    runnable -> {
+                        Thread t = new Thread(runnable, "style-name");
+                        t.setDaemon(true);
+                        return t;
+                    });
+
+    public static String[] styleNames(String theme,String[] ids){
+        if(ids==null)return new String[0];
+        String[] out=new String[ids.length];
+        if(ids.length<=2){
+            for(int i=0;i<ids.length;i++)out[i]=styleName(theme,ids[i]);
+            return out;
+        }
+        java.util.List<java.util.concurrent.Future<?>> futures=new java.util.ArrayList<>(ids.length);
+        for(int i=0;i<ids.length;i++){
+            final int idx=i;
+            futures.add(NAME_POOL.submit(()->{
+                try{out[idx]=styleName(theme,ids[idx]);}
+                catch(Throwable t){out[idx]=ids[idx];}
+            }));
+        }
+        for(java.util.concurrent.Future<?> f:futures){
+            try{f.get();}
+            catch(Throwable ignore){if(Thread.currentThread().isInterrupted())Thread.currentThread().interrupt();}
+        }
+        for(int i=0;i<out.length;i++)if(out[i]==null)out[i]=ids[i];
+        return out;
+    }
+    /**
      * ★★ 2026-12-19：名称两级缓存（进程内 Map + SharedPreferences），解决 Q40 换色菜单卡顿。
      *
      * <p>上游每打开一次配色菜单都会对每个样式执行一遍 main.lua 只为取一个 name。
@@ -103,12 +138,25 @@ public final class MenuAppearanceChoices {
         if(luaOk){
             cacheSwatchFromEnv(source,cacheKey,env);
             sNameCache.put(cacheKey,result);
-            try{
-                com.osfans.trime.util.Function.saveString(
-                        com.androlua.LuaApplication.getInstance(),prefKey,result);
-            }catch(Throwable ignore){}
+            savePrefReplacingOld("menu_appearance_name:",source.getAbsolutePath(),prefKey,result);
         }
         return result;
+    }
+    /**
+     * ★ 2026-12-20：写新缓存时顺手清掉同一文件旧修改时间留下的条目。
+     * 缓存 key 带 mtime，每编辑一次 lua 就会多一个永不过期的旧 key；不清的话首选项会只增不减。
+     */
+    private static void savePrefReplacingOld(String prefix,String sourcePath,String currentKey,String value){
+        try{
+            com.osfans.trime.util.Function.saveString(
+                    com.androlua.LuaApplication.getInstance(),currentKey,value);
+            android.content.SharedPreferences pref=com.osfans.trime.util.Function.getPref(
+                    com.androlua.LuaApplication.getInstance());
+            String base=prefix+sourcePath+"@";
+            for(String k:new java.util.ArrayList<>(pref.getAll().keySet())){
+                if(k.startsWith(base)&&!k.equals(currentKey))pref.edit().remove(k).apply();
+            }
+        }catch(Throwable ignore){}
     }
     /** ★ 2026-12-20：配色 swatch（key 背景路径 + 颜色）缓存，与名称缓存同 key、同一次 lua 产出。 */
     private static final java.util.Map<String,String> sSwatchCache=new java.util.concurrent.ConcurrentHashMap<>();
@@ -154,10 +202,7 @@ public final class MenuAppearanceChoices {
             int color=keyStyle.getBackgroundColor();
             String packed=bgPath+SWATCH_SEP+color;
             sSwatchCache.put(cacheKey,packed);
-            try{
-                com.osfans.trime.util.Function.saveString(
-                        com.androlua.LuaApplication.getInstance(),"style_swatch:"+cacheKey,packed);
-            }catch(Throwable ignore){}
+            savePrefReplacingOld("style_swatch:",source.getAbsolutePath(),"style_swatch:"+cacheKey,packed);
         }catch(Throwable ignore){}
     }
 

@@ -67,9 +67,10 @@ public class StyleDialog {
     /** ★ 2026-11-03：读<b>指定主题</b>的样式列表（配色与主题绑定）。 */
     public static List<StyleItem> loadItems(String themeId) {
         String[] rawStyleIds = Config.getStyles(themeId);
-        List<StyleItem> items = new ArrayList<>();
-        for (String id : rawStyleIds) {
-            items.add(new StyleItem(id, MenuAppearanceChoices.styleName(themeId, id)));
+        String[] names = MenuAppearanceChoices.styleNames(themeId, rawStyleIds);
+        List<StyleItem> items = new ArrayList<>(rawStyleIds.length);
+        for (int i = 0; i < rawStyleIds.length; i++) {
+            items.add(new StyleItem(rawStyleIds[i], names[i]));
         }
         OptionsDialog.LocaleComparator comparator = new OptionsDialog.LocaleComparator();
         items.sort((s1, s2) -> {
@@ -107,10 +108,11 @@ public class StyleDialog {
             String currentStyleId = Config.getStyle(state);
             String themeId = Config.getTheme(state);
 
-            // 2. 遍历并解析每个样式的显示名（两级缓存，见 MenuAppearanceChoices.resourceName）
-            List<StyleItem> styleItems = new ArrayList<>();
-            for (String id : rawStyleIds) {
-                styleItems.add(new StyleItem(id, MenuAppearanceChoices.styleName(themeId, id)));
+            // 2. 遍历并解析每个样式的显示名（两级缓存，见 MenuAppearanceChoices.resourceName；多套时并行跑 lua）
+            String[] names = MenuAppearanceChoices.styleNames(themeId, rawStyleIds);
+            List<StyleItem> styleItems = new ArrayList<>(rawStyleIds.length);
+            for (int i = 0; i < rawStyleIds.length; i++) {
+                styleItems.add(new StyleItem(rawStyleIds[i], names[i]));
             }
 
             // 3. 【核心】按显示名称进行本地化排序

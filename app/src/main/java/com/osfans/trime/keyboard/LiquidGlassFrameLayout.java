@@ -422,7 +422,6 @@ public class LiquidGlassFrameLayout extends FrameLayout {
             if (bg == null) return false;
             float dp = host.getResources().getDisplayMetrics().density;
             float[] radii = style.getCornerRadii(12);
-            float radius = Math.max(radii[0], Math.max(radii[1], Math.max(radii[2], radii[3])));
             float refraction = Math.max(0f, style.getFloat("glass_refraction", 12) * dp);
             float tint = clamp(style.getFloat("glass_tint", .12f), 0, 1);
             float bevel = clamp(style.getFloat("glass_bevel", 6), 1, 24) * dp;

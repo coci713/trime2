@@ -570,7 +570,9 @@ public class TrimeService extends InputMethodService {
     // ===== 实体键盘支持：设备检测 / 双容器搬移 / 候选刷新（移植自上游 1cd15d3）=====
 
     private boolean isActive() {
-        return sInstance == this;
+        // ★ 2026-12-20 恢复上游 1.0.7 的 !mDestroyed 判断：合并时丢了，
+        //   onDestroy 先置 mDestroyed=true 再清 sInstance，中间空窗期回调会误判还活着。
+        return !mDestroyed && sInstance == this;
     }
 
     /** 首页显式切换混合输入模式，不修改 Android 的全局设置。 */

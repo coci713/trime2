@@ -99,16 +99,26 @@ object KeyboardPreview {
     /** 解析当前主题当前键盘的布局（不含颜色）。每主题缓存一次。 */
     fun loadLayout(): LayoutSpec? {
         val id = resolveKeyboardId() ?: return null
-        return runCatching {
+        return try {
             val globals = JsePlatform.standardGlobals()
             globals.finder = KB_FINDER
             val func = globals.loadfilex(id + ".lua")
             if (!func.isfunction()) return null
-            func.call()
+            // ★ 2026-12-20：有些键盘 lua（如纯色 default.lua）顶层会 luajava.newInstance
+            //   造 RowKeyboardView 挂手势，在预览的临时 Globals 里会抛错；rows 在报错前
+            //   已经定义好，所以这里只隔离 call() 的异常，仍继续读 rows，预览不再空白。
+            try {
+                func.call()
+            } catch (t: Throwable) {
+                android.util.Log.w("KeyboardPreview", "keyboard lua threw (rows kept): $t")
+            }
             val rowsV = globals.get("rows")
             if (!rowsV.istable()) return null
             parseRows(globals, rowsV.checktable())
-        }.getOrNull()
+        } catch (t: Throwable) {
+            android.util.Log.w("KeyboardPreview", "loadLayout failed: $t")
+            null
+        }
     }
 
     private fun resolveKeyboardId(): String? {
