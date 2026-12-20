@@ -90,8 +90,10 @@ object KeyboardPreview {
     private val mCache = HashMap<String, Drawable?>()
 
     /** 缓存 Drawable：同一张图只解一次（Style.getDrawable 每次 new LuaBitmapDrawable）。 */
-    private fun cached(path: String): Drawable? = mCache.getOrPut(path) {
-        runCatching<Drawable?> { com.androlua.LuaBitmapDrawable(path) }.getOrNull()
+    private fun cached(path: String): Drawable? = synchronized(mCache) {
+        mCache.getOrPut(path) {
+            runCatching<Drawable?> { com.androlua.LuaBitmapDrawable(path) }.getOrNull()
+        }
     }
 
     /** 解析当前主题当前键盘的布局（不含颜色）。每主题缓存一次。 */
@@ -227,7 +229,7 @@ object KeyboardPreview {
      * 缓存 key 带上文件修改时间，改了样式 lua 会自动失效；缓存的是「背景图路径 + 颜色」，
      * Drawable 仍由 {@link #mCache} 按路径复用，进程重启后也能直接命中。
      */
-    private val swatchCache = HashMap<String, StyleSwatch>()
+    private val swatchCache = java.util.concurrent.ConcurrentHashMap<String, StyleSwatch>()
 
     private data class SwatchData(val bgPath: String?, val color: Int)
 

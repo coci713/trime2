@@ -84,6 +84,9 @@ fun ThemeCustomizeScreen(onBack: () -> Unit) {
     var animOn by remember { mutableStateOf(KeyEffects.isPressAnimEnabled(context)) }
     var glowOn by remember { mutableStateOf(KeyEffects.isGlowEnabled(context)) }
     val scope = rememberCoroutineScope()
+    // ★ 2026-12-20：异步加载代际。快速连点主题/配色时，旧协程返回的结果不允许覆盖新选择
+    val themeLoadGen = remember { java.util.concurrent.atomic.AtomicInteger(0) }
+    val previewGen = remember { java.util.concurrent.atomic.AtomicInteger(0) }
 
     /** 样式 main.lua 顶层写 `effects = {...}` 时，选中即同步两个效果开关。 */
     fun syncAppearanceFromStyle() {
@@ -95,8 +98,10 @@ fun ThemeCustomizeScreen(onBack: () -> Unit) {
 
     fun rebuildPreview() {
         val spec = layoutSpec
+        val gen = previewGen.incrementAndGet()
         scope.launch {
-            previewModel = withContext(Dispatchers.IO) { KeyboardPreview.build(spec) }
+            val model = withContext(Dispatchers.IO) { KeyboardPreview.build(spec) }
+            if (previewGen.get() == gen) previewModel = model
         }
     }
 
@@ -110,17 +115,24 @@ fun ThemeCustomizeScreen(onBack: () -> Unit) {
      * ④ 每张配色卡的缩略背景（最慢，逐个算、算一张刷一张）。
      */
     LaunchedEffect(Unit) {
+        val myGen = themeLoadGen.incrementAndGet()
         // ① 先用当前配色把键盘画出来
-        layoutSpec = withContext(Dispatchers.IO) {
+        val spec = withContext(Dispatchers.IO) {
             runCatching { KeyboardPreview.loadLayout() }.getOrNull()
         }
-        previewModel = withContext(Dispatchers.IO) { KeyboardPreview.build(layoutSpec) }
+        if (themeLoadGen.get() != myGen) return@LaunchedEffect
+        layoutSpec = spec
+        val pGen = previewGen.incrementAndGet()
+        val model = withContext(Dispatchers.IO) { KeyboardPreview.build(spec) }
+        if (previewGen.get() == pGen) previewModel = model
 
         // ② 主题列表
         if (ThemeDialog.isReady()) {
-            themes = withContext(Dispatchers.IO) {
+            val t = withContext(Dispatchers.IO) {
                 runCatching { ThemeDialog.loadItems() }.getOrDefault(emptyList())
             }
+            if (themeLoadGen.get() != myGen) return@LaunchedEffect
+            themes = t
         }
         loaded = true
 
@@ -129,16 +141,20 @@ fun ThemeCustomizeScreen(onBack: () -> Unit) {
             val list = withContext(Dispatchers.IO) {
                 runCatching { StyleDialog.loadItems(themeId) }.getOrDefault(emptyList())
             }
+            if (themeLoadGen.get() != myGen) return@LaunchedEffect
             styles = list
             stylesLoading = false
             // ④ 缩略图一次性取（命中缓存时几乎零耗时）；一次赋值，避免逐张刷新触发 N 次重组
-            swatches = withContext(Dispatchers.IO) {
+            val sw = withContext(Dispatchers.IO) {
                 val out = HashMap<String, KeyboardPreview.StyleSwatch>()
-                list.forEach { st ->
+                for (st in list) {
+                    if (themeLoadGen.get() != myGen) break
                     runCatching { KeyboardPreview.styleSwatch(st.id) }.getOrNull()?.let { out[st.id] = it }
                 }
                 out
             }
+            if (themeLoadGen.get() != myGen) return@LaunchedEffect
+            swatches = sw
         } else {
             stylesLoading = false
         }
@@ -157,28 +173,37 @@ fun ThemeCustomizeScreen(onBack: () -> Unit) {
             if (svc != null) svc.setTheme(id) else ThemeManager.setTheme(id)
         }
         syncAppearanceFromStyle()
+        val myGen = themeLoadGen.incrementAndGet()
         scope.launch {
             // 换主题：先把新布局画出来，再补配色列表与缩略图（同首屏策略）
-            layoutSpec = withContext(Dispatchers.IO) {
+            val spec = withContext(Dispatchers.IO) {
                 runCatching { KeyboardPreview.loadLayout() }.getOrNull()
             }
+            if (themeLoadGen.get() != myGen) return@launch
+            layoutSpec = spec
             styleId = Config.getStyle()
-            previewModel = withContext(Dispatchers.IO) { KeyboardPreview.build(layoutSpec) }
+            val pGen = previewGen.incrementAndGet()
+            val model = withContext(Dispatchers.IO) { KeyboardPreview.build(spec) }
+            if (previewGen.get() == pGen) previewModel = model
 
             stylesLoading = true
             swatches = emptyMap()
             val list = withContext(Dispatchers.IO) {
                 runCatching { StyleDialog.loadItems(id) }.getOrDefault(emptyList())
             }
+            if (themeLoadGen.get() != myGen) return@launch
             styles = list
             stylesLoading = false
-            swatches = withContext(Dispatchers.IO) {
+            val sw = withContext(Dispatchers.IO) {
                 val out = HashMap<String, KeyboardPreview.StyleSwatch>()
-                list.forEach { st ->
+                for (st in list) {
+                    if (themeLoadGen.get() != myGen) break
                     runCatching { KeyboardPreview.styleSwatch(st.id) }.getOrNull()?.let { out[st.id] = it }
                 }
                 out
             }
+            if (themeLoadGen.get() != myGen) return@launch
+            swatches = sw
         }
     }
 

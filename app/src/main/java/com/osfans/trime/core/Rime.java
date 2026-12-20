@@ -1390,7 +1390,10 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
             if (groups != null) {
                 for (File g : groups) if (g.isDirectory()) repairCorruptedUserdbIn(g);
             }
-            repairCorruptedUserdbIn(new File(Config.getUserDataDir()));
+            // 当前方案组一般就在 schemas/ 下，已扫过就不重复扫
+            File userDir = new File(Config.getUserDataDir());
+            File parent = userDir.getParentFile();
+            if (parent == null || !"schemas".equals(parent.getName())) repairCorruptedUserdbIn(userDir);
         } catch (Throwable t) {
             Log.w("rime", "repairCorruptedUserdb error: " + t);
         }

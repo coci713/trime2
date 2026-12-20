@@ -359,7 +359,7 @@ public class Style {
      * <p>字体只跟「字体文件名组合」有关、与配色无关，所以可以跨 KeyStyle 复用。
      * （★ 2026-12-19：合并 1.0.7 时被上游实现覆盖丢了，这里恢复。）
      */
-    private static final java.util.HashMap<String, Typeface> sFontCache = new java.util.HashMap<>();
+    private static final java.util.Map<String, Typeface> sFontCache = new java.util.concurrent.ConcurrentHashMap<>();
 
     public Typeface getFont(String key) {
         LuaValue n = get(key);

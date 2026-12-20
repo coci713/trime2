@@ -16,17 +16,10 @@ import com.osfans.trime.TrimeService;
 import com.osfans.trime.core.Rime;
 import com.osfans.trime.theme.ThemeManager;
 
-import org.luaj.Globals;
-import org.luaj.LuaTable;
-import org.luaj.LuaValue;
-import org.luaj.lib.jse.JsePlatform;
-
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 public class ThemeDialog {
     private AlertDialog mDialog; // 原 mDig

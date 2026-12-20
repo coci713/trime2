@@ -75,7 +75,7 @@ public final class MenuAppearanceChoices {
      * 本地老版本 StyleDialog 早有此缓存（见 2026-10-25 注释），合并时丢了，
      * 这里补回。缓存 key 带上文件修改时间，编辑了 lua 会自动失效。
      */
-    private static final java.util.Map<String,String> sNameCache=new java.util.HashMap<>();
+    private static final java.util.Map<String,String> sNameCache=new java.util.concurrent.ConcurrentHashMap<>();
 
     public static String resourceName(String theme,File source,String fallback){
         String cacheKey=source.getAbsolutePath()+"@"+source.lastModified();
@@ -98,16 +98,20 @@ public final class MenuAppearanceChoices {
         String result=label.isEmpty()?fallback:label;
         // ★ 2026-12-20：解析名称的这一次 lua 顺带把配色的 key 背景/颜色也取出来缓存，
         //   省得「主题与定制」再为每个配色单独跑一遍 main.lua。
-        if(luaOk)cacheSwatchFromEnv(source,cacheKey,env);
-        sNameCache.put(cacheKey,result);
-        try{
-            com.osfans.trime.util.Function.saveString(
-                    com.androlua.LuaApplication.getInstance(),prefKey,result);
-        }catch(Throwable ignore){}
+        // ★ 2026-12-20 修复：lua 执行失败时只返回 fallback，不写缓存——
+        //   否则一次偶发失败会把「id 当名字」永久写进内存+磁盘，改文件前一直显示错名。
+        if(luaOk){
+            cacheSwatchFromEnv(source,cacheKey,env);
+            sNameCache.put(cacheKey,result);
+            try{
+                com.osfans.trime.util.Function.saveString(
+                        com.androlua.LuaApplication.getInstance(),prefKey,result);
+            }catch(Throwable ignore){}
+        }
         return result;
     }
     /** ★ 2026-12-20：配色 swatch（key 背景路径 + 颜色）缓存，与名称缓存同 key、同一次 lua 产出。 */
-    private static final java.util.Map<String,String> sSwatchCache=new java.util.HashMap<>();
+    private static final java.util.Map<String,String> sSwatchCache=new java.util.concurrent.ConcurrentHashMap<>();
     private static final String SWATCH_SEP="\u0000";
 
     /**

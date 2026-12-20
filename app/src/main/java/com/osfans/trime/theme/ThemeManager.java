@@ -142,13 +142,16 @@ public class ThemeManager {
 
     public static void setTheme(String name) {
         styleEpoch++;   // ★ 2026-12-06：配色已变信号（浮层轮询比对用）。setTheme 内部会再调 setStyle，双保险。
-        clearKeyboardHeights();   // ★ 换主题 ⇒ 键盘文件全换，旧的"键盘级总高"声明作废
         Config.setTheme(name);
         loadTheme(name);
     }
 
     /** Reloading inherited settings must never turn them into explicit overrides. */
     public static void loadTheme(String name) {
+        // ★ 2026-12-20 修复：换主题 ⇒ 键盘文件全换，旧的"键盘级总高"声明作废。
+        //   原来只在 setTheme 里清，走对话框/菜单的 reloadTheme → loadTheme 路径不会清，
+        //   旧主题登记的键盘高度会残留在新主题上（比如 Q40 的 kb26 200dp 带到别的主题）。
+        clearKeyboardHeights();
         mStyle = null;
         mThemeName = name;
         mDefaultStyleName = "light";
