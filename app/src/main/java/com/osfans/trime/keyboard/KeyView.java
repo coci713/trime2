@@ -1123,7 +1123,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     private void hidePreview() {
         if (keyPreview == null) return;
         keyPreview.animate().cancel(); keyPreview.setVisibility(INVISIBLE);
-        if (previewLayer != null) previewLayer.hide(this);
+        if (previewLayer != null) previewLayer.hide(this, keyPreview);
     }
 
     private void updateTextColor(TextView view, boolean isPressed, KeyStyle style) {
