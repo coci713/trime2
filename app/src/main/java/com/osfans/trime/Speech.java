@@ -470,6 +470,14 @@ class Speech implements RecognitionListener, RecognizerListener {
             speech.stopListening();
     }
 
+    /**
+     * ★ 2026-12-22：后台预热语音连接（键盘弹出时由 TrimeService 调用）。
+     * 豆包引擎会先建好一条只握手、未建会话的连接放池里，点语音键时直接用它。
+     */
+    public void prewarm() {
+        if (vSpeech != null) vSpeech.prewarm();
+    }
+
     public void destroy() {
         if (mAudioRecorderHelper != null)
             mAudioRecorderHelper.release();

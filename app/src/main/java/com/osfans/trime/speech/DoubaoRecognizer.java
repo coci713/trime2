@@ -83,11 +83,10 @@ public class DoubaoRecognizer implements Recognizer {
     /** 保活周期：连接空闲时这个间隔内收不到任何帧就发一次 WS ping（也是空闲回收的检查点）。
      *  25s 远低于服务端连接超时，又比豆包 5s 轮询省电得多。 */
     private static final long IDLE_PING_MS = 25_000;
-    /** 复用前验证连接存活的等待上限（发 ping 等 pong）。 */
-    private static final long REUSE_VERIFY_MS = 2000;
-    /** 验证超时但连接没死、且空闲很短时直接复用（赌它活着）：别因服务端偶尔不回 pong
-     *  就把短间隔内的复用机会白白丢掉。 */
-    private static final long REUSE_OPTIMISTIC_MS = 10_000;
+    /** 握手慢于这个阈值（DNS+TCP+TLS+WS 全程）⇒ 清掉缓存的 IP，下次重新解析换一个节点。
+     *  实测正常 120~350ms，网络抖动时会飙到 2.4s（日志 ws connected 晚 2444ms），
+     *  那种情况多半是缓存 IP 那条路拥塞/半死，换解析一次比一直用它强。 */
+    private static final long SLOW_HANDSHAKE_MS = 800;
 
     // 公开常量（与豆包输入法 App 一致，aid=401734）
     private static final String APP_KEY = "OrnqKvSSrs";
@@ -112,6 +111,12 @@ public class DoubaoRecognizer implements Recognizer {
     private volatile boolean mStopped = false;
     private SSLSocket mSocket;
     private OutputStream mOut;
+    /** 正在握手的 socket（预热线程或会话线程）：cancel/destroy 时能立刻关掉打断阻塞读。 */
+    private volatile SSLSocket mHandshakeSock;
+    /** 预热线程是否在跑（单飞：同时只预热一条）。 */
+    private volatile boolean mWarming = false;
+    /** Speech 销毁后置位：迟到的预热结果直接丢弃，不再放进池。 */
+    private volatile boolean mDestroyed = false;
     private AudioRecord mRecorder;
     private Thread mRecvThread;
     private Thread mRecThread;
@@ -175,23 +180,23 @@ public class DoubaoRecognizer implements Recognizer {
         }
     }
 
-    // ---------------- 连接池（跨语音会话复用已握手的连接） ----------------
+    // ---------------- 连接池（预热未建会话的新连接） ----------------
     /**
-     * ★★ 2026-12-16：连接池 —— **语音会话结束不关连接，而是留池复用**。
+     * ★★ 2026-12-22：连接池 —— **预热「只握手、未建会话」的新连接**，不是复用旧会话连接。
      *
-     * <p>为什么：以前每说一句话都要从 DNS → TCP → TLS → WS 握手<b>整条走一遍</b>
-     * （正常 0.3~0.4s，走代理/网络抖动时 6~18s），四个环节每场全过一遍，
-     * 抖一下就整场失败 —— 用户感觉就是我们「网络不稳」。豆包输入法用的是
-     * SAMI Core 的连接池（反编译证据 `SAMICoreConnectPoolSetting`：
-     * {@code clientCnt=2} / {@code retryCnt=5} / {@code pollingIntervalTime=5000}），
-     * 常驻连接、随用随发，所以它稳。
+     * <p>为什么改：旧版（12-16）是「会话结束把用过的连接交回池」，但实测日志里 3 场正常
+     * 收尾（cancelled=false）从未出现 releaseToPool 的日志 —— 服务端收到 FinishTask 后
+     * 就关了连接，到 finally 时 alive 已是 false。协议上一条连接只服务一个任务，旧连接
+     * 不能复用。豆包输入法的连接池（反编译 `AsrFrontierXMode.FRONTIER_X_POOL` +
+     * `SdkImpl.launchPoolTask`）其实是**提前建好连接**，用户开口时零握手。
      *
-     * <p>这里做成<b>单槽</b>（语音串行，一次只说一句，一条够）+<b>懒复用</b>
-     * +<b>空闲回收</b>，不常驻常驻轮询（照抄豆包 5s 保活轮询会白耗电）：
+     * <p>这里做成<b>单槽预热</b>：
      * <ul>
-     *   <li>会话自然收尾（说完）⇒ 连接交回池，60s 内下句话直接复用，零握手。</li>
-     *   <li>60s 没人说话 ⇒ 连接被回收关断，低频使用时等于现在的行为，不多耗电。</li>
-     *   <li>取消/重启（{@link #cancel()}）⇒ <b>关连接</b>不留下，下回重连。</li>
+     *   <li>键盘弹出（TrimeService.onWindowShown/onStartInputView）或上一场结束/取消后
+     *       后台 openConn() 建好一条只完成 DNS+TCP+TLS+WS 101 握手的连接放 mPooled。</li>
+     *   <li>点语音键 ⇒ connect() 直接取它发 StartTask/StartSession，握手耗时 0。</li>
+     *   <li>用过的连接一律 closeConn()（服务端也会关）；60s 空闲仍由 recvLoop 回收；
+     *       键盘收起 destroy() 立刻关掉池里的那条。</li>
      * </ul>
      */
     private final class VoiceConn {
@@ -365,18 +370,31 @@ public class DoubaoRecognizer implements Recognizer {
         //   （mSocket 是实例字段），onEnd 又把语音键状态打回 DONE（正在录也变灰）。
         //   旧线程现在走 finally 的 stale 分支：只关自己的 mySocket，不碰新会话。
         mGen.incrementAndGet();
-        // ★ 2026-12-16：取消 = 用户彻底不说了 ⇒ 关掉本场连接（不留池复用，下回重连更稳）。
+        // ★ 2026-12-22：取消 = 关掉本场连接（服务端任务结束后连接也不能复用，
+        //   下一句靠「预热一条新连接」而不是旧会话连接），然后趁键盘还开着
+        //   后台预热下一条 —— 现实中大量会话都是「说完点光标/改字」触发 cancel，
+        //   这里不预热的话下一次点击又得完整握手。
         closeSessionConn();
         cleanup();
+        schedulePrewarm(400);
         // 用户主动取消：不弹错误提示，界面复位由 Speech.cancel() 负责
     }
 
     @Override
     public void destroy() {
+        mDestroyed = true;
         mRunning = false;
         closeSessionConn();
+        closeHandshakeSock();
         closePooled();   // 组件销毁：连池里待复用的连接也一并关掉
         cleanup();
+    }
+
+    /** 关掉正在握手中的 socket（打断阻塞的 connect/read），预热线程与会话线程共用。 */
+    private void closeHandshakeSock() {
+        SSLSocket s = mHandshakeSock;
+        mHandshakeSock = null;
+        closeQuietly(s);
     }
 
     @Override
@@ -546,14 +564,14 @@ public class DoubaoRecognizer implements Recognizer {
                 closeConn(myConn);
                 return;
             }
-            // ★ 2026-12-16：正常收尾 ⇒ 连接**不关**，交回池 60s 内复用（消掉下句话的握手）。
-            //   取消（mCancelled）⇒ 彻底关（用户不说了，下回重连更稳）。
+            // ★ 2026-12-22：用过的连接一律关掉，不再交回池。
+            //   实测日志（正常收尾 cancelled=false 的场次）从未出现过 releaseToPool 的
+            //   「conn released for reuse」—— 因为服务端收到 FinishTask 后就关了连接，
+            //   到 finally 时 alive 已是 false，releaseToPool 直接 return。协议上一条连接
+            //   只服务一个任务 ⇒ 复用旧会话连接不可行；改成「会话结束/取消后预热一条
+            //   全新连接（只握手、不建会话）」，下一句直接拿它发 StartTask，零握手等待。
             if (myConn != null) {
-                if (mCancelled) {
-                    closeConn(myConn);
-                } else {
-                    releaseToPool(myConn);
-                }
+                closeConn(myConn);
             } else if (mSocket != null) {
                 // connect() 没成功返回（握手失败抛异常）⇒ 半连接 socket 没登记进 conn，
                 //   不关会泄漏 fd。cancel 路径下 closeSessionConn 已关过、mSocket 已置空。
@@ -563,6 +581,8 @@ public class DoubaoRecognizer implements Recognizer {
             }
             cleanup();
             post(() -> mListener.onEnd());
+            // 正常收尾（说完自动结束 / 点停）⇒ 键盘还开着的话立刻预热下一条，供下句话复用
+            if (!mCancelled) schedulePrewarm(0);
         }
     }
 
@@ -1457,8 +1477,8 @@ public class DoubaoRecognizer implements Recognizer {
 
     // ---------------- WebSocket ----------------
     private void connect(Identity id, int gen) throws Exception {
-        // ★ 2026-12-16：先试复用池里的连接 —— 60s 内说完下句话，直接跳过 DNS+TLS+WS 握手。
-        //   这是「连续说话几乎不再重连」的关键（豆包连接池同款收益）。
+        // ★ 2026-12-22：先拿池里那条「已握手、未建会话」的预热连接 —— 跳过 DNS+TCP+TLS+WS
+        //   全流程（正常 120~350ms，抖动时 2.4s），首帧音频几乎不用排队补发。
         VoiceConn reused = tryReuseConn();
         if (reused != null) {
             mCurrConn = reused;
@@ -1466,49 +1486,55 @@ public class DoubaoRecognizer implements Recognizer {
             mOut = reused.out;
             mRecvThread = reused.recvThread; // 连接级 recvLoop 已常驻，不用重启
             reused.lastUsedAt = System.currentTimeMillis();
-            SpeechLog.i("connect: reused pooled conn (skip handshake)");
+            SpeechLog.i("connect: reused prewarmed conn (skip handshake)");
             return;
         }
+        VoiceConn conn = openConn(id);
+        mCurrConn = conn;
+        mSocket = conn.socket;
+        mOut = conn.out;
+        mRecvThread = conn.recvThread;
+    }
+
+    /**
+     * 新建一条完整握手的连接（DNS → TCP → TLS → WS 101），并启动连接级 recvLoop。
+     * <p>
+     * ★ 2026-12-22：不碰 mCurrConn/mOut 等会话字段，只返回 VoiceConn —— 这样预热线程
+     * 和会话线程可以同时各握各的手、互不覆盖（旧代码握手全写在 mSocket 字段上，
+     * 两个线程同时连会互相把对方的 socket 置空）。
+     */
+    private VoiceConn openConn(Identity id) throws Exception {
         String q = "device_id=" + id.deviceId + "&aid=" + AID;
         if (id.installId != null && !id.installId.isEmpty()) q += "&iid=" + id.installId;
         SSLSocketFactory f = (SSLSocketFactory) SSLSocketFactory.getDefault();
-        mSocket = null;   // 本次连接的结果只看下面；失败就保持 null（上层据此判失败）
-        // ★ 2026-10-28：原来是 f.createSocket(host, 443) —— 走系统默认连接超时，实测要卡
-        //   **6s 才失败**（代理 reset 时）。用户点完麦克风盯着橙色等 6 秒、期间一帧都没录。
-        //   改成显式超时：连不上就 6s 内报错，Speech 那边会自动重试。
-        // ★ 2026-10-28 二次修正：**DNS 单独做、带 IP 缓存**。本机 DNS（1.1.1.1:53）是走
-        //   代理转发的，代理一抖整个解析就失败（实测 UnknownHostException 要卡 6s，
-        //   连着重试三次就是 18s 的「连不上」）。现在解析成功一次就把 IP 记下来，
-        //   以后 DNS 挂了直接用缓存 IP 直连 —— TLS 仍按域名做 SNI + 证书校验，安全性不变。
-        // ★ 2026-10-28：先建普通 TCP（IPv4 优先、多地址依次尝试），再用**域名**包一层 TLS。
-        //   为什么要包一层而不是 createSocket() + setSSLParameters：后者没有 peerHost，
-        //   SNI 和证书主机名校验都得手工配，容易配错；createSocket(Socket, host, port, autoClose)
-        //   会让 JSSE 直接按 WS_HOST 做 SNI + 证书校验，行为跟原来的 createSocket(host, 443) 一致。
-        // ⚠️ 之前这里把 CONNECT_TIMEOUT_MS 当成端口传进去了（连到 4000 端口），导致
-        //   所有连接直接 EACCES 失败、语音完全不可用 —— 端口一律走常量 PORT。
+        long t0 = System.currentTimeMillis();
+        // ★ 2026-10-28：显式超时；DNS 单独做 + IP 缓存（见 connectAny）。
+        //   先建普通 TCP（IPv4 优先、多地址依次尝试），再用**域名**包一层 TLS（SNI+证书校验）。
+        // ⚠️ 端口一律走常量 PORT，别把超时常量当端口传（踩过）。
         // ★★ 2026-10-29：开着代理时绕开 VPN（详见 pickNonVpnNetwork 的注释）。
-        //   绑定到物理网络建 socket ⇒ 流量不进 tun；DNS 也在该网络上解析。
-        //   万一那个物理网络没外网（连着的 wifi 需要认证之类），退回默认（走 VPN）再试一次。
         android.net.Network nonVpn = pickNonVpnNetwork();
         SpeechLog.i("connect: bypassVpn=" + (nonVpn != null));
+        SSLSocket sock = null;
         try {
-            mSocket = connectAny(nonVpn, f);
-        } catch (Exception e) {
-            if (nonVpn == null) throw e;
-            String msg = String.valueOf(e.getMessage());
-            if (msg.contains("EPERM") || msg.contains("Operation not permitted")) {
-                // 代理不允许绕过（VpnTransportInfo.bypassable=false）⇒ 系统禁止绑定底层网络。
-                // 这是配置问题，App 侧无解，冷却 60s 别再白试；用户打开「允许绕过」后自动恢复。
-                mBindFailUntil = System.currentTimeMillis() + 60_000;
-                SpeechLog.e("bypass vpn blocked by vpn policy (bypassable=false),"
-                        + " cooldown 60s; 代理 App 里打开「允许绕过 VPN」或把本应用加入直连名单");
+            try {
+                sock = connectAny(nonVpn, f);
+            } catch (Exception e) {
+                if (nonVpn == null) throw e;
+                String msg = String.valueOf(e.getMessage());
+                if (msg.contains("EPERM") || msg.contains("Operation not permitted")) {
+                    // 代理不允许绕过（VpnTransportInfo.bypassable=false）⇒ 系统禁止绑定底层网络。
+                    // 这是配置问题，App 侧无解，冷却 60s 别再白试。
+                    mBindFailUntil = System.currentTimeMillis() + 60_000;
+                    SpeechLog.e("bypass vpn blocked by vpn policy (bypassable=false),"
+                            + " cooldown 60s; 代理 App 里打开「允许绕过 VPN」或把本应用加入直连名单");
+                }
+                SpeechLog.e("bypass vpn failed, fallback to default: " + msg);
+                sock = connectAny(null, f);
             }
-            SpeechLog.e("bypass vpn failed, fallback to default: " + msg);
-            mSocket = connectAny(null, f);
-        }
-        mSocket.setSoTimeout(0);
-        OutputStream os = mSocket.getOutputStream();
-        InputStream is = mSocket.getInputStream();
+            mHandshakeSock = sock;   // cancel/destroy 可随时关掉它打断下面的阻塞读
+            sock.setSoTimeout(0);
+            OutputStream os = sock.getOutputStream();
+            InputStream is = sock.getInputStream();
         String key = Base64.encodeToString(randomBytes(16), Base64.NO_WRAP);
         StringBuilder req = new StringBuilder();
         req.append("GET ").append(WS_PATH).append("?").append(q).append(" HTTP/1.1\r\n");
@@ -1526,9 +1552,8 @@ public class DoubaoRecognizer implements Recognizer {
 
         byte[] head = new byte[4096];
         int off = 0, total = 0;
-        // ★ 2026-10-28：握手响应给个上限，别无限期挂着（soTimeout=0 会一直阻塞，
-        //   界面就一直橙色、麦克风却还没起来）。超时 → 抛错 → 上层自动重试。
-        mSocket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
+        // 握手响应给个上限，别无限期挂着。超时 → 抛错 → 上层自动重试。
+        sock.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
         while (off < head.length) {
             int n = is.read(head, off, head.length - off);
             if (n <= 0) break;
@@ -1538,23 +1563,30 @@ public class DoubaoRecognizer implements Recognizer {
                     && head[total - 2] == '\r' && head[total - 1] == '\n') break;
         }
         String resp = new String(head, 0, total, StandardCharsets.UTF_8);
-        mSocket.setSoTimeout(0);   // 握手过了：恢复常驻阻塞读（recvLoop 自己管生命周期）
-        // ⚠️ 别用 contains("101") 判断握手成功（其它响应头里也可能出现这三个字符），
-        //    认 HTTP 状态行里的 " 101 "。
+        sock.setSoTimeout(0);   // 握手过了：恢复常驻阻塞读（recvLoop 自己管生命周期）
+        // ⚠️ 别用 contains("101") 判断握手成功，认 HTTP 状态行里的 " 101 "。
         String statusLine = resp.split("\r\n")[0];
         if (!statusLine.contains(" 101 "))
             throw new RuntimeException("WebSocket 握手失败: " + statusLine);
-        Log.i(TAG, "ws connected: " + resp.split("\r\n")[0]);
-        // ★ 2026-12-16：关 Nagle（对齐豆包 native 栈的默认行为）。
-        //   实时音频是 50 帧/秒的小包，Nagle 开启时会攒包等 ACK 再发，网络一抖
-        //   帧间隔就变不均匀（用户感觉「卡一下」）。对实时流这是明确负担。
-        mSocket.setTcpNoDelay(true);
-        VoiceConn conn = new VoiceConn(mSocket, is, os);
-        mCurrConn = conn;
-        mOut = os;
+        Log.i(TAG, "ws connected: " + statusLine);
+        // 关 Nagle（对齐豆包 native 栈默认行为）：实时音频是 50 帧/秒的小包。
+        sock.setTcpNoDelay(true);
+        long dt = System.currentTimeMillis() - t0;
+        if (dt > SLOW_HANDSHAKE_MS) {
+            // 握手慢（多为缓存 IP 那条路拥塞/半死）⇒ 清缓存，下次重新解析换节点
+            saveHostIp("");
+            SpeechLog.i("connect slow " + dt + "ms (> " + SLOW_HANDSHAKE_MS + "ms), clear cached ip");
+        }
+        VoiceConn conn = new VoiceConn(sock, is, os);
         conn.recvThread = new Thread(() -> recvLoop(conn), "DoubaoASR-Recv");
-        mRecvThread = conn.recvThread;   // 仅记录引用；线程生命周期归连接管（见 VoiceConn）
         conn.recvThread.start();
+        return conn;
+        } catch (Exception e) {
+            closeQuietly(sock);
+            throw e;
+        } finally {
+            if (mHandshakeSock == sock) mHandshakeSock = null;
+        }
     }
 
     private byte[] randomBytes(int n) {
@@ -2042,48 +2074,84 @@ public class DoubaoRecognizer implements Recognizer {
         return buf;
     }
 
-    // ---------------- 连接池操作（2026-12-16） ----------------
+    // ---------------- 预热连接池（2026-12-22 重做） ----------------
+    //
+    // ★★ 2026-12-22：旧版「会话结束把用过的连接交回池」实测一次都没命中：
+    //   日志里 3 场正常收尾（cancelled=false）从未出现 releaseToPool 的日志 ——
+    //   服务端收到 FinishTask 后就把连接关了，到 finally 时 alive 已是 false。
+    //   协议上一条连接只服务一个任务，所以旧会话连接根本不能复用。
+    //   现在改成「**预热全新连接**」：键盘弹出 / 会话结束后，后台先建好一条只完成
+    //   DNS+TCP+TLS+WS 握手、**还没 StartTask** 的连接放池里（豆包输入法
+    //   FRONTIER_X_POOL + launchPoolTask 同款思路）；用户点语音键时直接拿它发
+    //   StartTask/StartSession，握手耗时为 0，先开麦期间攒的音频只有几帧。
+    //   空闲 60s 仍由 recvLoop 回收（POOL_IDLE_MS），键盘收起 destroy() 时立刻关掉。
 
     /**
-     * 试着拿池里那条连接复用（跳过 DNS+TLS+WS 握手）。
+     * 后台预热一条新连接（单飞、不阻塞调用方）。键盘弹出、会话结束/取消后调用。
+     */
+    @Override
+    public void prewarm() {
+        if (mDestroyed || mRunning) return;
+        VoiceConn p = mPooled;
+        if (p != null && p.alive) return;   // 池里已经有一条热的
+        if (mWarming) return;
+        mWarming = true;
+        new Thread(() -> {
+            long t0 = System.currentTimeMillis();
+            VoiceConn c = null;
+            try {
+                Identity id = ensureIdentity();
+                c = openConn(id);
+                long dt = System.currentTimeMillis() - t0;
+                if (mDestroyed) {
+                    closeConn(c);
+                    SpeechLog.i("pool: prewarm discarded (destroyed)");
+                    return;
+                }
+                VoiceConn prev = mPooled;
+                mPooled = c;
+                closeConn(prev);   // 单槽：极端并发残留的旧的一条关掉
+                SpeechLog.i("pool: prewarm ready in " + dt + "ms");
+            } catch (Throwable e) {
+                if (c != null) closeConn(c);
+                SpeechLog.e("pool: prewarm failed: " + e.getMessage());
+            } finally {
+                mWarming = false;
+            }
+        }, "DoubaoASR-Warm").start();
+    }
+
+    /** 延迟一点再预热（cancel 路径用：避免「取消后立刻重启」时白预热一条）。 */
+    private void schedulePrewarm(long delayMs) {
+        if (mDestroyed) return;
+        if (delayMs <= 0) {
+            prewarm();
+            return;
+        }
+        android.os.Handler h = mService.getHandler();
+        if (h != null) h.postDelayed(this::prewarm, delayMs);
+        else prewarm();
+    }
+
+    /**
+     * 从池里取出预热好的连接（已握手、未建会话）。
      *
-     * @return 可复用的连接；没有可复用的（为空/已死/空闲超时/验证不过）⇒ null，调用方走全新握手
+     * @return 可用的连接；没有（为空 / 已死 / 空闲超时）⇒ null，调用方走全新握手
      */
     private VoiceConn tryReuseConn() {
         VoiceConn c = mPooled;
-        mPooled = null;   // 先摘出来，避免复验期间被别的线程误用
+        mPooled = null;   // 先摘出来，避免被别的线程误用
         if (c == null) return null;
         long idle = System.currentTimeMillis() - c.lastUsedAt;
         if (!c.alive || idle > POOL_IDLE_MS) {
-            SpeechLog.i("pool: discard (alive=" + c.alive + ", idle=" + idle + "ms)");
+            SpeechLog.i("pool: discard prewarmed (alive=" + c.alive + ", idle=" + idle + "ms)");
             closeConn(c);
             return null;
         }
-        // 验证连接真的活着：发 ping 等 pong。别拿「上次成功过」当依据 ——
-        // 手机锁屏/切网后连接早就断了，直接复用会把音频发进黑洞。
-        long before = c.lastPongAt;
-        c.sendPing();
-        long t0 = System.currentTimeMillis();
-        while (c.alive && System.currentTimeMillis() - t0 < REUSE_VERIFY_MS) {
-            if (c.lastPongAt > before) break;
-            try {
-                Thread.sleep(20);
-            } catch (Throwable ignore) {
-            }
-        }
-        if (c.alive && c.lastPongAt > before) {
-            SpeechLog.i("pool: reuse conn (idle=" + idle + "ms, pong verified)");
-            return c;
-        }
-        if (c.alive && idle < REUSE_OPTIMISTIC_MS) {
-            // 验证超时但连接没死、且刚用完（<10s）⇒ 直接复用。服务端偶尔不回 pong，
-            // 别因此丢掉短间隔内的复用机会（那正是「连续说话」的主场景）。
-            SpeechLog.i("pool: reuse conn optimistically (idle=" + idle + "ms, no pong)");
-            return c;
-        }
-        SpeechLog.i("pool: reuse verify failed, drop (alive=" + c.alive + ", idle=" + idle + "ms)");
-        closeConn(c);
-        return null;
+        // 预热连接还没建过会话，recvLoop 常驻读；EOF/服务端关闭会立刻把 alive 置 false，
+        // 所以这里不必再发 ping 等 pong（那会在服务端不回 pong 时白加最多 2s 延迟）。
+        SpeechLog.i("pool: reuse prewarmed conn (idle=" + idle + "ms)");
+        return c;
     }
 
     /** 关闭连接（幂等）：标记死亡让 recvLoop 退出、关 socket、打断读线程。 */
@@ -2099,18 +2167,6 @@ public class DoubaoRecognizer implements Recognizer {
         }
     }
 
-    /** 会话正常收尾：连接交回池，下句话（60s 内）直接复用。 */
-    private void releaseToPool(VoiceConn c) {
-        if (c == null) return;
-        if (!c.alive) return;
-        c.lastUsedAt = System.currentTimeMillis();
-        if (mCurrConn == c) mCurrConn = null;   // 本场已交账，别让它继续指向池里的连接
-        VoiceConn prev = mPooled;
-        mPooled = c;
-        closeConn(prev);   // 单槽：新的一条进来，旧的那条关掉（极端情况：并发残留）
-        SpeechLog.i("pool: conn released for reuse (idle window " + (POOL_IDLE_MS / 1000) + "s)");
-    }
-
     /** 关当前会话在用的连接（可能还没建完 —— 半连接状态也要兜住）。 */
     private void closeSessionConn() {
         VoiceConn c = mCurrConn;
@@ -2120,6 +2176,7 @@ public class DoubaoRecognizer implements Recognizer {
             closeQuietly(mSocket);
             mSocket = null;
         }
+        closeHandshakeSock();    // 正在握手中的 socket（openConn 里）也一并打断
     }
 
     /** 组件销毁：连池里待复用的连接也关掉。 */

@@ -461,7 +461,11 @@ public class TrimeService extends InputMethodService {
         String soft_cursor_key = "soft_cursor";
         Rime.setRimeOption(soft_cursor_key, true); //軟光標
         ThemeManager.callFunction("onWindowShown");
-        mSpeech = new Speech(this);
+        if (mSpeech == null) mSpeech = new Speech(this);
+        // ★ 2026-12-22：键盘弹出即后台预热一条豆包 WS 连接（只握手、不建会话，
+        //   空闲 60s 自动回收、键盘收起 destroy 立刻关）。用户点语音键时直接复用，
+        //   跳过 DNS+TCP+TLS+WS 握手（正常 150~350ms，网络抖时 2.4s），首字更快。
+        mSpeech.prewarm();
         // 键盘显示 ⇒ 开始剪贴板同步轮询（未启用/未配置地址时内部直接返回）
         ClipSyncManager.startPolling();
     }
@@ -1078,6 +1082,8 @@ public class TrimeService extends InputMethodService {
     @Override
     public void onStartInputView(EditorInfo info, boolean restarting) {
         super.onStartInputView(info, restarting);
+        // ★ 2026-12-22：输入视图启动时再确保预热一次（onWindowShown 可能早于 mSpeech 创建）
+        if (mSpeech != null) mSpeech.prewarm();
         // ★ 2026-12-01 实体键盘：onCreateInputView 返回的是空 host，必须在这里把共用的
         //   RootInputView 挂回软键盘容器，否则键盘区域是空的（虚拟键盘弹不出来）。
         syncSoftInputHost();

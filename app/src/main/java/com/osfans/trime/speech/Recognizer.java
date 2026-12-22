@@ -25,4 +25,11 @@ public interface Recognizer {
     default boolean isActive() {
         return false;
     }
+
+    /**
+     * 后台预热一条连接（键盘弹出 / 上一场结束后调用），让下次点击语音键时
+     * 跳过 DNS+TCP+TLS+WS 握手。仅支持预热的引擎（豆包）实现，默认无操作。
+     */
+    default void prewarm() {
+    }
 }
