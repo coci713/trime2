@@ -121,6 +121,7 @@ public class EditorPadView extends View {
     // ★ 2026-12-15：onDraw 每帧复用，避免逐键 new RectF / new Path。
     private final RectF mTmpRect = new RectF();
     private final Path mTmpPath = new Path();
+    private final Path mDialClipPath = new Path();
     private final RectF mSelectRect = new RectF();
     private final Path mSelectPath = new Path();
     private final CapShaders mSelectCap = new CapShaders();
@@ -349,6 +350,10 @@ public class EditorPadView extends View {
         mSelectRect.set(cx - half, cy - half, cx + half, cy + half);
         mSelectPath.reset();
         mSelectPath.addRoundRect(mSelectRect, half * 0.32f, half * 0.32f, Path.Direction.CW);
+        // 圆盘透镜按圆形裁剪：drawLens 只接受矩形 bounds（圆角取自样式），
+        // 不裁的话方形的玻璃底板会在圆形圆盘四角露出来，看起来像「圆盘外套了个方块」。
+        mDialClipPath.reset();
+        mDialClipPath.addCircle(mPadCX, mPadCY, mPadR, Path.Direction.CW);
         mDialShader = null;
         mDialHiShader = null;
     }
@@ -411,7 +416,14 @@ public class EditorPadView extends View {
         try {
             RectF r = mTmpRect;
             r.set(mPadCX - mPadR, mPadCY - mPadR, mPadCX + mPadR, mPadCY + mPadR);
-            LiquidGlassFrameLayout.drawLens(this, canvas, r, mGlassStyle, 0f, .5f, .5f);
+            // 透镜本体是圆角矩形，必须裁进圆形，否则四角会露出方形底板。
+            int saved = canvas.save();
+            try {
+                canvas.clipPath(mDialClipPath);
+                LiquidGlassFrameLayout.drawLens(this, canvas, r, mGlassStyle, 0f, .5f, .5f);
+            } finally {
+                canvas.restoreToCount(saved);
+            }
         } catch (Throwable ignored) {
         }
     }
