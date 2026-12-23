@@ -1244,6 +1244,9 @@ public class EditorPadView extends View {
     private static final float SWIPE_UP_DP = 32f;
     private float mDownX, mDownY;
     private boolean mSwipeClear;
+    // ★ 2026-12-23：删除键横向滑动 = 右滑恢复被删字 / 左滑再删（与主键盘删除键同一套历史）。
+    private boolean mSwipeHistory;
+    private float mSwipeAnchorX;
 
     private final Runnable mRepeatRunnable = new Runnable() {
         @Override
@@ -1268,8 +1271,10 @@ public class EditorPadView extends View {
                 mDownCmd = hit(x, y);
                 mDownHandled = false;
                 mSwipeClear = false;
+                mSwipeHistory = false;
                 mDownX = x;
                 mDownY = y;
+                mSwipeAnchorX = x;
                 if (mDownCmd != null && repeatable(mDownCmd)) {
                     doAction(mDownCmd);                 // 立刻响应，别等长按
                     mDownHandled = true;
@@ -1295,6 +1300,28 @@ public class EditorPadView extends View {
                     }
                 }
                 if (mSwipeClear) return true;            // 已判定上滑，锁住删除键高亮
+                // ★ 2026-12-23：删除键横向滑动 —— 右滑逐字恢复、左滑再删。
+                //   进入后停掉连发并锁住抬手补删，不再走下面的「滑到别的键」切键逻辑。
+                if ("delete".equals(mDownCmd)) {
+                    float step = ThemeManager.dp2px(14f);
+                    if (!mSwipeHistory && Math.abs(x - mSwipeAnchorX) >= step) {
+                        mSwipeHistory = true;
+                        removeCallbacks(mRepeatRunnable);
+                        mDownHandled = true;
+                    }
+                    if (mSwipeHistory) {
+                        while (x - mSwipeAnchorX >= step) {
+                            mSwipeAnchorX += step;
+                            if (mService != null) mService.deleteHistoryRestore();
+                        }
+                        while (mSwipeAnchorX - x >= step) {
+                            mSwipeAnchorX -= step;
+                            if (mService != null) mService.deleteHistoryRedo();
+                        }
+                        invalidate();
+                        return true;
+                    }
+                }
                 String h = hit(x, y);
                 if (!java.util.Objects.equals(h, mDownCmd)) {
                     mDownCmd = h;
@@ -1306,6 +1333,15 @@ public class EditorPadView extends View {
                 return true;
             }
             case MotionEvent.ACTION_UP: {
+                if (mSwipeHistory) {
+                    mSwipeHistory = false;
+                    mDownCmd = null;
+                    mDownHandled = false;
+                    removeCallbacks(mRepeatRunnable);
+                    stopGlow();
+                    invalidate();
+                    return true;
+                }
                 if (mSwipeClear) {
                     mSwipeClear = false;
                     mDownCmd = null;
@@ -1331,6 +1367,7 @@ public class EditorPadView extends View {
                 mDownCmd = null;
                 mDownHandled = false;
                 mSwipeClear = false;
+                mSwipeHistory = false;
                 removeCallbacks(mRepeatRunnable);
                 stopGlow();
                 invalidate();
@@ -1345,6 +1382,7 @@ public class EditorPadView extends View {
         mDownCmd = null;
         mDownHandled = false;
         mSwipeClear = false;
+        mSwipeHistory = false;
         if (mGlowAnimator != null) { mGlowAnimator.cancel(); mGlowAnimator = null; }
         if (mGlowReleaseAnimator != null) { mGlowReleaseAnimator.cancel(); mGlowReleaseAnimator = null; }
         mGlowActive = false;

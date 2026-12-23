@@ -2105,6 +2105,9 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
             //   保留 MOVE 转发只会让「手指压在下沿的那一格」被误选（旧版就是这个毛病）。
             return true;
         }
+        // ★ 2026-12-23：删除键横向滑动 = 右滑恢复被删字符 / 左滑再删（见 handleDeleteSwipe）。
+        //   不依赖主题里是否配了 swipe_left/right（默认删除键只配了 send=BackSpace）。
+        if (isDeleteKey() && handleDeleteSwipe(event)) return true;
         if (mKey == null || !mKey.hasSwipeEvent())
             return super.onTouchEvent(event);
 
@@ -2201,6 +2204,12 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         } else {
             direction = (y < 0) ? SWIPE_UP : SWIPE_DOWN;
         }
+        // ★ 2026-12-23：删除键的左右滑留给 handleDeleteSwipe（恢复/再删），
+        //   不再触发主题里原先配的 swipe_left/right（Q40 默认是 Escape/Delete）。
+        //   上下滑（swipe_up/down）照旧。
+        if (isDeleteKey() && (direction == SWIPE_LEFT || direction == SWIPE_RIGHT)) {
+            direction = SWIPE_NONE;
+        }
 
         if (direction != lastDirection) {
             if (direction != SWIPE_NONE) {
@@ -2226,8 +2235,84 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         }
     }
 
-    private boolean isPixelTransparent(MotionEvent event) {
-        int x = (int) event.getX() - keyRoot.getLeft();
+    // ★ 2026-12-23：删除键横向滑动（右滑恢复被删字 / 左滑再删）。
+    private boolean mDeleteSwipeActive;
+    private float mDeleteSwipeAnchorX;
+
+    /** 本键是不是删除键（click/send 解析到 KEYCODE_DEL）。 */
+    private boolean isDeleteKey() {
+        try {
+            return mKey != null && mKey.getEvent() != null
+                    && mKey.getEvent().getCode() == KeyEvent.KEYCODE_DEL;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * 删除键横向滑动：按住删除键左右滑，按步长逐字「右滑恢复 / 左滑再删」。
+     *
+     * <p>规则：
+     * <ul>
+     *   <li>普通点按、长按连发删除完全不变（不进入本分支）。</li>
+     *   <li>MOVE 横向越过一步（约 14dp）⇒ 进入滑动模式，取消长按/连发，吞掉抬手时的 click，
+     *       不会额外删字；此时长按已触发的 mLongClicked 也要清掉，否则下一次点删除键会没反应。</li>
+     *   <li>之后手指每向右跨一步调用 {@link TrimeService#deleteHistoryRestore()} 恢复一个字，
+     *       每向左跨一步调用 {@link TrimeService#deleteHistoryRedo()} 再删一个字（可来回滑）。</li>
+     * </ul>
+     *
+     * @return true = 本事件已被滑动逻辑消费（调用方直接 return true）
+     */
+    private boolean handleDeleteSwipe(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            mDeleteSwipeActive = false;
+            mDeleteSwipeAnchorX = event.getX();
+            return false;
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            float x = event.getX();
+            float step = Math.max(ThemeManager.dp2px(14), swipeTravelPx());
+            if (!mDeleteSwipeActive) {
+                if (Math.abs(x - mDeleteSwipeAnchorX) < step) return false;
+                mDeleteSwipeActive = true;
+                mLongClicked = false;
+                removeCallbacks(mLongClickRunnable);
+                removeCallbacks(mRepeatableRunnable);
+                removeCallbacks(mSwipRepeatableRunnable);
+                showPreview(false, null);
+            }
+            while (x - mDeleteSwipeAnchorX >= step) {
+                mDeleteSwipeAnchorX += step;
+                if (mTrime.deleteHistoryRestore()) {
+                    doVibrate(mKeyStyle, HapticFeedbackConstants.KEYBOARD_TAP, true);
+                    doSound(mKeyStyle);
+                }
+            }
+            while (mDeleteSwipeAnchorX - x >= step) {
+                mDeleteSwipeAnchorX -= step;
+                if (mTrime.deleteHistoryRedo()) {
+                    doVibrate(mKeyStyle, HapticFeedbackConstants.KEYBOARD_TAP, true);
+                    doSound(mKeyStyle);
+                }
+            }
+            return true;
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            if (!mDeleteSwipeActive) return false;
+            mDeleteSwipeActive = false;
+            mLongClicked = false;
+            removeCallbacks(mLongClickRunnable);
+            removeCallbacks(mRepeatableRunnable);
+            removeCallbacks(mSwipRepeatableRunnable);
+            showPreview(false, null);
+            setPressed(false);
+            return true;   // 吞掉抬手：绝不再触发一次删除 click
+        }
+        return false;
+    }
+
+    private boolean isPixelTransparent(MotionEvent event) {        int x = (int) event.getX() - keyRoot.getLeft();
         int y = (int) event.getY() - keyRoot.getTop();
         int w = keyRoot.getWidth();
         int h = keyRoot.getHeight();

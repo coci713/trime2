@@ -152,6 +152,15 @@ public class TrimeService extends InputMethodService {
      */
     private String[] mLastCandidates = new String[0];
 
+    // ★ 2026-12-23：删除键「右滑恢复 / 左滑再删」历史。
+    //   每次删除键真正删掉已上屏文字时，记下被删的那一个字符（含 emoji 代理对 / 选区文本）；
+    //   在删除键上横向滑动时逐字恢复或再删除。其它按键（打字/候选/移动光标/换输入框）会清空，
+    //   避免在错误位置把旧字符插回去。
+    private static final int DELETE_HISTORY_MAX = 120;
+    private final ArrayList<String> mDeleteHistory = new ArrayList<>();
+    /** 历史尾部已恢复的条数：0=全删着；k=最后 k 条已插回输入框。 */
+    private int mDeleteHistoryRestored = 0;
+
     // ★ 2026-10-17：打字速度统计（算法移植自中文1 trime_pro 的 Trime.getSpeed）
     //   只有「距上次上屏 <5 秒、且本次上屏 <6 字」的连续输入才计入，隔 30 秒重新起算；
     //   至少上屏 4 次、累计 ≥32 字才认为数据可信（否则刚开始打字会显示一个离谱的高值）。
@@ -1142,6 +1151,7 @@ public class TrimeService extends InputMethodService {
     @Override
     public void onStartInput(EditorInfo attribute, boolean restarting) {
         if(!restarting&&mRootInputView!=null)mRootInputView.hideMenu();
+        clearDeleteHistory();
         mPhysicalKeyboardKnown = false;
         // Function.printStackTrace("onStartInput");
         //if (BuildConfig.DEBUG)
@@ -1401,6 +1411,8 @@ public class TrimeService extends InputMethodService {
         //   之前把打字统计挂在 onKey() 上是错的 —— 那个方法只有剪贴板面板和符号面板会调，
         //   普通字母键一个都不经过它，所以「按键次数」长期偏小、码长也数不准。
         noteTypingKey(event);
+        // ★ 2026-12-23：删除键事件保留删除历史（供右滑恢复）；其它任何按键都清空历史。
+        if (event == null || event.getCode() != KeyEvent.KEYCODE_DEL) clearDeleteHistory();
         // ★★ 2026-10-12 本地定制：按了任意键（含工具栏按钮）⇒ 收起工具栏上的剪贴板建议条，
         //   恢复正常按钮（用户要求：「如果我做了其它的点击动作比如按了按钮，内容消失」）。
         dismissClipboardSuggestion();
@@ -1644,6 +1656,10 @@ public class TrimeService extends InputMethodService {
             sendDownUpKeyEvents(keyCode, mask);
             return;
         }
+        if (keyCode == KeyEvent.KEYCODE_DEL && mask == 0 && !Rime.isComposing()) {
+            onDeleteKeyWithHistory(mask);
+            return;
+        }
         if (handleKey(keyCode, mask)) return;
         if (keyCode >= Key.getSymbolStart()) {
             keyUpNeeded = false;
@@ -1824,6 +1840,7 @@ public class TrimeService extends InputMethodService {
      */
     public void commitText(CharSequence text, boolean checkDict, String rawInput) {
         if (TextUtils.isEmpty(text)) return;
+        clearDeleteHistory();
         lastCommittedText = text;
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) ic.commitText(text, 1);
@@ -1871,6 +1888,7 @@ public class TrimeService extends InputMethodService {
      */
     public void commitTextAsPaste(CharSequence text) {
         if (TextUtils.isEmpty(text)) return;
+        clearDeleteHistory();
         lastCommittedText = text;
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) ic.commitText(text, 1);
@@ -2858,6 +2876,7 @@ public class TrimeService extends InputMethodService {
     }
 
     private void setSelectionTo(int pos) {
+        clearDeleteHistory();
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return;
         try {
@@ -2881,7 +2900,106 @@ public class TrimeService extends InputMethodService {
     public void editorSendKey(int keyCode, int mask) {
         // ★ 2026-12-15：编辑盘任何按键（删除/回车/撤销/粘贴…）都先定稿语音 composing
         finishVoiceOnUserInput();
+        // ★ 2026-12-23：编辑盘删除键同样记入删除历史（主键盘/编辑盘共用同一份，
+        //   右滑恢复、左滑再删）；其它编辑动作会改文本/光标，清空历史。
+        if (keyCode == KeyEvent.KEYCODE_DEL && mask == 0) {
+            String deleted = captureDeleteTarget(getCurrentInputConnection());
+            sendDownUpKeyEvents(keyCode, mask);
+            if (deleted != null) rememberDeleted(deleted);
+            return;
+        }
+        clearDeleteHistory();
         sendDownUpKeyEvents(keyCode, mask);
+    }
+
+    // ---- ★ 2026-12-23：删除历史（删除键右滑恢复 / 左滑再删） -------------------
+
+    /** 清空删除历史（切换输入框、打字上屏、移动光标等时调用）。 */
+    public void clearDeleteHistory() {
+        if (!mDeleteHistory.isEmpty() || mDeleteHistoryRestored != 0) {
+            mDeleteHistory.clear();
+            mDeleteHistoryRestored = 0;
+        }
+    }
+
+    /** 记下被删掉的一段文字。 */
+    private void rememberDeleted(String deleted) {
+        if (deleted == null || deleted.isEmpty()) return;
+        // 之前右滑恢复过若干条：新的删除覆盖掉恢复尾巴，避免历史分叉。
+        while (mDeleteHistoryRestored > 0 && !mDeleteHistory.isEmpty()) {
+            mDeleteHistory.remove(mDeleteHistory.size() - 1);
+            mDeleteHistoryRestored--;
+        }
+        mDeleteHistory.add(deleted);
+        while (mDeleteHistory.size() > DELETE_HISTORY_MAX) mDeleteHistory.remove(0);
+    }
+
+    /** 取光标前即将被删掉的文字（选区优先；否则取 1 个 code point，emoji 不拆半）。 */
+    private String captureDeleteTarget(InputConnection ic) {
+        if (ic == null) return null;
+        try {
+            CharSequence sel = ic.getSelectedText(0);
+            if (sel != null && sel.length() > 0)
+                return sel.length() > 64 ? sel.subSequence(0, 64).toString() : sel.toString();
+            CharSequence before = ic.getTextBeforeCursor(2, 0);
+            if (before == null || before.length() == 0) return null;
+            int len = before.length();
+            char last = before.charAt(len - 1);
+            if (Character.isLowSurrogate(last) && len >= 2
+                    && Character.isHighSurrogate(before.charAt(len - 2)))
+                return before.subSequence(len - 2, len).toString();
+            return String.valueOf(last);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 删除键（无修饰、非组词）：照常删一个字，并记入删除历史。 */
+    private void onDeleteKeyWithHistory(int mask) {
+        String deleted = captureDeleteTarget(getCurrentInputConnection());
+        boolean handled = handleKey(KeyEvent.KEYCODE_DEL, mask);
+        if (!handled) {
+            keyUpNeeded = false;
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL, mask);
+        }
+        if (deleted != null) rememberDeleted(deleted);
+    }
+
+    /** 右滑删除键：恢复一个被删掉的字符/串。 */
+    public boolean deleteHistoryRestore() {
+        if (mDeleteHistory.isEmpty() || mDeleteHistoryRestored >= mDeleteHistory.size()) return false;
+        int idx = mDeleteHistory.size() - 1 - mDeleteHistoryRestored;
+        String text = mDeleteHistory.get(idx);
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null || TextUtils.isEmpty(text)) return false;
+        try {
+            ic.commitText(text, 1);
+            mDeleteHistoryRestored++;
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 左滑删除键：把刚恢复的字符再删掉；没有恢复过则正常删一个字。 */
+    public boolean deleteHistoryRedo() {
+        InputConnection ic = getCurrentInputConnection();
+        if (mDeleteHistoryRestored > 0) {
+            int idx = mDeleteHistory.size() - mDeleteHistoryRestored;
+            String text = mDeleteHistory.get(idx);
+            if (ic != null && !TextUtils.isEmpty(text)) {
+                try {
+                    ic.deleteSurroundingText(text.length(), 0);
+                    mDeleteHistoryRestored--;
+                    return true;
+                } catch (Exception ignored) {
+                }
+            }
+            return false;
+        }
+        if (ic == null) return false;
+        onKey(KeyEvent.KEYCODE_DEL, 0);
+        return true;
     }
 
     /**
@@ -2893,6 +3011,7 @@ public class TrimeService extends InputMethodService {
     public void editorClearAll() {
         // ★ 2026-12-15：语音 composing 先定稿再清空（幂等；用户主动清空语义不变）
         finishVoiceOnUserInput();
+        clearDeleteHistory();
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return;
         boolean batched = false;
@@ -3519,12 +3638,14 @@ public class TrimeService extends InputMethodService {
     /** 编辑盘左右键：{@code delta} = -1 左移一格 / +1 右移一格；{@code sel} = 是否扩选。 */
     public boolean editorMoveCursor(int delta, boolean sel) {
         finishVoiceOnUserInput();
+        clearDeleteHistory();
         return moveCursorStep(delta, sel);
     }
 
     /** 编辑盘上下键：{@code dir} = -1 上一行 / +1 下一行；{@code sel} = 是否扩选。 */
     public boolean editorMoveLine(int dir, boolean sel) {
         finishVoiceOnUserInput();
+        clearDeleteHistory();
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return false;
         ExtractedText et;
