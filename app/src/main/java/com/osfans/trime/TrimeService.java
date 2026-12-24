@@ -3477,6 +3477,37 @@ public class TrimeService extends InputMethodService {
         mRime.deploy();
     }
 
+    /**
+     * ★ 2026-12-24：导入备份后应用（在设置页主线程调用）。
+     *
+     * <p>先按恢复后的主题/配色重建键盘，再触发部署：备份不含 build/，所以 requestDeploy()
+     * 会走 reload(true) 完整编译恢复出来的方案与词库；若引擎正忙（未就绪/有其它任务）导致
+     * 没能进入部署，则退回 restart()（同样因为 build 缺失而重新编译）。</p>
+     *
+     * @return true 表示已进入后台部署流程；false 表示改走了重启引擎或当前没有可用引擎。
+     */
+    public boolean applyRestoredData() {
+        try {
+            reloadTheme();
+        } catch (Throwable t) {
+            Log.w(TAG, "applyRestoredData reloadTheme: " + t);
+        }
+        boolean started = false;
+        try {
+            started = mRime.requestDeploy();
+        } catch (Throwable t) {
+            Log.w(TAG, "applyRestoredData deploy: " + t);
+        }
+        if (!started) {
+            try {
+                restart();
+            } catch (Throwable t) {
+                Log.w(TAG, "applyRestoredData restart: " + t);
+            }
+        }
+        return started;
+    }
+
     private boolean isComposing() {
         return Rime.isComposing();
     }

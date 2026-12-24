@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoFixHigh
+import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Keyboard
@@ -148,7 +149,7 @@ class PrefLauncher : ComponentActivity() {
 
 /** 导航目的地。 */
 private enum class Screen {
-    Home, Theme, Schema, Stats, Speech
+    Home, Theme, Schema, Backup, Stats, Speech
 }
 
 @Composable
@@ -182,6 +183,7 @@ private fun SettingsApp(
             onVirtualKeyboard = onVirtualKeyboard,
             onSchedule = { showSchedule = true },
             onSchemaMenu = { screenOrdinal = Screen.Schema.ordinal },
+            onBackup = { screenOrdinal = Screen.Backup.ordinal },
             onStats = { screenOrdinal = Screen.Stats.ordinal },
             onSpeech = { screenOrdinal = Screen.Speech.ordinal },
             onDeploy = onDeploy,
@@ -189,6 +191,7 @@ private fun SettingsApp(
         )
         Screen.Theme -> ThemeCustomizeScreen(onBack = { screenOrdinal = Screen.Home.ordinal })
         Screen.Schema -> SchemaPage(onBack = { screenOrdinal = Screen.Home.ordinal })
+        Screen.Backup -> BackupPage(onBack = { screenOrdinal = Screen.Home.ordinal })
         Screen.Stats -> TypingStatsPage(onBack = { screenOrdinal = Screen.Home.ordinal })
         Screen.Speech -> SpeechSettingsPage(onBack = { screenOrdinal = Screen.Home.ordinal })
     }
@@ -210,6 +213,7 @@ private fun SettingsHomeScreen(
     onVirtualKeyboard: () -> Unit,
     onSchedule: () -> Unit,
     onSchemaMenu: () -> Unit,
+    onBackup: () -> Unit,
     onStats: () -> Unit,
     onSpeech: () -> Unit,
     onDeploy: () -> Unit,
@@ -342,6 +346,21 @@ private fun SettingsHomeScreen(
                         label = "输入方案",
                         summary = "方案组 / 管理方案 / 输入方案",
                         onClick = onSchemaMenu,
+                    )
+                }
+            }
+
+            // ── 备份与恢复 ────────────────────────────────────────────────────
+            // ★ 2026-12-24：整机备份/恢复（设置 + /sdcard/Documents/rime 用户数据），
+            //   重装或换机后导入一个 zip 即可还原。
+            item { SectionHeader("备份与恢复") }
+            item {
+                SettingsCard {
+                    SettingsRow(
+                        icon = Icons.Outlined.Backup,
+                        label = "备份与恢复",
+                        summary = "导出 / 导入设置、词库、主题与配置",
+                        onClick = onBackup,
                     )
                 }
             }

@@ -140,6 +140,11 @@ public class Config {
         Function.saveString(LuaApplication.getInstance(), "select_schema_group", s);
     }
 
+    /** 导入备份后清掉静态缓存，下次 getGroup() 重新从偏好读取。 */
+    public static void reloadGroup() {
+        mGroup = null;
+    }
+
     public static String getTheme() {
         return getTheme(getKeyboardState());
     }
