@@ -3477,6 +3477,11 @@ public class TrimeService extends InputMethodService {
         mRime.deploy();
     }
 
+    /** 设置页编辑语音词库后重载校正词典，无需重启输入法。 */
+    public void reloadVoiceDict() {
+        if (mSpeech != null) mSpeech.reloadVoiceDict();
+    }
+
     /**
      * ★ 2026-12-24：导入备份后应用（在设置页主线程调用）。
      *

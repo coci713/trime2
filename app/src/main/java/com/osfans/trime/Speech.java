@@ -73,6 +73,8 @@ class Speech implements RecognitionListener, RecognizerListener {
     /** ★ 2026-11-22：语音「智能整理 / 撤销」状态管理（上滑润色、下滑撤销）。 */
     private final com.osfans.trime.speech.VoicePolishManager mPolish =
             new com.osfans.trime.speech.VoicePolishManager();
+    /** ★ 2026-12-25：上屏前的本地词典校正（A 股全量名称 + 用户自定义词，同音纠错）。 */
+    private final com.osfans.trime.speech.VoiceDictCorrector mDict;
     /** 引擎无关的识别器接口（豆包 / vivo 都实现它）。 */
     private Recognizer vSpeech;
     /** ★ 2026-10-22 上游 0.8.4：主题 {@code asr_config} 配了自定义 ASR 服务器时走它（优先于内置引擎）。 */
@@ -178,6 +180,7 @@ class Speech implements RecognitionListener, RecognizerListener {
 
     public Speech(TrimeService context) {
         this.context = context;
+        mDict = new com.osfans.trime.speech.VoiceDictCorrector(context);
         // ★ 2026-10-24 恢复默认开启。
         //   之前回退是因为「重复上屏」——但根因不在 composing 本身，而在**分段判错**：
         //   当时靠文本相似度猜「这条是同一段的修正版还是新的一段」，猜错就整段重复。
@@ -1045,6 +1048,8 @@ class Speech implements RecognitionListener, RecognizerListener {
         boolean s2t2 = Function.getPref(context).getBoolean("voice_input_s2t", false);
         boolean s2t = !Rime.getRimeOption("simplification");
         if (result != null) {
+            // ★ 上屏前校正：股票名同音/用户自定义误识词 → 标准词（在简繁转换之前做，词库为简体）
+            result = mDict.correct(result);
             if (s2t2) {
                 if (s2t)
                     result = OpenCCDictManager.convertLine(result, "s2t.json");
@@ -1100,6 +1105,11 @@ class Speech implements RecognitionListener, RecognizerListener {
             trime.finishVoiceComposing();
             mLastVoiceText = "";
         }
+    }
+
+    /** 用户编辑词库后重载校正词典，无需重启输入法。 */
+    public void reloadVoiceDict() {
+        mDict.reload();
     }
 
     /** 语音键上滑：再润色一次（已有润色版就直接切换）。由 TrimeService 转发。 */

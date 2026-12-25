@@ -115,6 +115,37 @@ internal fun SpeechSettingsPage(onBack: () -> Unit) {
                 }
             }
 
+            // ── 股票名称校正（上屏前本地词库同音纠错）─────────────────────
+            item { SectionHeader("股票名称校正") }
+            item {
+                SettingsCard {
+                    var correct by remember {
+                        mutableStateOf(Function.loadBoolean(ctx, "voice_stock_correct", true))
+                    }
+                    IconSwitchRow(
+                        icon = Icons.Outlined.AutoFixHigh,
+                        title = "A 股名称同音校正",
+                        summary = "内置约 5200 只 A 股名称；豆包识别错股票名时自动纠正后上屏",
+                        checked = correct,
+                        onCheckedChange = {
+                            correct = it
+                            Function.saveBoolean(ctx, "voice_stock_correct", it)
+                            TrimeService.getInstance()?.reloadVoiceDict()
+                        },
+                    )
+                    RowDivider()
+                    Text(
+                        "自定义词：/sdcard/Documents/rime/voice_words.txt（标准词 = 误识词1, 误识词2）· 点击重载",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { TrimeService.getInstance()?.reloadVoiceDict() }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                    )
+                }
+            }
+
             // ── 连续语音（独立一组，不归在智能文字整理里）──────────────────
             // 开关语义：关（默认）= 停顿 2 秒自动结束；开 = 一直收音，点语音键才结束。
             item { SectionHeader("连续语音") }
