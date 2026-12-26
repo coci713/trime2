@@ -204,12 +204,11 @@ public final class VoiceDictCorrector {
         return out;
     }
 
-    /** 拼音近似归一：平翘舌、前后鼻音、n/l 视为等价（征 zheng ~ 真 zhen、流 liu ~ 牛 niu）。 */
+    /** 拼音近似归一：平翘舌、前后鼻音视为等价（征 zheng ~ 真 zhen）。n/l 不做模糊，避免过度纠正。 */
     private static String normalize(String p) {
         if (p.startsWith("zh")) p = "z" + p.substring(2);
         else if (p.startsWith("ch")) p = "c" + p.substring(2);
         else if (p.startsWith("sh")) p = "s" + p.substring(2);
-        if (p.startsWith("n")) p = "l" + p.substring(1);
         if (p.endsWith("eng")) p = p.substring(0, p.length() - 3) + "en";
         else if (p.endsWith("ing")) p = p.substring(0, p.length() - 3) + "in";
         else if (p.endsWith("ang")) p = p.substring(0, p.length() - 3) + "an";
