@@ -281,7 +281,10 @@ public final class VoiceDictCorrector {
                 int len = e.name.length();
                 if (i + len > n) continue;
                 if (best != null && len <= best.end - best.start) break;
-                // 近似匹配只用于 3 字以上，两字短名只做精确匹配
+                // 两字短名（如「复华」「易录」「海利」）误伤率高，不做自动同音替换；
+                // 确需纠正请在用户词库 voice_words.txt 里写显式别名
+                if (len == 2) continue;
+                // 近似匹配只用于 3 字以上
                 if (fuzzy && len < 3) continue;
                 boolean overlap = false;
                 for (int k = i; k < i + len; k++) {
@@ -290,11 +293,6 @@ public final class VoiceDictCorrector {
                 if (overlap) continue;
                 String window = out.substring(i, i + len);
                 if (window.equals(e.name) || mNames.contains(window)) continue;
-                // 两字短名（如去 ST 后的「易录」「海利」）只在独立片段替换，避免命中长词内部
-                if (len == 2) {
-                    if (i > 0 && isHan(out.charAt(i - 1))) continue;
-                    if (i + 2 < n && isHan(out.charAt(i + 2))) continue;
-                }
                 boolean ok = true;
                 for (int k = 0; k < len; k++) {
                     if (!charMatches(out.charAt(i + k), py[i + k], e.name.charAt(k), e.py[k], fuzzy)) {
@@ -306,6 +304,58 @@ public final class VoiceDictCorrector {
             }
         }
         return best;
+    }
+
+    private static boolean isSep(char c) {
+        return c == '、' || c == '，' || c == ',' || c == ' ' || c == '　';
+    }
+
+    /** 合并被顿号/逗号/空格拆开的股票名：「福华、尚纬」→「福华尚纬」。 */
+    private String mergeSplitNames(String out) {
+        int n = out.length();
+        StringBuilder sb = new StringBuilder(n);
+        int i = 0;
+        while (i < n) {
+            char c = out.charAt(i);
+            if (isHan(c)) {
+                int[] pos = new int[MAX_NAME_LEN];
+                int cnt = 0;
+                int p = i;
+                boolean sepBetween = false;
+                String bestName = null;
+                int bestEnd = -1;
+                while (p < n && cnt < MAX_NAME_LEN) {
+                    char ch = out.charAt(p);
+                    if (isHan(ch)) {
+                        pos[cnt++] = p;
+                        if (cnt >= 3) {
+                            StringBuilder cand = new StringBuilder(cnt);
+                            for (int k = 0; k < cnt; k++) cand.append(out.charAt(pos[k]));
+                            String s = cand.toString();
+                            if (sepBetween && mNames.contains(s)) {
+                                bestName = s;
+                                bestEnd = p + 1;
+                            }
+                        }
+                        p++;
+                    } else if (isSep(ch) && cnt > 0 && p + 1 < n && isHan(out.charAt(p + 1))) {
+                        sepBetween = true;
+                        p++;
+                    } else {
+                        break;
+                    }
+                }
+                if (bestName != null) {
+                    SpeechLog.i(TAG + " merge split: " + out.substring(i, bestEnd) + " -> " + bestName);
+                    sb.append(bestName);
+                    i = bestEnd;
+                    continue;
+                }
+            }
+            sb.append(c);
+            i++;
+        }
+        return sb.toString();
     }
 
     /** 校正豆包返回的识别文本；未命中或无改动时原样返回。 */
@@ -323,6 +373,7 @@ public final class VoiceDictCorrector {
                 }
             }
         }
+        out = mergeSplitNames(out);
 
         String[][] py = pinyinOf(out);
         int n = out.length();
