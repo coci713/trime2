@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 """从本机通达信名称文件 + pypinyin 生成语音股票校正词库（assets）。
 
-输出：
-  app/src/main/assets/voice_stock_dict.txt  名称<TAB>全拼（无声调）
-  app/src/main/assets/voice_pinyin.txt      汉字<TAB>py1|py2...（无声调）
+输出（外置词库目录，不打包进 APK）：
+  C:/Users/lee/.workbuddy-ai/tdx_scans/voice_dict/voice_stock_dict.txt  名称<TAB>全拼
+  C:/Users/lee/.workbuddy-ai/tdx_scans/voice_dict/voice_pinyin.txt      汉字<TAB>py1|py2...
+生成后自动 adb push 到手机 /sdcard/Documents/rime/（连了手机时），
+在设置页点「重载词库」即可生效，无需重编 APK。
 """
 import os
 import re
+import subprocess
 import sys
 
 sys.path.insert(0, r'C:\Users\lee\.workbuddy-ai\tdx_scans')
@@ -14,7 +17,9 @@ import tdx_names
 import pypinyin.pinyin_dict as pd
 from pypinyin import lazy_pinyin, Style
 
-ROOT = r'G:\android-dev\work\trime2_o96\app\src\main\assets'
+ROOT = r'C:\Users\lee\.workbuddy-ai\tdx_scans\voice_dict'
+ADB = r'G:\android-dev\sdk\platform-tools\adb.exe'
+PHONE_DIR = '/sdcard/Documents/rime/'
 
 TONE_MAP = {ord(a): b for a, b in zip(
     'āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜüńňǹ',
@@ -77,7 +82,16 @@ def build_pinyin_table():
 
 
 if __name__ == '__main__':
+    os.makedirs(ROOT, exist_ok=True)
     n1, p1 = build_stock_dict()
     n2, p2 = build_pinyin_table()
     print('stock entries:', n1, os.path.getsize(p1), 'bytes ->', p1)
     print('pinyin chars :', n2, os.path.getsize(p2), 'bytes ->', p2)
+    try:
+        for p in (p1, p2):
+            r = subprocess.run([ADB, 'push', p, PHONE_DIR + os.path.basename(p)],
+                               capture_output=True, text=True, timeout=30)
+            print(r.stdout.strip() or r.stderr.strip())
+        print('pushed to phone; 在中文2 设置→语音→股票名称校正 点「重载词库」即可生效')
+    except Exception as e:
+        print('adb push skipped:', e)

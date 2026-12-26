@@ -20,14 +20,14 @@ import java.util.Set;
 /**
  * 语音识别结果的本地词典校正（上屏前）。
  *
- * <p>词库：assets/voice_stock_dict.txt（当前 A 股全量名称 + 逐字全拼），
- * 汉字多音表：assets/voice_pinyin.txt。另可叠加用户词库：
+ * <p>词库全部外置在 {@code /sdcard/Documents/rime/}（不在 APK 内）：
  * <ul>
- *   <li>{@code /sdcard/Documents/rime/voice_words.txt}：精确别名，格式
- *       {@code 标准词 = 误识词1, 误识词2}，或空格分隔；</li>
- *   <li>{@code /sdcard/Documents/rime/voice_stock_dict.txt}：追加/覆盖股票词条，
- *       格式 {@code 名称<TAB>拼 音} 或 {@code 名称 拼音}。</li>
+ *   <li>{@code voice_stock_dict.txt}：股票词库（名称 + 逐字全拼，格式 {@code 名称<TAB>拼 音}）；</li>
+ *   <li>{@code voice_pinyin.txt}：汉字多音表（{@code 字<TAB>拼音1|拼音2…}）；</li>
+ *   <li>{@code voice_words.txt}：精确别名，格式 {@code 标准词 = 误识词1, 误识词2}。</li>
  * </ul>
+ * 外置文件由 {@code tools/gen_voice_stock_dict.py} 生成并 adb push；改词库无需重编 APK，
+ * 设置页点「重载词库」即可生效。
  *
  * <p>匹配规则（保守优先，避免误伤）：
  * <ol>
@@ -38,10 +38,9 @@ import java.util.Set;
  */
 public final class VoiceDictCorrector {
     private static final String TAG = "VoiceDict";
-    private static final String ASSET_STOCK = "voice_stock_dict.txt";
-    private static final String ASSET_PINYIN = "voice_pinyin.txt";
     private static final String USER_WORDS = "voice_words.txt";
     private static final String USER_STOCK = "voice_stock_dict.txt";
+    private static final String USER_PINYIN = "voice_pinyin.txt";
     private static final String PREF_ENABLED = "voice_stock_correct";
     private static final int MAX_NAME_LEN = 8;
 
@@ -97,16 +96,20 @@ public final class VoiceDictCorrector {
         mNames.clear();
         mAliases.clear();
         try {
-            loadAssetLines(ASSET_PINYIN, (cols) -> {
+            loadLines(USER_PINYIN, (cols) -> {
                 if (cols.length < 2 || cols[0].isEmpty()) return;
                 mPinyin.put(cols[0].charAt(0), cols[1].split("\\|"));
             });
-            loadAssetLines(ASSET_STOCK, this::addStockLine);
-            loadUserLines(USER_STOCK, this::addStockLine);
-            loadUserLines(USER_WORDS, this::addAliasLine);
-            mLoaded = true;
-            SpeechLog.i(TAG + " loaded " + mNames.size() + " stock names, "
-                    + mPinyin.size() + " chars, " + mAliases.size() + " aliases");
+            loadLines(USER_STOCK, this::addStockLine);
+            loadLines(USER_WORDS, this::addAliasLine);
+            mLoaded = !mNames.isEmpty() && !mPinyin.isEmpty();
+            if (!mLoaded) {
+                SpeechLog.i(TAG + " external dict missing under " + userPath("") + " (need "
+                        + USER_STOCK + " + " + USER_PINYIN + ")");
+            } else {
+                SpeechLog.i(TAG + " loaded " + mNames.size() + " stock names, "
+                        + mPinyin.size() + " chars, " + mAliases.size() + " aliases");
+            }
         } catch (Throwable t) {
             SpeechLog.i(TAG + " load failed: " + t);
             mLoaded = false;
@@ -115,19 +118,7 @@ public final class VoiceDictCorrector {
 
     private interface LineHandler { void handle(String[] cols); }
 
-    private void loadAssetLines(String asset, LineHandler h) throws Exception {
-        try (BufferedReader r = new BufferedReader(
-                new InputStreamReader(mContext.getAssets().open(asset), "UTF-8"))) {
-            String line;
-            while ((line = r.readLine()) != null) {
-                line = line.trim();
-                if (line.isEmpty() || line.startsWith("#")) continue;
-                h.handle(line.split("\t"));
-            }
-        }
-    }
-
-    private void loadUserLines(String fileName, LineHandler h) {
+    private void loadLines(String fileName, LineHandler h) {
         File f = new File(userPath(fileName));
         if (!f.isFile()) return;
         try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"))) {
