@@ -43,6 +43,7 @@ public final class VoiceDictCorrector {
     private static final String USER_WORDS = "voice_words.txt";
     private static final String USER_STOCK = "voice_stock_dict.txt";
     private static final String PREF_ENABLED = "voice_stock_correct";
+    private static final int MAX_NAME_LEN = 8;
 
     private static final class Entry {
         final String name;
@@ -67,6 +68,8 @@ public final class VoiceDictCorrector {
     private final HashMap<Character, String[]> mPinyin = new HashMap<>();
     /** 首字拼音 -> 候选词条（已按名称长度降序）。 */
     private final HashMap<String, List<Entry>> mIndex = new HashMap<>();
+    /** 首字近似拼音（归一后）-> 候选词条，供前后鼻音/平翘舌容错用。 */
+    private final HashMap<String, List<Entry>> mIndexNorm = new HashMap<>();
     private final Set<String> mNames = new HashSet<>();
     private final HashMap<String, String> mAliases = new HashMap<>();
     private boolean mLoaded = false;
@@ -90,6 +93,7 @@ public final class VoiceDictCorrector {
     public synchronized void reload() {
         mPinyin.clear();
         mIndex.clear();
+        mIndexNorm.clear();
         mNames.clear();
         mAliases.clear();
         try {
@@ -145,18 +149,24 @@ public final class VoiceDictCorrector {
         if (name.isEmpty() || py.length != name.length()) return;
         // 用户目录同名条目覆盖内置条目（minSdk 21，不用 removeIf）
         if (!mNames.add(name)) {
-            for (List<Entry> list : mIndex.values()) {
-                for (java.util.Iterator<Entry> it = list.iterator(); it.hasNext(); ) {
-                    if (it.next().name.equals(name)) it.remove();
+            for (HashMap<String, List<Entry>> idx : new HashMap[]{mIndex, mIndexNorm}) {
+                for (List<Entry> list : idx.values()) {
+                    for (java.util.Iterator<Entry> it = list.iterator(); it.hasNext(); ) {
+                        if (it.next().name.equals(name)) it.remove();
+                    }
                 }
             }
         }
         Entry e = new Entry(name, py);
-        String first = py[0];
-        List<Entry> list = mIndex.get(first);
+        insertSorted(mIndex, py[0], e);
+        insertSorted(mIndexNorm, normalize(py[0]), e);
+    }
+
+    private static void insertSorted(HashMap<String, List<Entry>> idx, String key, Entry e) {
+        List<Entry> list = idx.get(key);
         if (list == null) {
             list = new ArrayList<>();
-            mIndex.put(first, list);
+            idx.put(key, list);
         }
         // 长名优先，避免「平安」先于「平安银行」命中
         int pos = 0;
@@ -202,10 +212,100 @@ public final class VoiceDictCorrector {
         return out;
     }
 
-    private static boolean contains(String[] arr, String s) {
-        if (arr == null) return false;
-        for (String a : arr) if (a.equals(s)) return true;
+    /** 拼音近似归一：平翘舌、前后鼻音视为等价（征 zheng ~ 真 zhen）。 */
+    private static String normalize(String p) {
+        if (p.startsWith("zh")) p = "z" + p.substring(2);
+        else if (p.startsWith("ch")) p = "c" + p.substring(2);
+        else if (p.startsWith("sh")) p = "s" + p.substring(2);
+        if (p.endsWith("eng")) p = p.substring(0, p.length() - 3) + "en";
+        else if (p.endsWith("ing")) p = p.substring(0, p.length() - 3) + "in";
+        else if (p.endsWith("ang")) p = p.substring(0, p.length() - 3) + "an";
+        return p;
+    }
+
+    private static boolean isHan(char c) {
+        return c >= 0x4e00 && c <= 0x9fff;
+    }
+
+    /** 标记文本中本来就正确的股票名（最长优先），这些区间不参与替换。 */
+    private boolean[] protectMask(String out) {
+        int n = out.length();
+        boolean[] mask = new boolean[n];
+        int i = 0;
+        while (i < n) {
+            int bestLen = 0;
+            for (int len = Math.min(MAX_NAME_LEN, n - i); len >= 2; len--) {
+                if (!mNames.contains(out.substring(i, i + len))) continue;
+                // 两字短名只有独立出现才算「已正确」，否则允许被更长的名称整体校正
+                // （如「上海易录」里的「易录」不应挡住整体纠成「上海艾录」）
+                if (len == 2 && ((i > 0 && isHan(out.charAt(i - 1)))
+                        || (i + 2 < n && isHan(out.charAt(i + 2))))) continue;
+                bestLen = len;
+                break;
+            }
+            if (bestLen > 0) {
+                for (int k = i; k < i + bestLen; k++) mask[k] = true;
+                i += bestLen;
+            } else {
+                i++;
+            }
+        }
+        return mask;
+    }
+
+    /** 原文某字与目标字读音是否相容；目标字多音（如「艾」ai/yi）也纳入。 */
+    private boolean charMatches(char srcChar, String[] srcPys, char tgtChar, String tgtPy, boolean fuzzy) {
+        if (srcPys == null) return false;
+        String[] tp = mPinyin.get(tgtChar);
+        if (tp == null) tp = new String[]{tgtPy};
+        for (String s : srcPys) {
+            String ns = fuzzy ? normalize(s) : s;
+            for (String t : tp) {
+                if (s.equals(t)) return true;
+                if (fuzzy && ns.equals(normalize(t))) return true;
+            }
+        }
         return false;
+    }
+
+    private Hit findBest(String out, String[][] py, boolean[] protect, int i, boolean fuzzy) {
+        int n = out.length();
+        Hit best = null;
+        Set<String> seenFirst = new HashSet<>();
+        for (String first : py[i]) {
+            String key = fuzzy ? normalize(first) : first;
+            if (!seenFirst.add(key)) continue;
+            List<Entry> candidates = (fuzzy ? mIndexNorm : mIndex).get(key);
+            if (candidates == null) continue;
+            for (Entry e : candidates) {
+                int len = e.name.length();
+                if (i + len > n) continue;
+                if (best != null && len <= best.end - best.start) break;
+                // 近似匹配只用于 3 字以上，两字短名只做精确匹配
+                if (fuzzy && len < 3) continue;
+                boolean overlap = false;
+                for (int k = i; k < i + len; k++) {
+                    if (protect[k]) { overlap = true; break; }
+                }
+                if (overlap) continue;
+                String window = out.substring(i, i + len);
+                if (window.equals(e.name) || mNames.contains(window)) continue;
+                // 两字短名（如去 ST 后的「易录」「海利」）只在独立片段替换，避免命中长词内部
+                if (len == 2) {
+                    if (i > 0 && isHan(out.charAt(i - 1))) continue;
+                    if (i + 2 < n && isHan(out.charAt(i + 2))) continue;
+                }
+                boolean ok = true;
+                for (int k = 0; k < len; k++) {
+                    if (!charMatches(out.charAt(i + k), py[i + k], e.name.charAt(k), e.py[k], fuzzy)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) best = new Hit(i, i + len, e.name);
+            }
+        }
+        return best;
     }
 
     /** 校正豆包返回的识别文本；未命中或无改动时原样返回。 */
@@ -226,28 +326,12 @@ public final class VoiceDictCorrector {
 
         String[][] py = pinyinOf(out);
         int n = out.length();
+        boolean[] protect = protectMask(out);
         List<Hit> hits = new ArrayList<>();
         for (int i = 0; i < n; ) {
-            if (py[i] == null) { i++; continue; }
-            Hit best = null;
-            Set<String> seenFirst = new HashSet<>();
-            for (String first : py[i]) {
-                if (!seenFirst.add(first)) continue;
-                List<Entry> candidates = mIndex.get(first);
-                if (candidates == null) continue;
-                for (Entry e : candidates) {
-                    int len = e.name.length();
-                    if (i + len > n) continue;
-                    if (best != null && len <= best.end - best.start) break;
-                    String window = out.substring(i, i + len);
-                    if (window.equals(e.name) || mNames.contains(window)) continue;
-                    boolean ok = true;
-                    for (int k = 0; k < len; k++) {
-                        if (!contains(py[i + k], e.py[k])) { ok = false; break; }
-                    }
-                    if (ok) best = new Hit(i, i + len, e.name);
-                }
-            }
+            if (py[i] == null || protect[i]) { i++; continue; }
+            Hit best = findBest(out, py, protect, i, false);
+            if (best == null) best = findBest(out, py, protect, i, true);
             if (best != null) {
                 hits.add(best);
                 i = best.end;
