@@ -86,7 +86,8 @@ public final class VoiceDictCorrector {
     }
 
     private static String userPath(String name) {
-        return new File(com.osfans.trime.core.DataManager.getUserDataDir(), name).getAbsolutePath();
+        // 词库放在 rime 根目录 /sdcard/Documents/rime/，不是方案组子目录
+        return new File(com.osfans.trime.Config.getDataDir(), name).getAbsolutePath();
     }
 
     public synchronized void reload() {
