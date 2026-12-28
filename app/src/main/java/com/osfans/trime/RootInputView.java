@@ -508,7 +508,7 @@ public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
                 } else if (floatMode) {
                     float targetY = mRoot.getY() - mPreedit.getHeight();
                     mPreedit.setTranslationY(targetY);
-                    mPreedit.setTranslationX(mRoot.getX() + mCenterLayout.getX());
+                    mPreedit.setTranslationX(floatVisualLeft() + mCenterLayout.getX());
                 } else {
                     float targetY = mRoot.getTop() - mPreedit.getHeight();
                     mPreedit.setTranslationY(targetY);
@@ -532,7 +532,7 @@ public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
                             break;
                         case BOTTOM_RIGHT:
                             if (floatMode)
-                                x = mCenterLayout.getWidth() - mPreedit.getWidth() + (int) mRoot.getX() + (int) mCenterLayout.getX();
+                                x = Math.round(floatVisualLeft() + floatVisualWidth() - mPreedit.getWidth() + mCenterLayout.getX());
                             else
                                 x = mCenterLayout.getWidth() - mPreedit.getWidth() + (int) mCenterLayout.getX();
                             y = mParentLocation[1] - mPreedit.getHeight() - candSpacing;
@@ -545,7 +545,7 @@ public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
                         case BOTTOM_LEFT:
                         default:
                             if (floatMode)
-                                x = (int) mRoot.getX();
+                                x = Math.round(floatVisualLeft());
                             else
                                 x = (int) mCenterLayout.getX();
                             y = mParentLocation[1] - mPreedit.getHeight() - candSpacing;
@@ -566,8 +566,9 @@ public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
                                         - candSpacing;
                     }
                 }
-                if (x > mMaxWidth - mPreedit.getWidth()) {
-                    x = mMaxWidth - mPreedit.getWidth();
+                int preeditRight = floatMode ? Math.round(floatVisualLeft() + floatVisualWidth()) : mMaxWidth;
+                if (x > preeditRight - mPreedit.getWidth()) {
+                    x = preeditRight - mPreedit.getWidth();
                 }
                 if (x < 0) x = 0;
                 if (y < 0) y = 0;
@@ -835,6 +836,17 @@ public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
 
     public View getRoot() {
         return mCandidatesOnly ? mHardwareBar : mRoot;
+    }
+
+    /** float 模式：mRoot 以 pivotX 顶部中心缩放后，视觉左边缘在 RootInputView 内的 x。 */
+    private float floatVisualLeft() {
+        if (mRoot == null) return 0;
+        return mRoot.getX() + mRoot.getPivotX() * (1 - mRoot.getScaleX());
+    }
+
+    /** float 模式：缩放后的视觉宽度。 */
+    private float floatVisualWidth() {
+        return mRoot == null ? 0 : mRoot.getWidth() * mRoot.getScaleX();
     }
 
     private static float clampKeyboardWidth(float width, int available) {
@@ -1776,7 +1788,7 @@ public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
                 if (Config.isFloatMode()) {
                     float targetY = mRoot.getTop() - mRoot.getY() - mCloud.getHeight();
                     mCloud.setTranslationY(targetY);
-                    mCloud.setTranslationX(-(TrimeService.getInstance().getMaxWidth() - mRoot.getX() - mRoot.getWidth()));
+                    mCloud.setTranslationX(-(TrimeService.getInstance().getMaxWidth() - floatVisualLeft() - floatVisualWidth()));
                 } else {
                     float targetY = mRoot.getTop() - mCloud.getHeight();
                     mCloud.setTranslationY(targetY);
@@ -2099,7 +2111,15 @@ public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
     }
 
     public void setFloatMode(boolean value) {
+        boolean changed = Config.isFloatMode() != value;
         Config.setFloatMode(value);
+        // ★ 每次切进悬浮都从居中开始：旧版 mRoot 宽度错成 0.8 倍时拖动存下的
+        //   float_mode_x 在新满宽缩放下会让键盘明显偏右（左空 180px、右贴边）。
+        //   悬浮中拖动仍会保存位置，主题重建不丢；重新开启则重置居中。
+        if (value && changed) {
+            Config.setFloatModeX(0);
+            Config.setFloatModeY(0);
+        }
         mHandler.post(new Runnable() {
             @Override
             public void run() {

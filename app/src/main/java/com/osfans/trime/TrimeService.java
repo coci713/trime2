@@ -1010,7 +1010,11 @@ public class TrimeService extends InputMethodService {
         if (Config.isFloatMode()) {
             outInsets.contentTopInsets = getHeight();
             outInsets.visibleTopInsets = getHeight();
-            outInsets.touchableRegion.set(lc[0], lc[1], lc[0] + mRoot.getWidth(), lc[1] + mRoot.getHeight());
+            // 悬浮态 mRoot 做了 setScaleX/Y，触摸区必须用缩放后的视觉宽高，
+            // 否则会多出一块透明可点区域挡住宿主 App。
+            int vw = Math.round(mRoot.getWidth() * mRoot.getScaleX());
+            int vh = Math.round(mRoot.getHeight() * mRoot.getScaleY());
+            outInsets.touchableRegion.set(lc[0], lc[1], lc[0] + vw, lc[1] + vh);
             View mPreedit = mRootInputView.getPreedit();
             if (mPreedit.getVisibility() == View.VISIBLE) {
                 int[] plc = getLocationInWindow(mPreedit);
@@ -4008,7 +4012,11 @@ public class TrimeService extends InputMethodService {
 
     public int getWidth(int availableWidth) {
         int width=Math.max(1,availableWidth);
-        if (Config.isSmallMode() || Config.isFloatMode())
+        // ★ 悬浮模式不再走 small_mode 窄宽度：RootInputView.onMeasure 会用它改写
+        //   mCenterLayout 的 LP 宽度，若这里按 small 宽（默认 0.8）返回，悬浮键盘只有
+        //   1008 宽、缩放后整体偏右贴边（用户反馈"悬浮还是没有解决"）。
+        //   悬浮是满宽 + 整体 setScaleX/Y 等比缩放，宽度必须与普通模式一致。
+        if (Config.isSmallMode())
             return Math.max(Math.min(Config.getSmallModeWidth(width),width),Math.max(1,(int)(width*0.2)));
         return width;
     }
