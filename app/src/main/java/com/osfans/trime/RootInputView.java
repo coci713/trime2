@@ -316,7 +316,8 @@ public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
         mRoot.setClipChildren(false);
         mRoot.setClipToPadding(false);
         mRoot.setOrientation(LinearLayout.HORIZONTAL);
-        if (Config.isSmallMode()) {
+        // 悬浮优先：单手 + 悬浮同时开时不挂单手左右布局（否则 mRoot 里多两个 0 宽子视图、宽度也按单手算）。
+        if (Config.isSmallMode() && !floatMode) {
             mLeftLayout = new FrameLayout(context);
             mLeftLayout.setVisibility(View.GONE);
             mRightLayout = new FrameLayout(context);
@@ -436,13 +437,14 @@ public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
 
 
         mCenterLayout = new RoundedLayout.Frame(context);
-        if (Config.isSmallMode()) mCenterLayout.roundedClip().configure(ThemeManager.getStyle());
+        boolean singleHand = Config.isSmallMode() && !floatMode;
+        if (singleHand) mCenterLayout.roundedClip().configure(ThemeManager.getStyle());
         mCenterLayout.setClipChildren(false);
         mCenterLayout.setClipToPadding(false);
-        if (Config.isSmallMode())
+        if (singleHand)
             mRoot.addView(mLeftLayout, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getContentHeight(), 1));
         mRoot.addView(mCenterLayout, new LinearLayout.LayoutParams(trime.getWidth(), ThemeManager.getContentHeight()));
-        if (Config.isSmallMode())
+        if (singleHand)
             mRoot.addView(mRightLayout, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getContentHeight(), 1));
 
         mInputViewRoot = new LinearLayout(context);
@@ -696,7 +698,7 @@ public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
             //win.setDecorFitsSystemWindows(false);
             win.setNavigationBarColor(ThemeManager.getStyle().getBackgroundColor(0));
         }
-        if (Config.isSmallMode()) {
+        if (Config.isSmallMode() && !floatMode) {
             if (Config.getSmallModeGravity() == Gravity.LEFT) {
                 mLeftLayout.setVisibility(GONE);
                 mRightLayout.setVisibility(VISIBLE);

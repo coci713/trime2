@@ -1023,7 +1023,7 @@ public class TrimeService extends InputMethodService {
             View mCloud = mRootInputView.getCloud();
             if (mCloud.getVisibility() == View.VISIBLE) {
                 int[] plc = getLocationInWindow(mCloud);
-                outInsets.touchableRegion.union(new Rect(plc[0], plc[1], plc[0] + mPreedit.getWidth(), plc[1] + mPreedit.getHeight()));
+                outInsets.touchableRegion.union(new Rect(plc[0], plc[1], plc[0] + mCloud.getWidth(), plc[1] + mCloud.getHeight()));
             }
         } else {
             outInsets.contentTopInsets = lc[1];
@@ -4004,7 +4004,9 @@ public class TrimeService extends InputMethodService {
         //   键盘比 toolbar 宽（用户反馈"toolbar 缩小比较键盘更小"）。
         //   悬浮键盘应基于满宽再整体等比缩放（RootInputView floatMode 分支 setScaleX/Y），
         //   所以 floatMode 时返回 maxWidth，toolbar 与键盘等宽。
-        if (Config.isSmallMode())
+        // ★ 2026-12-28：悬浮优先于单手。两者同时开时若还按 small 宽返回，
+        //   悬浮键盘又会被压成 0.8 宽并左对齐（今天刚修的问题会复现）。
+        if (Config.isSmallMode() && !Config.isFloatMode())
             //if (Rime.getRimeOption("small_mode"))
             return Math.max(Math.min(Config.getSmallModeWidth(), (getMaxWidth())), (int) (getMaxWidth() * 0.2));
         return getMaxWidth();
@@ -4016,7 +4018,7 @@ public class TrimeService extends InputMethodService {
         //   mCenterLayout 的 LP 宽度，若这里按 small 宽（默认 0.8）返回，悬浮键盘只有
         //   1008 宽、缩放后整体偏右贴边（用户反馈"悬浮还是没有解决"）。
         //   悬浮是满宽 + 整体 setScaleX/Y 等比缩放，宽度必须与普通模式一致。
-        if (Config.isSmallMode())
+        if (Config.isSmallMode() && !Config.isFloatMode())
             return Math.max(Math.min(Config.getSmallModeWidth(width),width),Math.max(1,(int)(width*0.2)));
         return width;
     }
