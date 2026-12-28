@@ -61,6 +61,7 @@ public final class MenuKeyboardView extends LinearLayout {
     private MenuResourceChoices resources;
     private String appearanceKey="",themeName="",styleName="";
     private boolean disposed;
+    private boolean mEffectsDirectClose;   // ★ 2026-12-28：从 ⊞ 开关板进特效页时，返回直接关面板回键盘
     private String fingerprint="";
     private final Runnable refreshTask=()->{if(!disposed&&isAttachedToWindow())refresh();};
 
@@ -118,8 +119,13 @@ public final class MenuKeyboardView extends LinearLayout {
     private void showGroups(){groups=new MenuGroupChoices();showPage(Page.GROUPS);}
     private void showAppearance(boolean themes){appearance=new MenuAppearanceChoices(themes);showPage(themes?Page.THEMES:Page.STYLES);}
     private void showResources(boolean tools){resources=new MenuResourceChoices(tools);showPage(tools?Page.TOOLS:Page.SCRIPTS);}
-    public void showEffects(){showPage(Page.EFFECTS);}
-    public void back(){if(page!=Page.MENU){appearance=null;groups=null;resources=null;showPage(Page.MENU);}else close.run();}
+    public void showEffects(){showEffects(false);}
+    /** directClose=true：返回箭头直接收起整个菜单回主键盘，不再退回中文2自己的菜单页。 */
+    public void showEffects(boolean directClose){mEffectsDirectClose=directClose;showPage(Page.EFFECTS);}
+    public void back(){
+        if(page==Page.EFFECTS&&mEffectsDirectClose){close.run();return;}
+        if(page!=Page.MENU){appearance=null;groups=null;resources=null;showPage(Page.MENU);}else close.run();
+    }
     private boolean toggleEvent(Event event){
         return event.getCode()==KeyEvent.KEYCODE_SWITCH_CHARSET
                 &&TextUtils.isEmpty(event.getCommit())&&TextUtils.isEmpty(event.getText());

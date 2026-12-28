@@ -16,6 +16,9 @@ import android.widget.TextView;
 import com.osfans.trime.core.CandidateItem;
 import com.osfans.trime.core.Rime;
 import com.osfans.trime.theme.KeyStyle;
+import com.osfans.trime.theme.Style;
+
+import org.luaj.LuaValue;
 import com.osfans.trime.theme.ThemeManager;
 
 /**
@@ -194,12 +197,19 @@ public class DefOverlay {
         if (epoch == mAppliedEpoch) return;   // 配色没变，不重复设
         mAppliedEpoch = epoch;
         try {
-            KeyStyle ks = ThemeManager.getStyle().getKeyStyle();
+            Style style = ThemeManager.getStyle();
+            KeyStyle ks = style.getKeyStyle();
             int textColor = 0xFF222222;
             int bgColor = 0xCCFFFFFF;
             if (ks != null) {
                 textColor = ks.getTextColor();
-                bgColor = (ks.getBackgroundColor() & 0x00FFFFFF) | 0xCC000000;
+                // ★ 2026-12-28：键帽背景若的图片/9-patch（如 Q40「代号09·深色」的 zj.9.png），
+                //   getBackgroundColor() 会退回 DEFAULT_BG_COLOR=白色 ⇒ 浮层变成白底白块。
+                //   这种情况改用主题根 background 色（深色主题即深灰），保持半透明。
+                LuaValue kb = ks.get("background");
+                int base = kb.isnumber() ? ks.getBackgroundColor()
+                        : style.getColor("background", 0xFF242426);
+                bgColor = (base & 0x00FFFFFF) | 0xCC000000;
             }
             int subColor = blend(textColor, bgColor, 0.30f);   // 标题从正文+背景派生，不再固定灰
             mBody.setTextColor(textColor);

@@ -345,6 +345,13 @@ public class SwitchBoard {
                         Function.showPrefDialog(mContext);
                     }));
         }
+        // ★ 2026-12-28：把 1.1.1 的「键盘特效」选择页接进 ⊞ 开关板；
+        //   返回箭头直接关面板回主键盘，不再退回中文2自己的菜单页。
+        cells.add(buildStaticCell("特效", R.drawable.ic_sw_effects,
+                () -> {
+                    dismiss();
+                    mService.showKeyboardEffectsMenuDirect();
+                }));
 
         // ★★ 2026-10-13 用户要求：单手开关只做一个，并到「UTF-8」那一行，
         //   不再顶部单独占一行、也不放「左手/右手」—— 换手点键盘空侧的箭头图标即可。

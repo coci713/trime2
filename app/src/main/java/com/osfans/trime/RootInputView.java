@@ -1260,6 +1260,13 @@ public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
         if(isMenuVisible())mMenuView.showEffects();
     }
 
+    /** ★ 2026-12-28：从 ⊞ 开关板进入特效页，返回直接回主键盘（不经过菜单页）。 */
+    public void showKeyboardEffectsMenuDirect(){
+        if(!isActive())return;
+        if(!isMenuVisible())showMenu(false);
+        if(isMenuVisible())mMenuView.showEffects(true);
+    }
+
     /** Opens the opt-in AI handwriting test keyboard inside the IME window. */
     public void showAiHandwritingView(){
         if(!isActive())return;

@@ -3946,6 +3946,7 @@ public class TrimeService extends InputMethodService {
 
     public void showMenu(){if(isActive()&&mRootInputView!=null)mRootInputView.showMenu(false);}
     public void showKeyboardEffectsMenu(){if(isActive()&&mRootInputView!=null)mRootInputView.showKeyboardEffectsMenu();}
+    public void showKeyboardEffectsMenuDirect(){if(isActive()&&mRootInputView!=null)mRootInputView.showKeyboardEffectsMenuDirect();}
     public void refreshKeyboardEffects(){
         if(!isActive()||mRootInputView==null)return;
         mRootInputView.refreshKeyboardEffects();
