@@ -31,6 +31,7 @@ import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.Build
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.KeyboardAlt
 import androidx.compose.material.icons.outlined.Mic
@@ -341,11 +342,25 @@ private fun SettingsHomeScreen(
             item { SectionHeader("方案与词库") }
             item {
                 SettingsCard {
+                    val dictContext = LocalContext.current
                     SettingsRow(
                         icon = Icons.Outlined.TextSnippet,
                         label = "输入方案",
                         summary = "方案组 / 管理方案 / 输入方案",
                         onClick = onSchemaMenu,
+                    )
+                    // ★ 2026-12-28：1.1.1 上游在 PrefLauncher.java 加了「用户词库管理」入口，
+                    //   本地用的是 Compose 版 PrefLauncher.kt，合并时同步补上。
+                    RowDivider()
+                    SettingsRow(
+                        icon = Icons.Outlined.Edit,
+                        label = "用户词库管理",
+                        summary = "查看与编辑用户词典",
+                        onClick = {
+                            dictContext.startActivity(
+                                Intent(dictContext, com.osfans.trime.data.userdict.UserDictionaryActivity::class.java)
+                            )
+                        },
                     )
                 }
             }

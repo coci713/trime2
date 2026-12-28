@@ -73,6 +73,29 @@ Documents/rime/
 
 每个主题使用一个独立目录，包含 `main.lua`、`styles/` 和 `keyboards/`。主题负责定义默认配色、键盘选择逻辑、预设按键及服务配置，不负责定义 Rime 的编码和词典。
 
+主题可以在 `main.lua` 定义公共非颜色样式，配色文件写 `style_inherit = true` 后会使用它。公共样式负责字号、字体、圆角、描边宽度、阴影高度、动画时长、边距、菜单列数和工具栏尺寸；各配色仍独立保留背景、文字颜色、阴影颜色、描边颜色、图片和音效。默认主题的 26 个配色已接入，并把重复属性提取到公共表；各配色有意保留的尺寸和形状差异仍可独立覆盖。
+
+```lua
+style_base = {
+    common = { text_size = 20, corner_radius = 8, elevation = 2 },
+    key = {
+        text_size = 20,
+        margins = { left = 2, top = 2, right = 2, bottom = 3 },
+        pressed = { scale_x = 0.9, scale_y = 0.9 },
+    },
+    toolbar = { height = 48, key = { text_size = 16 } },
+    menu = { column_count = 4, spacing = 4, item_height = 48, icon_size = 24 },
+}
+```
+
+继承按属性递归补齐，优先级从低到高为：运行时默认值 → `style_base.common` → 公共组件配置 → 配色自身配置 → 配色补丁。配色中仍显式写出的同名值优先；想让它随主题统一变化，就删除该独立值。主题补丁可以修改 `style_base`，配色补丁只影响当前配色。编辑器会标明“继承自主题公共样式”，单独修改后保存覆盖，清除覆盖后恢复继承。
+
+公共表不继承配色的颜色和背景；菜单、工具栏的按钮列表分别使用 style_base.menu.keys、style_base.toolbar.keys 共享，列表包含的名称、图标和按键事件完整保留；样式编辑器仍可为单个配色保存自己的菜单或工具栏列表。音效与振动也可按组件共享；默认配色的玻璃材质参数也保留独立设置。字体数组与八值 `corner_radii` 整体复制，不改动原表。已缺失或禁用的预览、遮罩等可选节点不会被自动创建，需要继承时先定义对应空表。旧主题没有 `style_inherit = true` 时沿用原加载路径。
+
+主题编辑器的“公共样式”中，“菜单”和“工具栏”提供共享项目管理。样式编辑器的按钮列表及菜单项目管理页会显示“继承自主题公共样式”或“当前样式独立列表”；“继承与覆盖操作”支持编辑当前样式、跳转主题公共列表、解除继承保留当前列表，以及清除覆盖恢复继承。候选栏与展开候选支持音效开关、音效资源、振动开关和振动波形；普通候选、预编辑候选和云候选点击时按配置播放反馈，并遵守音效与振动状态开关。
+
+主题编辑器的“公共样式”可按组件切换；通用字体、各组件字号、圆角、边距、菜单和工具栏等属性均可修改。编辑器生成的 `style_overrides` 是配色独立覆盖的标记，无需手工维护；旧格式的手写补丁仍然有效。
+
 ### 基本信息与动态键盘
 
 `themes/my_theme/main.lua` 示例：
@@ -106,7 +129,7 @@ end
 | `get_keyboard(id, alphabet)` | 根据方案 ID 和编码字符集选择键盘；用户手动指定的键盘优先 |
 | `action_labels` | 输入框不同动作对应的回车键标签 |
 | `preset_keys` | 可被键盘及工具栏引用的预设事件 |
-| `ai_config` / `asr_config` | 自定义 AI / 语音识别服务 |
+| `ai_config` / `asr_config` / `ahw_config` | 自定义 AI / 语音识别 / AI 手写识别服务 |
 
 示例依赖主题内已有 `qwerty26.lua`、`qwerty27.lua`、`qwerty36.lua` 和 `styles/light/main.lua`，因此建议从完整默认主题副本开始修改。
 
@@ -176,9 +199,19 @@ asr_config = {
     system_prompt = "请将语音准确转写为中文。",
     extra_params = { stream = false },
 }
+
+-- 独立于对话 AI；需使用支持图片输入的多模态模型。留空时使用内置蓝心识别。
+ahw_config = {
+    base_url = "",
+    model = "",
+    key = "",
+    prompt = "识别这次书写，只返回约定的候选 JSON。",
+    system_prompt = "你是输入法的手写识别器。请只识别图片中的字，不要解释或回答问题。",
+    extra_params = { stream = false },
+}
 ```
 
-请根据服务商文档填写真实地址和模型。当前内置客户端不支持流式输出；ASR 自定义服务需要支持 `input_audio` 多模态输入。`extra_params` 可以使用 JSON 字符串或 Lua table。API Key 可能以明文保存在源码、补丁及备份中，请勿将包含密钥的主题上传至公开仓库。使用外部 AI 或语音服务时，相关文本或音频可能发送至所配置的服务端。
+请根据服务商文档填写真实地址和模型。当前内置客户端不支持流式输出；ASR 自定义服务需要支持 `input_audio` 多模态输入，`ahw_config` 需要支持图片输入的多模态模型。`ahw_config` 与对话 `ai_config` 分开，避免普通对话模型被误用于手写识别；留空 API、模型和密钥时使用内置蓝心识别。`extra_params` 可以使用 JSON 字符串或 Lua table。API Key 可能以明文保存在源码、补丁及备份中，请勿将包含密钥的主题上传至公开仓库。使用外部 AI、语音或图片识别服务时，相关文本、音频或手写图片可能发送至所配置的服务端。
 
 ## 配色配置
 
@@ -248,6 +281,38 @@ composition = {
 ```
 
 模糊区域随悬浮窗口移动、增减候选和换行而更新，窗口隐藏时移除；不支持时使用回退底色。八值圆角的模糊区域限制与根节点相同。
+
+样式编辑器中，“悬浮窗口”的“悬浮窗口位置”和“预编辑”的“预编辑显示模式”使用内置单选列表。窗口位置对应 `fixed`、`bottom_left`、`bottom_right`、`top_left`、`top_right`、`left`、`right`、`left_up`、`right_up`、`drag`；嵌入模式对应 `none`、`preview`、`composition`、`input`。中文说明旁显示实际保存值，Lua 中仍使用这些原始字符串；未单独定义的位置默认为 `fixed`，嵌入模式默认为 `none`。历史字符串别名 `"true"`／`"preedit"` 会映射到相应列表项，原值保持不变直到用户选择别的项目。
+
+### 键盘粒子特效
+
+键盘菜单的“键盘特效”页可独立切换飘雪、下雨、星光、流星、萤火虫和樱花，支持同时开启及“全部关闭”。已有自定义菜单可在“添加功能”中添加入口或单项开关。运行开关全局保存，优先于样式中的默认值；没有保存过开关状态时使用样式定义。默认主题的六种效果均关闭，全屏默认关闭。
+
+在配色文件的根节点配置 `keyboard_effects`，也可通过样式编辑器的“键盘粒子特效”节点编辑。例如：
+
+```lua
+keyboard_effects = {
+    fullscreen = false,       -- true 时越过键盘，覆盖输入法窗口的可视区域
+    touch_disturbance = true, -- 收到点击、滑动时让附近粒子直接向外弹开
+    touch_radius = 126,       -- 扰动半径，dp
+    touch_strength = 145,     -- 扰动强度，0 为不推动
+    frame_rate = 30,          -- 15～45 帧，默认 30
+    density = 0.55,           -- 0～2，0 为不生成粒子
+    speed = 1.0,             -- 整体速度倍数，0.1～3
+    wind = 0.10,             -- -1～1，负数向左
+    opacity = 0.72,          -- 整体透明度，0～1
+    snow = { enabled = false, color = 0xffeff7ff, size = 2.5, speed = 0.75 },
+    rain = { enabled = false, color = 0xff8acbff, size = 2.2, speed = 1.0 },
+    starlight = { enabled = false, color = 0xfff6e9ac, size = 2.2, speed = 1.0 },
+    meteor = { enabled = false, color = 0xffffefb0, size = 2.2, speed = 0.75 },
+    firefly = { enabled = false, color = 0xffffd985, size = 3.2, speed = 0.65 },
+    sakura = { enabled = false, color = 0xfff5b8d1, size = 6.4, speed = 0.75 },
+}
+```
+
+单项 `enabled` 为默认开关，`color` 为 ARGB 颜色，`size` 单位为 dp，单项 `speed` 与整体速度相乘。触摸扰动采用一次性径向爆发：按下或滑动经过时，附近粒子立即向外弹开，随后惯性减速，继续原有运动，不绘制扩散圆环；键盘外直接传给应用的触摸，输入法收不到，因此不会触发扰动。全屏仅扩展绘制，不改变窗口原有触摸区域。普通模式遵守键盘区域及整体圆角裁剪，单手、悬浮和横竖屏切换时重新适配。多效果共用最多 180 个粒子；隐藏输入法或全部关闭后不再安排动画帧。
+
+可在主题中使用 `Keyboard_effects` 预定义键打开该页面，或定义 `{ send = "SETTINGS", option = "keyboard_effects", label = "键盘特效" }`。六种效果的开关名为 `keyboard_effect_snow`、`keyboard_effect_rain`、`keyboard_effect_starlight`、`keyboard_effect_meteor`、`keyboard_effect_firefly`、`keyboard_effect_sakura`，全屏开关为 `keyboard_effect_fullscreen`，事件类型使用 `Mode_switch`。
 
 ### 云输入
 
@@ -755,7 +820,7 @@ toolbar.hide.text = "bunny.png"
 
 #### 4.4 预编辑与 Composition
 
-`preedit` 用于预编辑文字区域，可配置 `text_size`、`text_color`、`background`；`inline` 选择嵌入编辑模式，内置示例有 `none`、`input`、`composition`、`preedit`。`composition` 是独立悬浮窗口。
+`preedit` 用于预编辑文字区域，可配置 `text_size`、`text_color`、`background`；`inline` 的四种嵌入模式为 `"none"`（不嵌入）、`"preview"`（候选预览）、`"composition"`（预编辑文字）、`"input"`（原始编码）。`"preedit"` 是 `"composition"` 的兼容别名，字符串 `"true"` 是 `"preview"` 的兼容别名。`composition` 节点则配置独立悬浮窗口。
 
 | Composition 属性 | 含义 |
 |---|---|

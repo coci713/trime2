@@ -35,6 +35,7 @@ import com.osfans.trime.theme.ThemeManager;
 import org.luaj.LuaValue;
 
 import java.util.ArrayList;
+import java.util.function.Consumer;
 
 public class CandidateView extends LinearLayout implements View.OnClickListener {
 
@@ -50,6 +51,8 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
     private boolean mExpanded;
     /** ★ 2026-10-12：工具栏尚未创建时先暂存的剪贴板建议内容。 */
     private CharSequence mPendingClipSuggestion;
+    private Consumer<CandidateItem> mCustomCandidateSelected;
+    private int mCustomCandidatesVersion;
 
     public CandidateView(@NonNull Context context) {
         super(context);
@@ -140,7 +143,9 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
     }
     @Override
     public void onClick(View v) {
-        if (mAdapter.getItemCount()>0)
+        if (mCustomCandidateSelected != null)
+            mTrime.requestHideSelf(0);
+        else if (mAdapter.getItemCount()>0)
             mTrime.showExtractedCandidatesView(true);
         else
             mTrime.requestHideSelf(0);
@@ -162,6 +167,7 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
 
 
     public void update() {
+        if (mCustomCandidateSelected != null) return;
         if (mTrime.isRimeSwitcherMenu()) {
             showSwitcherMenu();
             return;
@@ -180,6 +186,7 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
     public void show() {
         // 部署/重启窗口内引擎不可用：直接跳过，别直调 JNI
         if (!Rime.isEngineAvailable()) return;
+        if (mCustomCandidateSelected != null) return;
         if (mTrime.isRimeSwitcherMenu()) {
             showSwitcherMenu();
             return;
@@ -211,6 +218,7 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
                 + " view=" + Integer.toHexString(System.identityHashCode(this)));
         // 部署/重启窗口内引擎不可用：直接跳过，别直调 JNI
         if (!Rime.isEngineAvailable()) return;
+        if (mCustomCandidateSelected != null) return;
         if (mTrime.isRimeSwitcherMenu()) {
             showSwitcherMenu();
             return;
@@ -292,6 +300,7 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
      * 候选栏只在该有候选时出现，无候选时不占位 —— 这条别动，否则空档很难看。
      */
     public void showToolbarView(boolean b) {
+        if (mCustomCandidateSelected != null) b = mAdapter.getItemCount() == 0;
         ensureToolbar();
         // ★ 2026-11-22：录音遮罩生效期间，候选/工具栏的显隐**只记账不落地** ——
         //   否则语音过程中来一次候选刷新，图标就又从波形底下冒出来了。
@@ -417,9 +426,33 @@ public class CandidateView extends LinearLayout implements View.OnClickListener 
     }
 
     public void setData(ArrayList<CandidateItem> data) {
+        if (mCustomCandidateSelected != null) return;
         if (mTrime.isRimeSwitcherMenu())
             mAdapter.setMenuData(data, Rime.getHighlightRimeCandidate());
         else mAdapter.setData(data);
+    }
+
+    /** Temporarily owns the existing bar; engine updates cannot replace these candidates. */
+    public void setCustomCandidates(ArrayList<CandidateItem> data, Consumer<CandidateItem> selected) {
+        mCustomCandidateSelected = selected;
+        final int version = ++mCustomCandidatesVersion;
+        final ArrayList<CandidateItem> items = new ArrayList<>(data);
+        Runnable update = new Runnable() {
+            @Override public void run() {
+                if (version != mCustomCandidatesVersion) return;
+                if (mListView.isComputingLayout()) { mListView.post(this); return; }
+                mAdapter.setCustomCandidates(items, selected);
+                mListView.scrollToPosition(0);
+                showToolbarView(items.isEmpty());
+                mHide.setContentDescription(selected == null ? "更多候选" : "收起键盘");
+                announceCandidate(0);
+            }
+        };
+        update.run();
+    }
+
+    public void clearCustomCandidates() {
+        if (mCustomCandidateSelected != null) setCustomCandidates(new ArrayList<>(), null);
     }
 
     public int getIdx() {

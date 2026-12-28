@@ -103,6 +103,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
     private final Key mAsciiKey;
     private final Key mDefKey;
     private Key mKey;
+    private OnClickListener mActionClickListener;
     private TextView mClick;
     private TextView mHint;
     private TextView mLongClick;
@@ -590,7 +591,7 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
 
         if (mKey != null && changed) {
             if (pressed) {
-                setOnClickListener(this);
+                updateClickListener();
                 if (mKey.getLongClick() != null || mKey.hasPopup() || mKey.getEvent().isRepeatable() || (mKey.isShift())) {
                     postDelayed(mLongClickRunnable, mKeyStyle.getLongClickTime());
                 }
@@ -1307,8 +1308,18 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
         mClick.setText(mKeyStyle.getSpan(text));
         if (text != null)
             mClick.setSingleLine(!text.contains("/n"));
-        setOnClickListener(this);
+        updateClickListener();
         setContentDescription(text);
+    }
+
+    /** Uses the normal key appearance while routing activation to a custom action. */
+    public void setActionClickListener(OnClickListener listener) {
+        mActionClickListener = listener;
+        updateClickListener();
+    }
+
+    private void updateClickListener() {
+        super.setOnClickListener(mActionClickListener != null ? mActionClickListener : this);
     }
 
 

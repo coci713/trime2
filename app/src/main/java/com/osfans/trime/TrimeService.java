@@ -482,6 +482,7 @@ public class TrimeService extends InputMethodService {
     @Override
     public void onFinishInput() {
         // ★ 2026-12-07：结束输入会话时清理硬件按键配对状态。
+        if(mRootInputView!=null)mRootInputView.hideAiHandwritingView();
         mInputSessionActive = false;
         if (mRime != null) mRime.setCloudHistoryPrivate(true);
         clearCloudInput();
@@ -509,7 +510,7 @@ public class TrimeService extends InputMethodService {
     public void onWindowHidden() {
         // ★ 2026-12-01 实体键盘：系统可能先隐藏软键盘窗口，再显示实体键盘候选容器。
         clearCloudInput();
-        if(mRootInputView!=null)mRootInputView.hideMenu();
+        if(mRootInputView!=null){mRootInputView.hideMenu();mRootInputView.hideAiHandwritingView();}
         mHardwareInput = false;
         boolean hadHardwareCandidates = mHardwareCandidatesShown;
         mHardwareCandidatesShown = false;
@@ -1150,6 +1151,7 @@ public class TrimeService extends InputMethodService {
 
     @Override
     public void onStartInput(EditorInfo attribute, boolean restarting) {
+        if(mRootInputView!=null)mRootInputView.hideAiHandwritingView();
         if(!restarting&&mRootInputView!=null)mRootInputView.hideMenu();
         clearDeleteHistory();
         mPhysicalKeyboardKnown = false;
@@ -1439,6 +1441,11 @@ public class TrimeService extends InputMethodService {
             int code = event.getCode();
             switch (code) {
                 case KeyEvent.KEYCODE_SWITCH_CHARSET:
+                    if (Config.isKeyboardEffectToggle(event.getToggle())) {
+                        Config.setKeyboardEffectEnabled(event.getToggle(),!Config.isKeyboardEffectEnabled(event.getToggle()));
+                        refreshKeyboardEffects();
+                        return;
+                    }
                     if (Config.CLOUD_INPUT_OPTION.equals(event.getToggle())) {
                         setCloudInputEnabled(!Config.isCloudInput());
                         break;
@@ -1546,6 +1553,12 @@ public class TrimeService extends InputMethodService {
                     switch (event.getOption()) {
                         case "cloud":
                             com.osfans.trime.cloud.CloudInputActivity.open(this);
+                            break;
+                        case "ai_handwriting":
+                            if (mRootInputView != null) mRootInputView.showAiHandwritingView();
+                            break;
+                        case "keyboard_effects":
+                            showKeyboardEffectsMenu();
                             break;
                         case "theme":
                             if (!TextUtils.isEmpty(event.getSelect()))
@@ -3465,6 +3478,13 @@ public class TrimeService extends InputMethodService {
         mRime.selectCandidate(index);
     }
 
+    /** Starts the configured system or cloud speech recognizer from a keyboard key gesture. */
+    public void startVoiceInput() {
+        if (!isActive()) return;
+        if (mSpeech == null) mSpeech = new Speech(this);
+        mSpeech.start();
+    }
+
     public void selectPagedCandidate(int index) {
         mRime.selectPagedCandidate(index);
     }
@@ -3925,6 +3945,13 @@ public class TrimeService extends InputMethodService {
     }
 
     public void showMenu(){if(isActive()&&mRootInputView!=null)mRootInputView.showMenu(false);}
+    public void showKeyboardEffectsMenu(){if(isActive()&&mRootInputView!=null)mRootInputView.showKeyboardEffectsMenu();}
+    public void refreshKeyboardEffects(){
+        if(!isActive()||mRootInputView==null)return;
+        mRootInputView.refreshKeyboardEffects();
+        mRootInputView.refreshMenu();
+        mRootInputView.invalidateAllKeys();
+    }
 
     /**
      * ★★ 2026-10-12 本地定制：Windows 键（TB_menu）打开「方案开关」板。

@@ -9,6 +9,8 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.view.View;
+import android.widget.FrameLayout;
+import android.widget.ListView;
 import android.widget.TextView;
 
 /**
@@ -53,6 +55,23 @@ public final class HomeAppearance {
         // ★ 2026-12-19：水波纹颜色跟紫罗兰主题走（原来是写死的蓝色 0x20245bb1）
         v.setBackground(new RippleDrawable(ColorStateList.valueOf(dark ? 0x28ffffff : 0x266b4ca8), shape(color,radius,stroke), shape(Color.WHITE,radius,0)));
         v.setOnClickListener(action); v.setFocusable(true);
+    }
+    /** ListView owns clicks; its pressed state is drawn on the visible card, above its content. */
+    public FrameLayout listCard(View content, int radius) {
+        FrameLayout card = new FrameLayout(context);
+        card.setBackground(shape(surface, radius, outline));
+        card.setForeground(new RippleDrawable(ColorStateList.valueOf(dark ? 0x28ffffff : 0x20245bb1),
+                null, shape(Color.WHITE, radius, 0)));
+        card.setDuplicateParentStateEnabled(true);
+        card.addView(content, new FrameLayout.LayoutParams(-1, -2));
+        return card;
+    }
+    /** Use the platform thumb to seek through long lists without taking over item touches. */
+    public void fastScroll(ListView list) {
+        list.setVerticalScrollBarEnabled(true);
+        list.setVerticalScrollbarPosition(View.SCROLLBAR_POSITION_RIGHT);
+        list.setScrollBarStyle(View.SCROLLBARS_INSIDE_INSET);
+        list.setFastScrollEnabled(true);
     }
     public TextView text(String text, int sp, int color, boolean medium) {
         TextView v = new TextView(context); v.setText(text); v.setTextSize(sp); v.setTextColor(color);

@@ -131,10 +131,12 @@ public class FloatCandidateAdapter extends RecyclerView.Adapter<FloatCandidateAd
             }
         });
         // 在这里只设置一次监听器
+        CandidateFeedback.bind(holder.itemView);
         holder.itemView.setOnClickListener(v -> {
             int position = holder.getBindingAdapterPosition(); // 获取当前实时位置
             if (position != RecyclerView.NO_POSITION && mData != null) {
                 CandidateItem item = mData.get(position);
+                CandidateFeedback.play(v, mCandidateStyle);
                 if (item.getIndex() == -1) {
                     // ★ 2026-10-20：浮动候选（符号/表情/剪贴板/短语）是整段提交，不进词组词流
                     TrimeService.getInstance().commitText(item.getText(), false);
