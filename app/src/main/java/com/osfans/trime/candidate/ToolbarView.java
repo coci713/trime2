@@ -35,6 +35,7 @@ import com.osfans.trime.TrimeService;
 import com.osfans.trime.core.Rime;
 import com.osfans.trime.core.RimeSchema;
 import com.osfans.trime.keyboard.KeyView;
+import com.osfans.trime.keyboard.MenuKeyState;
 import com.osfans.trime.theme.KeyStyle;
 import com.osfans.trime.theme.Style;
 import com.osfans.trime.theme.ThemeManager;
@@ -271,9 +272,7 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                         }
                     });
                     key.setText(aSwitch.getState());
-                    itemsLayout.addView(key, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-                    key.setMinimumWidth(keyMinWidth);
-                    mKeys.add(key);
+                    addKey(itemsLayout, key, height);
                     Rime.setRimeOption(aSwitch.getName(), aSwitch.getReset() != 0);
                 }
             }
@@ -330,8 +329,7 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                         }
                     });
                     key.setText(aSwitch.getState());
-                    itemsLayout.addView(key, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-                    mKeys.add(key);
+                    addKey(itemsLayout, key, height);
                 } else {
                     // ★ 2026-10-12：记住语音键，语音输入过程中给它变色 ⇒ 用户能看到「正在听 / 正在识别」
                     // ★ 2026-10-19：语音键的 click 有四种形态都要认出来，否则 setVoiceState() 找不到键、
@@ -341,9 +339,8 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                     //   ③ click: {send: VOICE_ASSIST, popup:...}（表项：单击语音、长按弹菜单）
                     //   ④ long_click: VOICE_ASSIST（如 main.lua 的 VOICE_ASSIST 预设写法）
                     Key keyObj = o.get("click").isnil() ? new Key(new Event(o)) : new Key(o);
-                    KeyView key = new KeyView(getContext(), keyObj, style);
-                    itemsLayout.addView(key, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-                    mKeys.add(key);
+                    KeyView key = actionKey(o, keyObj, style);
+                    addKey(itemsLayout, key, height);
                     if (isVoiceClick(o)) {
                         mVoiceKey = key;
                         mVoiceIdleColor = style.getTextColor();
@@ -365,10 +362,8 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
                     mSpeedKey = speedKey;
                     continue;
                 }
-                Key keyObj = new Key(keyName);
-                KeyView key = new KeyView(getContext(), keyObj, mKeyStyle);
-                itemsLayout.addView(key, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-                mKeys.add(key);
+                KeyView key = actionKey(o, new Key(keyName), mKeyStyle);
+                addKey(itemsLayout, key, height);
                 // ★ 2026-10-12：记住语音键，语音输入过程中给它变色 ⇒ 用户能看到「正在听 / 正在识别」
                 if ("VOICE_ASSIST".equals(keyName)) {
                     mVoiceKey = key;
@@ -1087,6 +1082,39 @@ public class ToolbarView extends LinearLayout implements View.OnClickListener {
         } else {
             mTrime.sendMsg("当前应用不支持插入图片，可长按输入框→粘贴");
         }
+    }
+
+    private void addKey(LinearLayout parent, KeyView key, int height) {
+        int maxLabelWidth = Math.max(height, Math.min(ThemeManager.dp2px(160),
+                getResources().getDisplayMetrics().widthPixels / 2));
+        key.setLabelMaxWidth(maxLabelWidth);
+        // 保留本地 Q40 工具栏等宽 10 槽排布，同时套用 1.1.2 的长标签省略上限与图标绑定
+        parent.addView(key, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        key.setMinimumWidth(mKeyStyle.getSize("min_width", height));
+        mKeys.add(key);
+    }
+
+    private KeyView actionKey(LuaValue entry, Key definition, KeyStyle style) {
+        KeyView key = new KeyView(getContext(), definition, style) {
+            @Override public void invalidateKey() {
+                super.invalidateKey();
+                updateIcon(this, entry, definition);
+            }
+        };
+        updateIcon(key, entry, definition);
+        return key;
+    }
+
+    private void updateIcon(KeyView key, LuaValue entry, Key definition) {
+        LuaValue action = MenuKeyState.action(entry, Key.presetKeys);
+        boolean configured = entry.istable() && (!entry.get("icon").optjstring("").isEmpty()
+                || entry.get("icon_default").optboolean(false));
+        if (!configured && !(action.istable() && !action.get("icon").optjstring("").isEmpty())
+                && !MenuKeyState.isHandwriting(action)) return;
+        MenuKeyState.Display display = MenuKeyState.resolve(entry, Key.presetKeys, definition.getLabel(),
+                name -> Config.isKeyboardEffectToggle(name) ? Config.isKeyboardEffectEnabled(name)
+                        : Rime.getRimeOption(name));
+        key.setButtonIcon(display.icon, display.fallback, display.label);
     }
 
     @Override

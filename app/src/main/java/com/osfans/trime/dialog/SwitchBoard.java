@@ -352,6 +352,13 @@ public class SwitchBoard {
                     dismiss();
                     mService.showKeyboardEffectsMenuDirect();
                 }));
+        // ★ 2026-12-30：1.1.2 的 AI 手写默认不在菜单里，这里加一格直达手写面板
+        //   （点返回直接回主键盘，不用改主题配置或菜单按钮）。
+        cells.add(buildStaticCell("AI手写", R.drawable.ic_baseline_edit_24,
+                () -> {
+                    dismiss();
+                    mService.showAiHandwritingView();
+                }));
 
         // ★★ 2026-10-13 用户要求：单手开关只做一个，并到「UTF-8」那一行，
         //   不再顶部单独占一行、也不放「左手/右手」—— 换手点键盘空侧的箭头图标即可。

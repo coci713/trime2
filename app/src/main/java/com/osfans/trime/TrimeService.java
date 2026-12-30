@@ -3951,6 +3951,8 @@ public class TrimeService extends InputMethodService {
     public void showMenu(){if(isActive()&&mRootInputView!=null)mRootInputView.showMenu(false);}
     public void showKeyboardEffectsMenu(){if(isActive()&&mRootInputView!=null)mRootInputView.showKeyboardEffectsMenu();}
     public void showKeyboardEffectsMenuDirect(){if(isActive()&&mRootInputView!=null)mRootInputView.showKeyboardEffectsMenuDirect();}
+    /** ★ 2026-12-30：从 ⊞ 开关板直达 AI 手写键盘（1.1.2 入口名「AI手写」）。 */
+    public void showAiHandwritingView(){if(isActive()&&mRootInputView!=null)mRootInputView.showAiHandwritingView();}
     public void refreshKeyboardEffects(){
         if(!isActive()||mRootInputView==null)return;
         mRootInputView.refreshKeyboardEffects();

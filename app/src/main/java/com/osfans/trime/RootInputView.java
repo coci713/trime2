@@ -1881,6 +1881,7 @@ public class RootInputView extends FrameLayout implements KeyPreviewLayer.Host {
         if (!isActive()) return;
         refreshMenu();
         refreshRuntimeOptions();
+        if (isAiHandwritingVisible()) mAiHandwritingView.refreshCandidateCodes();
         if (mInputView != null) mInputView.invalidateAllKeys();
         if (mCandidateView != null) {
             boolean _hide_candidate = ThemeManager.isCandidateHidden();
